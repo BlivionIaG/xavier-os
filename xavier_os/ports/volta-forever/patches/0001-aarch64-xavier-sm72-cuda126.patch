@@ -708,10 +708,31 @@ index a9078c3..775d99a 100644
          let malloc = lib.exports.iter().find(|s| s.name == "malloc").unwrap();
          assert_eq!(malloc.kind, STT_FUNC);
 diff --git a/crates/vf-fwdgen/src/emit.rs b/crates/vf-fwdgen/src/emit.rs
-index 6ca726a..bcad977 100644
+index 6ca726a..7a52a17 100644
 --- a/crates/vf-fwdgen/src/emit.rs
 +++ b/crates/vf-fwdgen/src/emit.rs
-@@ -116,23 +116,51 @@ pub fn write_sources(
+@@ -90,6 +90,10 @@ pub fn version_script(spec: &LibSpec, entries: &[Entry]) -> String {
+     out
+ }
+ 
++fn cudart_prop_adapter_needed(spec: &LibSpec, name: &str) -> bool {
++    spec.key == "cudart" && matches!(name, "cudaGetDeviceProperties" | "cudaGetDeviceProperties_v2")
++}
++
+ pub fn write_sources(
+     spec: &LibSpec,
+     entries: &[Entry],
+@@ -102,6 +106,9 @@ pub fn write_sources(
+     let mut slot_of: BTreeMap<&str, usize> = BTreeMap::new();
+     let mut targets: Vec<(&str, Option<&str>)> = Vec::new(); // (target name, note)
+     for e in entries {
++        if cudart_prop_adapter_needed(spec, &e.name) {
++            continue;
++        }
+         if let Action::Forward { target } | Action::ForwardStatus { target, .. } = &e.action {
+             slot_of.insert(&e.name, targets.len());
+             targets.push((target, e.note.as_deref()));
+@@ -116,23 +123,51 @@ pub fn write_sources(
              continue;
          };
          let n = &e.name;
@@ -778,6 +799,65 @@ index 6ca726a..bcad977 100644
          }
          writeln!(asm, "    .size {n},.-{n}").unwrap();
      }
+@@ -180,6 +215,58 @@ pub fn write_sources(
+     }
+     c.push_str("    default: return status;\n    }\n}\n");
+ 
++    if spec.key == "cudart" {
++        c.push_str(
++            r#"
++// Translate CUDA 12 cudaDeviceProp (1032 B) layout into CUDA 13 cudaDeviceProp (1008 B).
++static int vf_cudart13_get_device_properties(void *prop13, int device) {
++    static int (*real_fn)(void *, int);
++    int (*fn)(void *, int) = __atomic_load_n(&real_fn, __ATOMIC_ACQUIRE);
++    if (!fn) {
++        fn = (int (*)(void *, int))dlsym(library(), "cudaGetDeviceProperties_v2");
++        if (!fn) fn = (int (*)(void *, int))dlsym(library(), "cudaGetDeviceProperties");
++        if (!fn) {
++            fprintf(stderr, "[volta-forever] %s: cudaGetDeviceProperties missing\n", VF_LIB);
++            abort();
++        }
++        __atomic_store_n(&real_fn, fn, __ATOMIC_RELEASE);
++    }
++    unsigned char prop12[2048];
++    memset(prop12, 0, sizeof(prop12));
++    int rc = fn(prop12, device);
++    if (rc == 0 && prop13) {
++        static const struct { unsigned short dst, src, len; } map12to13[] = {
++            {   0,   0, 284 },
++            { 288, 288,  60 },
++            { 352, 352,  32 },
++            { 384, 388,   4 },
++            { 388, 396,   8 },
++            { 396, 408,   8 },
++            { 404, 420, 188 },
++            { 592, 612,  28 },
++            { 624, 640,  28 },
++            { 652, 672,  20 },
++            { 672, 696,  24 },
++            { 704, 728,  52 },
++        };
++        memset(prop13, 0, 1008);
++        for (size_t i = 0; i < sizeof(map12to13) / sizeof(map12to13[0]); ++i) {
++            memcpy((unsigned char *)prop13 + map12to13[i].dst,
++                   prop12 + map12to13[i].src, map12to13[i].len);
++        }
++    }
++    return vf_fwd_xlat(rc);
++}
++EXPORT int cudaGetDeviceProperties(void *prop13, int device) {
++    return vf_cudart13_get_device_properties(prop13, device);
++}
++EXPORT int cudaGetDeviceProperties_v2(void *prop13, int device) {
++    return vf_cudart13_get_device_properties(prop13, device);
++}
++"#,
++        );
++    }
++
+     c.push_str("\n// Functions the 12.9 library does not serve.\n");
+     for e in entries {
+         let Action::Stub { ret, reason } = &e.action else {
 diff --git a/crates/vf-fwdgen/src/libs.rs b/crates/vf-fwdgen/src/libs.rs
 index 73238e1..1d4b3c7 100644
 --- a/crates/vf-fwdgen/src/libs.rs
@@ -922,7 +1002,7 @@ index 73238e1..1d4b3c7 100644
      },
  ];
 diff --git a/crates/vf-fwdgen/src/main.rs b/crates/vf-fwdgen/src/main.rs
-index fbd4d22..98b368c 100644
+index fbd4d22..3a4bd82 100644
 --- a/crates/vf-fwdgen/src/main.rs
 +++ b/crates/vf-fwdgen/src/main.rs
 @@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
@@ -1045,7 +1125,7 @@ index fbd4d22..98b368c 100644
          &headers,
          &types,
          work,
-@@ -183,41 +219,60 @@ fn generate(args: &Args) -> Result<(), String> {
+@@ -183,41 +219,80 @@ fn generate(args: &Args) -> Result<(), String> {
      let mut results = Vec::new();
      let mut variants = 0;
      for spec in selected(args)? {
@@ -1112,17 +1192,37 @@ index fbd4d22..98b368c 100644
 -            sizes: &sizes,
 -            abi_classes: &abi_classes,
 +            let new = synthesize_new_library(spec, &old);
++            let old_names: std::collections::BTreeSet<&str> =
++                old.exports.iter().map(|s| s.name.as_str()).collect();
 +            let entries: Vec<plan::Entry> = new
 +                .exports
 +                .iter()
-+                .map(|sym| plan::Entry {
-+                    name: sym.name.clone(),
-+                    version: sym.version.clone(),
-+                    action: plan::Action::Forward {
-+                        target: sym.name.clone(),
-+                    },
-+                    adapted: None,
-+                    note: None,
++                .map(|sym| {
++                    let target = if spec.key == "cudart" {
++                        match sym.name.as_str() {
++                            "cudaMemPrefetchAsync" if old_names.contains("cudaMemPrefetchAsync_v2") => {
++                                "cudaMemPrefetchAsync_v2".to_string()
++                            }
++                            "cudaMemPrefetchAsync_ptsz"
++                                if old_names.contains("cudaMemPrefetchAsync_v2_ptsz") =>
++                            {
++                                "cudaMemPrefetchAsync_v2_ptsz".to_string()
++                            }
++                            "cudaMemAdvise" if old_names.contains("cudaMemAdvise_v2") => {
++                                "cudaMemAdvise_v2".to_string()
++                            }
++                            _ => sym.name.clone(),
++                        }
++                    } else {
++                        sym.name.clone()
++                    };
++                    plan::Entry {
++                        name: sym.name.clone(),
++                        version: sym.version.clone(),
++                        action: plan::Action::Forward { target },
++                        adapted: None,
++                        note: None,
++                    }
 +                })
 +                .collect();
 +            (new, include_dir(&args.old), None, entries)
@@ -1138,7 +1238,7 @@ index fbd4d22..98b368c 100644
          let renumbering: emit::Renumbering = diff
              .as_ref()
              .map(|d| d.renumbered.iter().map(|(_, o, n)| (*o, *n)).collect())
-@@ -227,7 +282,7 @@ fn generate(args: &Args) -> Result<(), String> {
+@@ -227,7 +302,7 @@ fn generate(args: &Args) -> Result<(), String> {
          let slots = emit::write_sources(spec, &entries, &target, &renumbering, &dir)?;
          emit::write_status_source(spec, &dir)?;
          report::write_manifest(&dir, &entries)?;
@@ -1147,7 +1247,7 @@ index fbd4d22..98b368c 100644
          eprintln!("built {} ({} exports, {slots} jumps)", spec.new_name, entries.len());
          if let Some(variant) = bf16::variant_of(spec.key) {
              if variants == 0 {
-@@ -248,7 +303,7 @@ fn generate(args: &Args) -> Result<(), String> {
+@@ -248,7 +323,7 @@ fn generate(args: &Args) -> Result<(), String> {
                  spec,
                  &entries,
                  &vdir,
@@ -1156,7 +1256,7 @@ index fbd4d22..98b368c 100644
                  &args.out.join(bf16::DIR),
              )?;
              eprintln!(
-@@ -283,7 +338,7 @@ fn main() {
+@@ -283,7 +358,7 @@ fn main() {
          Some("generate") => parse_args(&args[1..]).and_then(|a| generate(&a)),
          Some("verify") => parse_args(&args[1..]).and_then(|a| verify::run(&a)),
          Some("list") if args.len() == 1 => {
@@ -1165,7 +1265,7 @@ index fbd4d22..98b368c 100644
                  println!("{}", spec.new_name);
              }
              Ok(())
-@@ -302,7 +357,7 @@ fn main() {
+@@ -302,7 +377,7 @@ fn main() {
              }
          }
          _ => Err(
@@ -1431,7 +1531,7 @@ index 24e46af..85bd47c 100644
  pub fn allows_run_on(handle: *mut c_void, call: &str, device: c_int) -> bool {
      allows_where(handle, call, Some(device), true)
 diff --git a/crates/vf-proxy/src/hooks.rs b/crates/vf-proxy/src/hooks.rs
-index 0927c28..597ad38 100644
+index 0927c28..1c65884 100644
 --- a/crates/vf-proxy/src/hooks.rs
 +++ b/crates/vf-proxy/src/hooks.rs
 @@ -77,8 +77,19 @@ pub unsafe extern "C" fn cuGetProcAddress(
@@ -1456,7 +1556,7 @@ index 0927c28..597ad38 100644
      result
  }
  
-@@ -92,11 +103,40 @@ pub unsafe extern "C" fn cuGetProcAddress_v2(
+@@ -92,11 +103,56 @@ pub unsafe extern "C" fn cuGetProcAddress_v2(
  ) -> CUresult {
      let real = real!(cuGetProcAddress_v2:
          unsafe extern "C" fn(*const c_char, *mut *mut c_void, c_int, u64, *mut c_void) -> CUresult);
@@ -1496,10 +1596,26 @@ index 0927c28..597ad38 100644
 +    }
 +}
 +
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn cuCtxCreate_v4(
++    pctx: *mut *mut c_void,
++    ctx_create_params: *mut c_void,
++    flags: c_uint,
++    dev: c_int,
++) -> CUresult {
++    let drv = crate::driver_version();
++    if ctx_create_params.is_null() && config().adapt && drv > 0 && drv < 13000 {
++        let real = real!(cuCtxCreate_v2: unsafe extern "C" fn(*mut *mut c_void, c_uint, c_int) -> CUresult);
++        return unsafe { real(pctx, flags, dev) };
++    }
++    let real = real!(cuCtxCreate_v4: unsafe extern "C" fn(*mut *mut c_void, *mut c_void, c_uint, c_int) -> CUresult);
++    unsafe { real(pctx, ctx_create_params, flags, dev) }
++}
++
  // ---- device capability -----------------------------------------------------------------------------
  //
  // The answer depends on the caller (`callers`): the exported functions jump to their body with the
-@@ -105,13 +145,33 @@ pub unsafe extern "C" fn cuGetProcAddress_v2(
+@@ -105,13 +161,33 @@ pub unsafe extern "C" fn cuGetProcAddress_v2(
  #[unsafe(naked)]
  #[unsafe(no_mangle)]
  pub unsafe extern "C" fn cuDeviceGetAttribute(value: *mut c_int, attribute: c_int, device: c_int) -> CUresult {
@@ -1534,7 +1650,7 @@ index 0927c28..597ad38 100644
          return result;
      }
      if !matches!(attribute, ATTRIBUTE_CAPABILITY_MAJOR | ATTRIBUTE_CAPABILITY_MINOR) {
-@@ -120,11 +180,13 @@ unsafe extern "C" fn device_attribute(value: *mut c_int, attribute: c_int, devic
+@@ -120,11 +196,13 @@ unsafe extern "C" fn device_attribute(value: *mut c_int, attribute: c_int, devic
      let Some((major, minor)) = callers::device_capability(caller) else {
          return result;
      };
@@ -1550,7 +1666,7 @@ index 0927c28..597ad38 100644
      };
      if reported != physical && unsafe { *value } == physical {
          let mut other = -1;
-@@ -138,16 +200,20 @@ unsafe extern "C" fn device_attribute(value: *mut c_int, attribute: c_int, devic
+@@ -138,16 +216,20 @@ unsafe extern "C" fn device_attribute(value: *mut c_int, attribute: c_int, devic
  #[unsafe(naked)]
  #[unsafe(no_mangle)]
  pub unsafe extern "C" fn cuDeviceComputeCapability(major: *mut c_int, minor: *mut c_int, device: c_int) -> CUresult {
@@ -1573,7 +1689,7 @@ index 0927c28..597ad38 100644
          && let Some((reported_major, reported_minor)) = callers::device_capability(caller)
      {
          unsafe {
-@@ -244,7 +310,10 @@ unsafe fn versions(
+@@ -244,7 +326,10 @@ unsafe fn versions(
  #[unsafe(naked)]
  #[unsafe(no_mangle)]
  pub unsafe extern "C" fn cuFuncGetAttribute(value: *mut c_int, attribute: c_int, function: *mut c_void) -> CUresult {
@@ -1585,7 +1701,7 @@ index 0927c28..597ad38 100644
  }
  
  unsafe extern "C" fn function_attribute(
-@@ -285,7 +354,10 @@ pub unsafe extern "C" fn cuKernelGetAttribute(
+@@ -285,7 +370,10 @@ pub unsafe extern "C" fn cuKernelGetAttribute(
      kernel: *mut c_void,
      device: c_int,
  ) -> CUresult {
@@ -1597,7 +1713,7 @@ index 0927c28..597ad38 100644
  }
  
  unsafe extern "C" fn kernel_attribute(
-@@ -332,6 +404,7 @@ fn noted_caller() -> usize {
+@@ -332,6 +420,7 @@ fn noted_caller() -> usize {
  /// The body of an exported function whose arguments leave no register for the address it will
  /// return to: that address is noted for the thread (`noted_caller`) by a call that keeps the
  /// arguments where they are, in their registers and on the stack, then `$body` is jumped to.
@@ -1605,7 +1721,7 @@ index 0927c28..597ad38 100644
  macro_rules! noting_caller {
      ($body:path) => {
          core::arch::naked_asm!(
-@@ -359,6 +432,29 @@ macro_rules! noting_caller {
+@@ -359,6 +448,29 @@ macro_rules! noting_caller {
      };
  }
  
@@ -1635,7 +1751,7 @@ index 0927c28..597ad38 100644
  type ModuleLoadEx =
      unsafe extern "C" fn(*mut *mut c_void, *const c_void, c_uint, *mut c_int, *mut *mut c_void) -> CUresult;
  
-@@ -638,7 +734,10 @@ unsafe fn unloaded_told(owner: usize, taken: told::Taken, result: CUresult) {
+@@ -638,7 +750,10 @@ unsafe fn unloaded_told(owner: usize, taken: told::Taken, result: CUresult) {
  #[unsafe(naked)]
  #[unsafe(no_mangle)]
  pub unsafe extern "C" fn cuModuleLoadData(module: *mut *mut c_void, image: *const c_void) -> CUresult {
@@ -1647,7 +1763,7 @@ index 0927c28..597ad38 100644
  }
  
  unsafe extern "C" fn module_load_data(module: *mut *mut c_void, image: *const c_void, caller: usize) -> CUresult {
-@@ -665,7 +764,10 @@ pub unsafe extern "C" fn cuModuleLoadDataEx(
+@@ -665,7 +780,10 @@ pub unsafe extern "C" fn cuModuleLoadDataEx(
      options: *mut c_int,
      values: *mut *mut c_void,
  ) -> CUresult {
@@ -1659,7 +1775,7 @@ index 0927c28..597ad38 100644
  }
  
  unsafe extern "C" fn module_load_data_ex(
-@@ -693,7 +795,10 @@ unsafe extern "C" fn module_load_data_ex(
+@@ -693,7 +811,10 @@ unsafe extern "C" fn module_load_data_ex(
  #[unsafe(naked)]
  #[unsafe(no_mangle)]
  pub unsafe extern "C" fn cuModuleLoadFatBinary(module: *mut *mut c_void, image: *const c_void) -> CUresult {
@@ -1671,7 +1787,7 @@ index 0927c28..597ad38 100644
  }
  
  unsafe extern "C" fn module_load_fat_binary(module: *mut *mut c_void, image: *const c_void, caller: usize) -> CUresult {
-@@ -714,7 +819,10 @@ unsafe extern "C" fn module_load_fat_binary(module: *mut *mut c_void, image: *co
+@@ -714,7 +835,10 @@ unsafe extern "C" fn module_load_fat_binary(module: *mut *mut c_void, image: *co
  #[unsafe(naked)]
  #[unsafe(no_mangle)]
  pub unsafe extern "C" fn cuModuleLoad(module: *mut *mut c_void, path: *const c_char) -> CUresult {
@@ -1683,7 +1799,7 @@ index 0927c28..597ad38 100644
  }
  
  unsafe extern "C" fn module_load(module: *mut *mut c_void, path: *const c_char, caller: usize) -> CUresult {
-@@ -1721,7 +1829,10 @@ unsafe fn no_whole_module(module: *mut *mut c_void, library: usize, caller: usiz
+@@ -1721,7 +1845,10 @@ unsafe fn no_whole_module(module: *mut *mut c_void, library: usize, caller: usiz
  #[unsafe(naked)]
  #[unsafe(no_mangle)]
  pub unsafe extern "C" fn cuLibraryGetModule(module: *mut *mut c_void, library: *mut c_void) -> CUresult {
@@ -1695,7 +1811,7 @@ index 0927c28..597ad38 100644
  }
  
  unsafe extern "C" fn library_get_module(module: *mut *mut c_void, library: *mut c_void, caller: usize) -> CUresult {
-@@ -3048,10 +3159,13 @@ unsafe fn node_allowed_v2(params: *const KernelNodeParamsV2, call: &str) -> bool
+@@ -3048,10 +3175,13 @@ unsafe fn node_allowed_v2(params: *const KernelNodeParamsV2, call: &str) -> bool
          return guard::allows_run(params.first.function, call);
      }
      // A library's kernel runs in the context that the node names, when it names one: on its device.
@@ -1713,7 +1829,7 @@ index 0927c28..597ad38 100644
      }
      guard::allows_run(params.kernel, call)
  }
-@@ -3426,6 +3540,7 @@ pub unsafe extern "C" fn cuCtxSynchronize() -> CUresult {
+@@ -3426,6 +3556,7 @@ pub unsafe extern "C" fn cuCtxSynchronize() -> CUresult {
      result
  }
  

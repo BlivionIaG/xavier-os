@@ -48,9 +48,11 @@ modules directly to the live `nvgpu` UAPI on Xavier without modifying `nv_rs_cor
      elements, `0` mismatches).
    - **Kernel B (`wmma_matmul_16x16x16`):** Volta FP16 WMMA Tensor Core `16x16x16` HMMA
      (`wmma::mma_sync`), verified against CPU FP32 reference (`max_abs_diff < 1e-2` across `256`
-     output elements), and **Kernel C (`wmma_gemm_256`)**, a tiled `256x256x256` (`16x16` blocks)
+     output elements), **Kernel C (`wmma_gemm_256`)**, a tiled `256x256x256` (`16x16` blocks)
      Volta FP16 WMMA Tensor Core GEMM verified elementwise across all `65,536` outputs (`max_abs_diff < 1e-2`)
-     with HMMA TFLOPS reporting.
+     with HMMA TFLOPS reporting, and **Kernel D (`wmma_gemm_smem_512`)**, a shared-memory-tiled
+     4-warp (`128` threads/block, `4 KiB` static SMEM, `__syncthreads()`) `512x512x512` FP16 WMMA
+     Tensor Core GEMM verified across all `262,144` outputs with timed average TFLOPS reporting.
 6. **Gate 6 — Zero-Syscall Batched `USERMODE_SUBMIT` Stress Benchmark:**
    Pre-binds one `USERMODE_SUBMIT` channel + `VOLTA_COMPUTE_A` with 100 pre-populated
    CB0/QMD/pushbuffer/GPFIFO slots, executes 100 consecutive hardware launches with **zero**
@@ -59,10 +61,10 @@ modules directly to the live `nvgpu` UAPI on Xavier without modifying `nv_rs_cor
 7. **Gate 7 — `nv_rs_core::rmapi` Protocol Self-Test:**
    Instantiates `ControlNode<8, 64, StdRmAlloc>` populated with live `GV11B` (`0x15b`, `sm_72`)
    characteristics and floorsweeping metadata, verifying `NV_ESC_CARD_INFO`, `gpu_open`,
-   `RM_ALLOC` (`0x41` / `0x80` / `0x2080` / `0x2081`), client controls (`CMD_PROBED_IDS`,
-   `CMD_ATTACHED_IDS`, `CMD_ID_INFO_V2`), `rmapi::gpu::{arch_info, grmgr_fs_info}`, and
-   unlocked `GV11B` device/subdevice `RM_CONTROL` (`CMD_NUM_SUBDEVICES`, `CMD_MC_GET_MANUFACTURER`,
-   `CMD_ARCH_INFO`) all return `NvStatus::OK`.
+   `RM_ALLOC` (`0x41` / `0x80` / `0x2080` / `0x2081` / `0x90f1` `FERMI_VASPACE_A`), client controls
+   (`CMD_PROBED_IDS`, `CMD_ATTACHED_IDS`, `CMD_ID_INFO_V2`), `rmapi::gpu::{arch_info, grmgr_fs_info}`,
+   and unlocked `GV11B` device/subdevice `RM_CONTROL` (`CMD_NUM_SUBDEVICES`, `CMD_VA_CAPS`,
+   `CMD_MC_GET_MANUFACTURER`, `CMD_ARCH_INFO`) all return `NvStatus::OK`.
 8. **Gate 8 — Concurrent Dual-Channel `VOLTA_DMA_COPY_A` + `VOLTA_COMPUTE_A` Overlap:**
    Opens two independent `USERMODE_SUBMIT` channels (`0xc3b5` Copy Engine + `0xc3c0` Compute) inside
    one GPU address space, enqueues both engines concurrently before polling either completion

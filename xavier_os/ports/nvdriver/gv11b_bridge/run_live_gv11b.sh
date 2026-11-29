@@ -229,10 +229,51 @@ extern "C" __global__ void wmma_gemm_256(const half *a, const half *b, float *c,
 }
 EOF
 
+    cat > "${CUBIN_TMP}/wmma_gemm_smem_512.cu" <<'EOF'
+#include <mma.h>
+using namespace nvcuda;
+
+extern "C" __global__ void wmma_gemm_smem_512(const half *a, const half *b, float *c, int n) {
+    __shared__ half As[32][32];
+    __shared__ half Bs[32][32];
+
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int warp_row = (warp_id >> 1) * 16;
+    const int warp_col = (warp_id & 1) * 16;
+    const int cta_row = blockIdx.y * 32;
+    const int cta_col = blockIdx.x * 32;
+
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a_frag;
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> b_frag;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> c_frag;
+    wmma::fill_fragment(c_frag, 0.0f);
+
+    for (int kt = 0; kt < n; kt += 32) {
+        for (int e = tid; e < 1024; e += 128) {
+            int r = e >> 5;
+            int col = e & 31;
+            As[r][col] = a[(cta_row + r) * n + (kt + col)];
+            Bs[r][col] = b[(kt + r) * n + (cta_col + col)];
+        }
+        __syncthreads();
+
+        for (int ks = 0; ks < 32; ks += 16) {
+            wmma::load_matrix_sync(a_frag, &As[warp_row][ks], 32);
+            wmma::load_matrix_sync(b_frag, &Bs[ks][warp_col], 32);
+            wmma::mma_sync(c_frag, a_frag, b_frag, c_frag);
+        }
+        __syncthreads();
+    }
+    wmma::store_matrix_sync(c + (cta_row + warp_row) * n + (cta_col + warp_col), c_frag, n, wmma::mem_row_major);
+}
+EOF
+
     echo "[gate5] Compiling sm_72 cubin fixtures via ${NVCC_BIN} -arch=sm_72 -cubin..."
     "$NVCC_BIN" "${NVCC_EXTRA[@]}" -arch=sm_72 -cubin "${CUBIN_TMP}/axpy_kernel.cu" -o "${CUBIN_TMP}/axpy_kernel.cubin"
     "$NVCC_BIN" "${NVCC_EXTRA[@]}" -arch=sm_72 -cubin "${CUBIN_TMP}/wmma_matmul.cu" -o "${CUBIN_TMP}/wmma_matmul.cubin"
     "$NVCC_BIN" "${NVCC_EXTRA[@]}" -arch=sm_72 -cubin "${CUBIN_TMP}/wmma_gemm_256.cu" -o "${CUBIN_TMP}/wmma_gemm_256.cubin"
+    "$NVCC_BIN" "${NVCC_EXTRA[@]}" -arch=sm_72 -cubin "${CUBIN_TMP}/wmma_gemm_smem_512.cu" -o "${CUBIN_TMP}/wmma_gemm_smem_512.cubin"
 
     echo "[gate5] Executing Kernel A (multi-block FP32 AXPY 64x256=16384) directly via ${RUNNER}..."
     "$RUNNER" --cubin "${CUBIN_TMP}/axpy_kernel.cubin" --kernel axpy_kernel
@@ -242,6 +283,9 @@ EOF
 
     echo "[gate5] Executing Kernel C (Tiled 256x256x256 FP16 WMMA Tensor Core GEMM) directly via ${RUNNER}..."
     "$RUNNER" --cubin "${CUBIN_TMP}/wmma_gemm_256.cubin" --kernel wmma_gemm_256
+
+    echo "[gate5] Executing Kernel D (SMEM-tiled 4-warp 512x512x512 FP16 WMMA GEMM) directly via ${RUNNER}..."
+    "$RUNNER" --cubin "${CUBIN_TMP}/wmma_gemm_smem_512.cubin" --kernel wmma_gemm_smem_512
 fi
 
 if [[ "$CAN_DMESG" -gt 0 ]]; then

@@ -69,6 +69,7 @@ cat > "$TMP/gate_a.cu" <<'CUDA'
 #include <mma.h>
 
 static_assert(CUDART_VERSION >= 13000, "expected CUDA 13 headers");
+static_assert(sizeof(cudaDeviceProp) == 1008, "expected CUDA 13 cudaDeviceProp size (1008)");
 
 using namespace nvcuda;
 
@@ -108,7 +109,16 @@ int main() {
     int rt = 0, drv = 0;
     CHECK_CUDA(cudaRuntimeGetVersion(&rt));
     CHECK_CUDA(cudaDriverGetVersion(&drv));
-    printf("compile_cudart=%d runtime=%d driver=%d\n", CUDART_VERSION, rt, drv);
+    cudaDeviceProp prop = {};
+    CHECK_CUDA(cudaGetDeviceProperties(&prop, 0));
+    printf("compile_cudart=%d runtime=%d driver=%d prop(name=\"%s\", sm=%d.%d, sms=%d, integrated=%d, l2=%d)\n",
+           CUDART_VERSION, rt, drv, prop.name, prop.major, prop.minor, prop.multiProcessorCount,
+           prop.integrated, prop.l2CacheSize);
+    if (prop.major != 7 || prop.minor != 2 || prop.multiProcessorCount != 8 ||
+        prop.integrated != 1 || prop.l2CacheSize <= 0) {
+        fprintf(stderr, "unexpected translated cudaDeviceProp fields on GV11B\n");
+        return 3;
+    }
 
     // 1. tanhf
     const int N = 32;

@@ -22,6 +22,8 @@ ARCHIVES=(
     "cuda_cccl/linux-sbsa/cuda_cccl-linux-sbsa-13.0.85-archive.tar.xz|eca22ded176804a78afcba3fe1909e7d473366ee1cb9f3784080df23bc8e74d5"
     "cuda_crt/linux-sbsa/cuda_crt-linux-sbsa-13.0.88-archive.tar.xz|c03b92941ba7bf58a4992231ceb572477784ef450ce678f6545bed02392cae50"
     "libnvjitlink/linux-sbsa/libnvjitlink-linux-sbsa-13.0.88-archive.tar.xz|b7c25896af24ea88309301c8325449cd3d4907b3f1db4060f43a8ca8f4738cdc"
+    "cuda_cuobjdump/linux-sbsa/cuda_cuobjdump-linux-sbsa-13.0.85-archive.tar.xz|cd0304f70ff905421da2ca0fe53cfc384baa48d6ff6b34f92a80cf723064e827"
+    "cuda_nvdisasm/linux-sbsa/cuda_nvdisasm-linux-sbsa-13.0.85-archive.tar.xz|77e2ef1494270839829d5608352ba67a278e80fdaf4e3cc3c8ac9cb73e1c463c"
 )
 
 usage() {
@@ -93,7 +95,7 @@ verify_sha256() {
     }
 }
 
-echo "[1/4] Fetching and verifying 6 pinned CUDA 13.0.2 linux-sbsa archives..."
+echo "[1/4] Fetching and verifying 8 pinned CUDA 13.0.2 linux-sbsa archives..."
 for entry in "${ARCHIVES[@]}"; do
     rel="${entry%%|*}"
     want_sha="${entry##*|}"

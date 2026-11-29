@@ -23,6 +23,7 @@ use nv_rs_core::rmapi::gpu::{
     self as rm_gpu, GpuFacts, GrFloorsweeping, CLASS_BINARY_API, CLASS_DEVICE, CLASS_SUBDEVICE,
     CMD_ARCH_INFO, CMD_MC_GET_MANUFACTURER, CMD_NUM_SUBDEVICES,
 };
+use nv_rs_core::rmapi::vaspace::{CLASS_VASPACE, CMD_VA_CAPS, PARAMS_BYTES, VA_CAPS_BYTES};
 use nv_rs_core::rmapi::node::{Call, ControlNode, Step};
 use nv_rs_core::rmapi::server::Caller;
 use nv_rs_core::rmapi::slab::{RmAlloc, SlotStorage, VecStorage};
@@ -787,34 +788,45 @@ fn run_gate5_cubin(
             kernel.name, grid[0], block[0], n_elems, n_elems
         );
     } else if kname_lower.contains("wmma_gemm") || param_sizes == [8, 8, 8, 4] {
-        const N: usize = 256;
-        let grid = launch.grid.unwrap_or([(N / 16) as u32, (N / 16) as u32, 1]);
-        let block = launch.block.unwrap_or([32, 1, 1]);
+        let is_smem = kname_lower.contains("smem");
+        let n_dim: usize = if is_smem { 512 } else { 256 };
+        let grid = launch.grid.unwrap_or(if is_smem {
+            [(n_dim / 32) as u32, (n_dim / 32) as u32, 1]
+        } else {
+            [(n_dim / 16) as u32, (n_dim / 16) as u32, 1]
+        });
+        let block = launch.block.unwrap_or(if is_smem { [128, 1, 1] } else { [32, 1, 1] });
+        let timed_iters: usize = if is_smem { 5 } else { 1 };
+        let label = if is_smem {
+            "SMEM-tiled HMMA FP16 Tensor Core 512x512x512"
+        } else {
+            "HMMA FP16 Tensor Core 256x256x256"
+        };
 
-        let idx_a = sess.alloc_mapped(N * N * 2)?;
-        let idx_b = sess.alloc_mapped(N * N * 2)?;
-        let idx_c = sess.alloc_mapped(N * N * 4)?;
+        let idx_a = sess.alloc_mapped(n_dim * n_dim * 2)?;
+        let idx_b = sess.alloc_mapped(n_dim * n_dim * 2)?;
+        let idx_c = sess.alloc_mapped(n_dim * n_dim * 4)?;
 
-        let mut a_f32 = vec![0.0f32; N * N];
-        let mut b_f32 = vec![0.0f32; N * N];
-        for r in 0..N {
-            for k in 0..N {
-                // Exact binary fractions [-1.5..+1.5] so FP16->FP32 accumulation stays exact over K=256.
+        let mut a_f32 = vec![0.0f32; n_dim * n_dim];
+        let mut b_f32 = vec![0.0f32; n_dim * n_dim];
+        for r in 0..n_dim {
+            for k in 0..n_dim {
+                // Exact binary fractions [-1.5..+1.5] so FP16->FP32 accumulation stays exact over K<=512.
                 let raw = ((((r * 3 + k * 5) % 7) as f32) - 3.0) * 0.5;
                 let h = f32_to_f16(raw);
-                sess.bufs[idx_a].write_u16((r * N + k) * 2, h);
-                a_f32[r * N + k] = f16_to_f32(h);
+                sess.bufs[idx_a].write_u16((r * n_dim + k) * 2, h);
+                a_f32[r * n_dim + k] = f16_to_f32(h);
             }
         }
-        for k in 0..N {
-            for c in 0..N {
+        for k in 0..n_dim {
+            for c in 0..n_dim {
                 let raw = ((((k * 7 + c * 3) % 5) as f32) - 2.0) * 0.25;
                 let h = f32_to_f16(raw);
-                sess.bufs[idx_b].write_u16((k * N + c) * 2, h);
-                b_f32[k * N + c] = f16_to_f32(h);
+                sess.bufs[idx_b].write_u16((k * n_dim + c) * 2, h);
+                b_f32[k * n_dim + c] = f16_to_f32(h);
             }
         }
-        for i in 0..(N * N) {
+        for i in 0..(n_dim * n_dim) {
             sess.bufs[idx_c].write_u32(i * 4, 0x7fc0_0000);
         }
         cpu_dsb_sy();
@@ -822,10 +834,10 @@ fn run_gate5_cubin(
         let a_va_bytes = sess.bufs[idx_a].gpu_va.unwrap().to_le_bytes();
         let b_va_bytes = sess.bufs[idx_b].gpu_va.unwrap().to_le_bytes();
         let c_va_bytes = sess.bufs[idx_c].gpu_va.unwrap().to_le_bytes();
-        let n_bytes = (N as i32).to_le_bytes();
+        let n_bytes = (n_dim as i32).to_le_bytes();
         let args_slice: [&[u8]; 4] = [&a_va_bytes, &b_va_bytes, &c_va_bytes, &n_bytes];
 
-        // Warmup run, then timed HMMA Tensor Core GEMM run.
+        // Warmup run, then timed HMMA Tensor Core GEMM run(s).
         dispatch_cubin_kernel(
             &mut sess,
             &mut ch,
@@ -835,32 +847,36 @@ fn run_gate5_cubin(
             &args_slice,
             NonZeroU32::new(0x5000_0010).unwrap(),
         )?;
-        for i in 0..(N * N) {
-            sess.bufs[idx_c].write_u32(i * 4, 0x7fc0_0000);
+        let mut total_s = 0.0f64;
+        for it in 0..timed_iters {
+            for i in 0..(n_dim * n_dim) {
+                sess.bufs[idx_c].write_u32(i * 4, 0x7fc0_0000);
+            }
+            cpu_dsb_sy();
+            let t0 = Instant::now();
+            dispatch_cubin_kernel(
+                &mut sess,
+                &mut ch,
+                &kernel,
+                grid,
+                block,
+                &args_slice,
+                NonZeroU32::new(0x5000_0011 + (it as u32)).unwrap(),
+            )?;
+            total_s += t0.elapsed().as_secs_f64();
         }
-        cpu_dsb_sy();
-        let t0 = Instant::now();
-        dispatch_cubin_kernel(
-            &mut sess,
-            &mut ch,
-            &kernel,
-            grid,
-            block,
-            &args_slice,
-            NonZeroU32::new(0x5000_0011).unwrap(),
-        )?;
-        let elapsed_s = t0.elapsed().as_secs_f64();
-        let flops = 2.0 * (N as f64) * (N as f64) * (N as f64);
+        let elapsed_s = total_s / (timed_iters as f64);
+        let flops = 2.0 * (n_dim as f64) * (n_dim as f64) * (n_dim as f64);
         let tflops = flops / elapsed_s / 1e12;
 
         let mut max_abs_diff = 0.0f32;
-        for r in 0..N {
-            for c in 0..N {
+        for r in 0..n_dim {
+            for c in 0..n_dim {
                 let mut acc = 0.0f32;
-                for k in 0..N {
-                    acc += a_f32[r * N + k] * b_f32[k * N + c];
+                for k in 0..n_dim {
+                    acc += a_f32[r * n_dim + k] * b_f32[k * n_dim + c];
                 }
-                let got = sess.bufs[idx_c].read_f32((r * N + c) * 4);
+                let got = sess.bufs[idx_c].read_f32((r * n_dim + c) * 4);
                 let diff = (got - acc).abs();
                 if diff.is_nan() || diff > max_abs_diff {
                     max_abs_diff = diff;
@@ -869,14 +885,14 @@ fn run_gate5_cubin(
         }
         if max_abs_diff.is_nan() || max_abs_diff >= 1e-2 {
             return Err(format!(
-                "WMMA {N}x{N}x{N} HMMA GEMM verification failed: max_abs_diff={max_abs_diff} (expected < 1e-2)"
+                "WMMA {n_dim}x{n_dim}x{n_dim} HMMA GEMM verification failed: max_abs_diff={max_abs_diff} (expected < 1e-2)"
             ));
         }
         println!(
-            "PASS  nvdriver-gv11b-runner cubin execution PASS ({}: HMMA FP16 Tensor Core {N}x{N}x{N}, max_abs_diff={:.6} across {} elements, {:.1} us, {:.3} TFLOPS, zero libcuda)",
+            "PASS  nvdriver-gv11b-runner cubin execution PASS ({}: {label}, max_abs_diff={:.6} across {} elements, avg {:.1} us, {:.3} TFLOPS, zero libcuda)",
             kernel.name,
             max_abs_diff,
-            N * N,
+            n_dim * n_dim,
             elapsed_s * 1e6,
             tflops
         );
@@ -1561,13 +1577,47 @@ fn run_gate7(chars: &GpuCharsSummary) -> Result<(), String> {
         ));
     }
 
+    let mut va_params = vec![0u8; PARAMS_BYTES];
+    let mut va_req = [0u8; 0x30];
+    va_req[0..4].copy_from_slice(&client.to_le_bytes());
+    va_req[4..8].copy_from_slice(&device.to_le_bytes());
+    va_req[12..16].copy_from_slice(&CLASS_VASPACE.to_le_bytes());
+    va_req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    let rc = rmapi_escape_call(
+        &mut node,
+        &Call {
+            caller: who,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        },
+        &mut va_req,
+        &mut va_params,
+    );
+    if rc != 0 || rmapi_word(&va_req, 40) != NvStatus::OK.0 {
+        return Err(format!(
+            "RM_ALLOC CLASS_VASPACE (0x90f1) on 0x15b failed: rc={rc} status=0x{:x}",
+            rmapi_word(&va_req, 40)
+        ));
+    }
+    let vaspace = rmapi_word(&va_req, 8);
+
+    let mut p_va_caps = vec![0u8; VA_CAPS_BYTES];
+    p_va_caps[164..168].copy_from_slice(&vaspace.to_le_bytes());
+    let st_va_caps = rmapi_rm_control(&mut node, &who, client, device, CMD_VA_CAPS, &mut p_va_caps)?;
+    let va_bits_rm = rmapi_word(&p_va_caps, 0);
+    if st_va_caps != NvStatus::OK || va_bits_rm != 49 {
+        return Err(format!(
+            "CMD_VA_CAPS on 0x15b failed: {st_va_caps:?} vaBitCount={va_bits_rm}"
+        ));
+    }
+
     let _ = node.close(who.owner);
     let _ = node.gpu_release(0);
 
     println!(
         "PASS  Gate 7: nv_rs_core::rmapi self-test NvStatus::OK (ESC_CARD_INFO gpu_id=0x{:x}, \
-         RM_ALLOC 0x41/0x80/0x2080/0x2081, PROBED/ATTACHED_IDS=0x{:x}, \
-         device NUM_SUBDEVICES={num_sub}, subdevice MFG=0x{mfg:04x}, \
+         RM_ALLOC 0x41/0x80/0x2080/0x2081/0x90f1, PROBED/ATTACHED_IDS=0x{:x}, \
+         device NUM_SUBDEVICES={num_sub} VA_BITS={va_bits_rm}, subdevice MFG=0x{mfg:04x}, \
          ARCH_INFO=0x{arch_out:x}/0x{impl_out:x}/0x{rev_out:x}, GPC_MASK=0x{gpc_mask_out:x}, sm_72)",
         card.gpu_id,
         rmapi_word(&p_probed, 0),

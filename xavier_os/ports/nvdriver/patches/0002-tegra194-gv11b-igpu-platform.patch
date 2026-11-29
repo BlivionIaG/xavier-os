@@ -1793,10 +1793,10 @@ index 64af5fc..959006a 100644
          }
          match method.id {
 diff --git a/src/nvidia/src/rmapi/gpu_tests.rs b/src/nvidia/src/rmapi/gpu_tests.rs
-index 053af7e..7431a71 100644
+index 053af7e..f02f22e 100644
 --- a/src/nvidia/src/rmapi/gpu_tests.rs
 +++ b/src/nvidia/src/rmapi/gpu_tests.rs
-@@ -2818,3 +2818,140 @@ fn ctrl_ext9_and_ext10_complete_100pct_580_table() {
+@@ -2818,3 +2818,164 @@ fn ctrl_ext9_and_ext10_complete_100pct_580_table() {
      assert_eq!(ctrl_ext9::dispatch(0xDEAD_BEEF, &mut []), None);
      assert_eq!(ctrl_ext10::dispatch(0xDEAD_BEEF, &mut []), None);
  }
@@ -1808,9 +1808,10 @@ index 053af7e..7431a71 100644
 +    use crate::rmapi::node::{Call, ControlNode, Step};
 +    use crate::rmapi::server::Caller;
 +    use crate::rmapi::system::Gpu;
++    use crate::rmapi::vaspace::{CLASS_VASPACE, CMD_VA_CAPS, PARAMS_BYTES, VA_CAPS_BYTES};
 +    use nv_rs_abi::{CardInfo, PciInfo, RmControl, Wire};
 +
-+    let run_for_boot0 = |boot0: u32, device_id: u16| -> (GpuFacts, u32, u32, u32) {
++    let run_for_boot0 = |boot0: u32, device_id: u16| -> (GpuFacts, u32, u32, u32, u32, u32) {
 +        let mut node = ControlNode::<8, 64>::new();
 +        let gpu_id = u32::from(device_id);
 +        let facts = GpuFacts::new(boot0, (u32::from(device_id) << 16) | 0x10de, 0, boot0 as u8);
@@ -1889,6 +1890,16 @@ index 053af7e..7431a71 100644
 +        assert_eq!(exec(escape::RM_ALLOC, &mut sub_req, &mut sub_params), 0);
 +        let subdevice = u32::from_le_bytes(sub_req[8..12].try_into().unwrap());
 +
++        let mut va_params = [0u8; PARAMS_BYTES];
++        let mut va_req = [0u8; 0x30];
++        va_req[0..4].copy_from_slice(&client.to_le_bytes());
++        va_req[4..8].copy_from_slice(&device.to_le_bytes());
++        va_req[12..16].copy_from_slice(&CLASS_VASPACE.to_le_bytes());
++        va_req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
++        assert_eq!(exec(escape::RM_ALLOC, &mut va_req, &mut va_params), 0);
++        let vaspace = u32::from_le_bytes(va_req[8..12].try_into().unwrap());
++        let st_va_alloc = u32::from_le_bytes(va_req[40..44].try_into().unwrap());
++
 +        let mut ctrl = |obj: u32, cmd: u32, params: &mut [u8]| -> u32 {
 +            let mut top = [0u8; RmControl::SIZE];
 +            RmControl {
@@ -1913,27 +1924,40 @@ index 053af7e..7431a71 100644
 +        let mut p_mfg = [0u8; 4];
 +        let st_mfg = ctrl(subdevice, CMD_MC_GET_MANUFACTURER, &mut p_mfg);
 +
-+        (facts_copy, st_num_sub, num_sub, st_mfg)
++        let mut va_caps = [0u8; VA_CAPS_BYTES];
++        va_caps[164..168].copy_from_slice(&vaspace.to_le_bytes());
++        let st_va_caps = ctrl(device, CMD_VA_CAPS, &mut va_caps);
++
++        (facts_copy, st_num_sub, num_sub, st_mfg, st_va_alloc, st_va_caps)
 +    };
 +
-+    let (gv100, st_sub_100, num_100, st_mfg_100) = run_for_boot0(0x1400_00a1, 0x1db5);
++    let (gv100, st_sub_100, num_100, st_mfg_100, st_va_100, st_caps_100) =
++        run_for_boot0(0x1400_00a1, 0x1db5);
 +    assert!(gv100.is_gv100());
 +    assert!(!gv100.is_gv11b());
 +    assert!(gv100.is_volta());
 +    assert_eq!(st_sub_100, status::OK.0);
 +    assert_eq!(num_100, 1);
 +    assert_eq!(st_mfg_100, status::OK.0);
++    assert_eq!(st_va_100, status::OK.0);
++    assert_eq!(st_caps_100, status::OK.0);
 +
-+    let (gv11b, st_sub_11b, num_11b, st_mfg_11b) = run_for_boot0(0x15b0_00a2, 0x15b0);
++    let (gv11b, st_sub_11b, num_11b, st_mfg_11b, st_va_11b, st_caps_11b) =
++        run_for_boot0(0x15b0_00a2, 0x15b0);
 +    assert!(!gv11b.is_gv100());
 +    assert!(gv11b.is_gv11b());
 +    assert!(gv11b.is_volta());
 +    assert_eq!(st_sub_11b, status::OK.0);
 +    assert_eq!(num_11b, 1);
 +    assert_eq!(st_mfg_11b, status::OK.0);
++    assert_eq!(st_va_11b, status::OK.0);
++    assert_eq!(st_caps_11b, status::OK.0);
 +
-+    let (tu102, st_sub_other, _, st_mfg_other) = run_for_boot0(0x1620_00a1, 0x1e04);
++    let (tu102, st_sub_other, _, st_mfg_other, st_va_other, st_caps_other) =
++        run_for_boot0(0x1620_00a1, 0x1e04);
 +    assert!(!tu102.is_volta());
 +    assert_eq!(st_sub_other, status::NOT_SUPPORTED.0);
 +    assert_eq!(st_mfg_other, status::NOT_SUPPORTED.0);
++    assert_eq!(st_va_other, status::NOT_SUPPORTED.0);
++    assert_eq!(st_caps_other, status::NOT_SUPPORTED.0);
 +}
