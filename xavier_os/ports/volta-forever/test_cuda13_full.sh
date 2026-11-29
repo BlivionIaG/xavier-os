@@ -7,9 +7,10 @@ set -euo pipefail
 #
 # Gates:
 #   Gate A: nvcc 13.0.88 -arch=sm_75 -cudart shared binary (tanhf + FP16 WMMA + __nv_bfloat16)
-#   Gate B: libcublas.so.13 BF16 Tensor Core (VF_CUBLAS_BF16_TC=1) & Skinny (VF_CUBLAS_BF16_SKINNY=1)
+#   Gate B: libcublas.so.13 & libcublasLt.so.13 BF16 Tensor Core (VF_CUBLAS_BF16_TC=1) & Skinny
 #   Gate C: Full CUDA 13 math/compiler/DNN suite (all 10 forwarded libraries)
 #   Gate D: vf doctor bf16tc + test_xavier_sm72.sh regression + zero dmesg errors / bounded CMA
+#   Gate E: Streams, events, CUDA Graph 10x replay, unified memory & warp shuffle (nvcc 13)
 
 SCRIPT_DIR=""
 if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
@@ -194,7 +195,7 @@ if echo "$ELFS" | grep -q 'sm_72'; then
 fi
 "$ENV13" "$TMP/gate_a"
 
-echo "=== [Gate B] libcublas.so.13 BF16 Tensor Core (VF_CUBLAS_BF16_TC=1 & VF_CUBLAS_BF16_SKINNY=1) ==="
+echo "=== [Gate B] libcublas.so.13 & libcublasLt.so.13 BF16 Tensor Core (TC=1 & SKINNY=1) ==="
 cat > "$TMP/gate_b.cu" <<'CUDA'
 #include <cmath>
 #include <cstdio>
@@ -203,6 +204,7 @@ cat > "$TMP/gate_b.cu" <<'CUDA'
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cublas_v2.h>
+#include <cublasLt.h>
 
 static int run_gemm(cublasHandle_t h, int M, int N, int K, int iters,
                     double *out_tflops, float *out_max_err) {
@@ -283,42 +285,147 @@ static int run_gemm(cublasHandle_t h, int M, int N, int K, int iters,
     return 0;
 }
 
+static int run_lt_gemm(cublasLtHandle_t lt, int M, int N, int K, int iters,
+                       double *out_tflops, float *out_max_err) {
+    std::vector<float> hA_f(K * M), hB_f(K * N);
+    std::vector<__nv_bfloat16> hA(K * M), hB(K * N);
+    std::vector<float> hC(M * N, 0.0f);
+    for (int i = 0; i < K * M; ++i) {
+        float v = ((i % 13) - 6) * 0.125f;
+        hA[i] = __float2bfloat16(v);
+        hA_f[i] = __bfloat162float(hA[i]);
+    }
+    for (int i = 0; i < K * N; ++i) {
+        float v = ((i % 11) - 5) * 0.125f;
+        hB[i] = __float2bfloat16(v);
+        hB_f[i] = __bfloat162float(hB[i]);
+    }
+
+    __nv_bfloat16 *dA = nullptr, *dB = nullptr;
+    float *dC = nullptr;
+    if (cudaMalloc(&dA, hA.size() * sizeof(__nv_bfloat16)) != cudaSuccess) return 1;
+    if (cudaMalloc(&dB, hB.size() * sizeof(__nv_bfloat16)) != cudaSuccess) return 1;
+    if (cudaMalloc(&dC, hC.size() * sizeof(float)) != cudaSuccess) return 1;
+    cudaMemcpy(dA, hA.data(), hA.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+    cudaMemcpy(dB, hB.data(), hB.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+
+    cublasLtMatmulDesc_t desc;
+    cublasLtMatrixLayout_t lA, lB, lC;
+    cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+    if (cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return 201;
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+    cublasLtMatrixLayoutCreate(&lA, CUDA_R_16BF, K, M, K);
+    cublasLtMatrixLayoutCreate(&lB, CUDA_R_16BF, K, N, K);
+    cublasLtMatrixLayoutCreate(&lC, CUDA_R_32F, M, N, M);
+
+    float alpha = 1.0f, beta = 0.0f;
+    cublasStatus_t st = cublasLtMatmul(
+        lt, desc, &alpha, dA, lA, dB, lB, &beta, dC, lC, dC, lC, nullptr, nullptr, 0, 0);
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        cublasLtMatrixLayoutDestroy(lA); cublasLtMatrixLayoutDestroy(lB); cublasLtMatrixLayoutDestroy(lC);
+        cublasLtMatmulDescDestroy(desc);
+        cudaFree(dA); cudaFree(dB); cudaFree(dC);
+        return (int)st + 200;
+    }
+    cudaDeviceSynchronize();
+
+    cudaEvent_t ev0, ev1;
+    cudaEventCreate(&ev0);
+    cudaEventCreate(&ev1);
+    cudaEventRecord(ev0);
+    for (int it = 0; it < iters; ++it) {
+        st = cublasLtMatmul(
+            lt, desc, &alpha, dA, lA, dB, lB, &beta, dC, lC, dC, lC, nullptr, nullptr, 0, 0);
+        if (st != CUBLAS_STATUS_SUCCESS) return (int)st + 200;
+    }
+    cudaEventRecord(ev1);
+    cudaEventSynchronize(ev1);
+    float ms = 0.0f;
+    cudaEventElapsedTime(&ms, ev0, ev1);
+    cudaMemcpy(hC.data(), dC, hC.size() * sizeof(float), cudaMemcpyDeviceToHost);
+
+    float max_err = 0.0f;
+    int step_m = (M > 16) ? M / 16 : 1;
+    int step_n = (N > 16) ? N / 16 : 1;
+    for (int n = 0; n < N; n += step_n) {
+        for (int m = 0; m < M; m += step_m) {
+            float ref = 0.0f;
+            for (int k = 0; k < K; ++k) {
+                ref += hA_f[m * K + k] * hB_f[n * K + k];
+            }
+            float got = hC[n * M + m];
+            float err = fabsf(got - ref);
+            if (err > max_err) max_err = err;
+        }
+    }
+
+    double flops = 2.0 * (double)M * (double)N * (double)K * (double)iters;
+    *out_tflops = flops / ((double)ms * 1e-3 * 1e12);
+    *out_max_err = max_err;
+
+    cudaEventDestroy(ev0);
+    cudaEventDestroy(ev1);
+    cublasLtMatrixLayoutDestroy(lA); cublasLtMatrixLayoutDestroy(lB); cublasLtMatrixLayoutDestroy(lC);
+    cublasLtMatmulDescDestroy(desc);
+    cudaFree(dA); cudaFree(dB); cudaFree(dC);
+    return 0;
+}
+
 int main() {
     cublasHandle_t h;
+    cublasLtHandle_t lt;
     if (cublasCreate_v2(&h) != CUBLAS_STATUS_SUCCESS) return 2;
-    double tf_sq = 0.0, tf_sk = 0.0;
-    float err_sq = 0.0f, err_sk = 0.0f;
+    if (cublasLtCreate(&lt) != CUBLAS_STATUS_SUCCESS) return 2;
+    double tf_sq = 0.0, tf_sk = 0.0, tf_lt = 0.0;
+    float err_sq = 0.0f, err_sk = 0.0f, err_lt = 0.0f;
     int rc_sq = run_gemm(h, 1024, 1024, 1024, 10, &tf_sq, &err_sq);
     int rc_sk = run_gemm(h, 1024, 16, 1024, 20, &tf_sk, &err_sk);
+    int rc_lt = run_lt_gemm(lt, 1024, 1024, 1024, 10, &tf_lt, &err_lt);
+    cublasLtDestroy(lt);
     cublasDestroy_v2(h);
-    printf("sq_1024: rc=%d tflops=%.3f max_err=%.6e | skinny_1024x16: rc=%d tflops=%.3f max_err=%.6e\n",
-           rc_sq, tf_sq, err_sq, rc_sk, tf_sk, err_sk);
-    if (rc_sq != 0 || rc_sk != 0) return 3;
-    if (err_sq > 1e-1f || err_sk > 1e-2f) return 4;
+    printf("sq_1024: rc=%d tflops=%.3f max_err=%.6e | skinny_1024x16: rc=%d tflops=%.3f max_err=%.6e | lt_1024: rc=%d tflops=%.3f max_err=%.6e\n",
+           rc_sq, tf_sq, err_sq, rc_sk, tf_sk, err_sk, rc_lt, tf_lt, err_lt);
+    if (rc_sq != 0 || rc_sk != 0 || rc_lt != 0) return 3;
+    if (err_sq > 1e-1f || err_sk > 1e-2f || err_lt > 1e-1f) return 4;
     return 0;
 }
 CUDA
 
-"$NVCC13" -O2 -arch=sm_75 "$TMP/gate_b.cu" -lcublas -o "$TMP/gate_b"
-echo "--- Default libcublas.so.13 (bf16tc explicitly disabled baseline) ---"
+"$NVCC13" -O2 -arch=sm_75 "$TMP/gate_b.cu" -lcublas -lcublasLt -o "$TMP/gate_b"
+echo "--- Default libcublas.so.13 + libcublasLt.so.13 (bf16tc explicitly disabled baseline) ---"
 DEF_OUT=$(VF_CUBLAS_BF16_TC=0 VF_CUBLAS_BF16_SKINNY=0 "$ENV13" "$TMP/gate_b")
 echo "$DEF_OUT"
-echo "--- xavier-cuda-13-env default (Volta HMMA Tensor Core + Skinny) ---"
+echo "--- xavier-cuda-13-env default (Volta HMMA Tensor Core + Skinny + cublasLt) ---"
 TC_OUT=$("$ENV13" "$TMP/gate_b")
 echo "$TC_OUT"
 
 python3 - "$DEF_OUT" "$TC_OUT" <<'PY'
 import re, sys
 def parse(s):
-    m = re.search(r"sq_1024: rc=(\d+) tflops=([\d.]+) max_err=([\deE.+-]+) \| skinny_1024x16: rc=(\d+) tflops=([\d.]+)", s)
+    m = re.search(
+        r"sq_1024: rc=(\d+) tflops=([\d.]+) max_err=([\deE.+-]+) \| "
+        r"skinny_1024x16: rc=(\d+) tflops=([\d.]+) max_err=([\deE.+-]+) \| "
+        r"lt_1024: rc=(\d+) tflops=([\d.]+) max_err=([\deE.+-]+)",
+        s,
+    )
     assert m, f"unexpected output: {s}"
-    return int(m.group(1)), float(m.group(2)), float(m.group(3)), int(m.group(4)), float(m.group(5))
+    return (
+        int(m.group(1)), float(m.group(2)), float(m.group(3)),
+        int(m.group(4)), float(m.group(5)),
+        int(m.group(7)), float(m.group(8)), float(m.group(9)),
+    )
 
-d_rc, d_tf, _, _, _ = parse(sys.argv[1])
-t_rc, t_tf, t_err, sk_rc, sk_tf = parse(sys.argv[2])
-assert d_rc == 0 and t_rc == 0 and sk_rc == 0
+d_rc, d_tf, _, _, _, d_lt_rc, d_lt_tf, _ = parse(sys.argv[1])
+t_rc, t_tf, t_err, sk_rc, sk_tf, lt_rc, lt_tf, lt_err = parse(sys.argv[2])
+assert d_rc == 0 and t_rc == 0 and sk_rc == 0 and d_lt_rc == 0 and lt_rc == 0
 speedup = t_tf / max(d_tf, 1e-9)
-print(f"GATE_B PASS: 1024^3 BF16 GEMM default={d_tf:.3f} TFLOPS -> bf16tc={t_tf:.3f} TFLOPS ({speedup:.2f}x), skinny={sk_tf:.3f} TFLOPS, max_err={t_err:.2e}")
+lt_speedup = lt_tf / max(d_lt_tf, 1e-9)
+print(
+    f"GATE_B PASS: 1024^3 cuBLAS BF16 {d_tf:.3f} -> {t_tf:.3f} TFLOPS ({speedup:.2f}x, max_err={t_err:.2e}), "
+    f"cublasLt {d_lt_tf:.3f} -> {lt_tf:.3f} TFLOPS ({lt_speedup:.2f}x, max_err={lt_err:.2e}), "
+    f"skinny={sk_tf:.3f} TFLOPS"
+)
 assert speedup > 1.5, f"expected significant bf16tc speedup on GV11B, got {speedup:.2f}x"
 PY
 
@@ -585,6 +692,127 @@ for so in libcudart.so.13 libcublas.so.13 libcublasLt.so.13 libcufft.so.12 libcu
     echo "$NEEDED_OUT" | grep -q "$so" || { echo "FAIL: missing DT_NEEDED $so" >&2; exit 1; }
 done
 "$ENV13" "$TMP/gate_c"
+
+echo "=== [Gate E] CUDA 13 Streams, Events, CUDA Graph 10x Replay, Unified Memory & Warp Shuffle ==="
+cat > "$TMP/gate_e.cu" <<'CUDA'
+#include <cmath>
+#include <cstdio>
+#include <cuda_runtime.h>
+
+#define CHECK_CUDA(x) do { \
+    cudaError_t err__ = (x); \
+    if (err__ != cudaSuccess) { \
+        fprintf(stderr, "CUDA error %d (%s) at %s:%d\n", (int)err__, cudaGetErrorString(err__), __FILE__, __LINE__); \
+        return 1; \
+    } \
+} while (0)
+
+__global__ void k_saxpy_step(float *y, const float *x, float a, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = y[i] + a * x[i];
+}
+
+__global__ void k_warp_reduce_sum(float *out, const float *in) {
+    int lane = threadIdx.x & 31;
+    float v = in[blockIdx.x * 32 + lane];
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v += __shfl_down_sync(0xffffffffu, v, offset);
+    }
+    if (lane == 0) out[blockIdx.x] = v;
+}
+
+int main() {
+    // 1. Two non-blocking streams + CUDA events concurrency
+    const int N = 4096;
+    float *d_x0 = nullptr, *d_y0 = nullptr, *d_x1 = nullptr, *d_y1 = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_x0, N * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_y0, N * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_x1, N * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_y1, N * sizeof(float)));
+
+    float *m_in = nullptr, *m_out = nullptr;
+    CHECK_CUDA(cudaMallocManaged(&m_in, 128 * sizeof(float)));
+    CHECK_CUDA(cudaMallocManaged(&m_out, 4 * sizeof(float)));
+    for (int i = 0; i < 128; ++i) m_in[i] = (float)(i + 1);
+    for (int i = 0; i < 4; ++i) m_out[i] = 0.0f;
+
+    cudaStream_t s0, s1;
+    CHECK_CUDA(cudaStreamCreateWithFlags(&s0, cudaStreamNonBlocking));
+    CHECK_CUDA(cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking));
+    cudaEvent_t ev0, ev1;
+    CHECK_CUDA(cudaEventCreate(&ev0));
+    CHECK_CUDA(cudaEventCreate(&ev1));
+
+    float hx[N], hy[N];
+    for (int i = 0; i < N; ++i) { hx[i] = 1.5f; hy[i] = 2.0f; }
+    CHECK_CUDA(cudaMemcpyAsync(d_x0, hx, N * sizeof(float), cudaMemcpyHostToDevice, s0));
+    CHECK_CUDA(cudaMemcpyAsync(d_y0, hy, N * sizeof(float), cudaMemcpyHostToDevice, s0));
+    CHECK_CUDA(cudaMemcpyAsync(d_x1, hx, N * sizeof(float), cudaMemcpyHostToDevice, s1));
+    CHECK_CUDA(cudaMemcpyAsync(d_y1, hy, N * sizeof(float), cudaMemcpyHostToDevice, s1));
+
+    CHECK_CUDA(cudaEventRecord(ev0, s0));
+    k_saxpy_step<<<(N + 255) / 256, 256, 0, s0>>>(d_y0, d_x0, 2.0f, N);
+    k_saxpy_step<<<(N + 255) / 256, 256, 0, s1>>>(d_y1, d_x1, 3.0f, N);
+    CHECK_CUDA(cudaEventRecord(ev1, s0));
+    CHECK_CUDA(cudaStreamSynchronize(s0));
+    CHECK_CUDA(cudaStreamSynchronize(s1));
+    float ms_stream = 0.0f;
+    CHECK_CUDA(cudaEventElapsedTime(&ms_stream, ev0, ev1));
+
+    CHECK_CUDA(cudaMemcpy(hy, d_y0, N * sizeof(float), cudaMemcpyDeviceToHost));
+    for (int i = 0; i < N; ++i) {
+        if (fabsf(hy[i] - 5.0f) > 1e-5f) return 2;
+    }
+    CHECK_CUDA(cudaMemcpy(hy, d_y1, N * sizeof(float), cudaMemcpyDeviceToHost));
+    for (int i = 0; i < N; ++i) {
+        if (fabsf(hy[i] - 6.5f) > 1e-5f) return 3;
+    }
+
+    // 2. CUDA Graph capture + 10x replay
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t graphExec = nullptr;
+    CHECK_CUDA(cudaStreamBeginCapture(s0, cudaStreamCaptureModeGlobal));
+    k_saxpy_step<<<(N + 255) / 256, 256, 0, s0>>>(d_y0, d_x0, 1.0f, N);
+    CHECK_CUDA(cudaStreamEndCapture(s0, &graph));
+    CHECK_CUDA(cudaGraphInstantiate(&graphExec, graph, nullptr, nullptr, 0));
+    for (int r = 0; r < 10; ++r) {
+        CHECK_CUDA(cudaGraphLaunch(graphExec, s0));
+    }
+    CHECK_CUDA(cudaStreamSynchronize(s0));
+    CHECK_CUDA(cudaMemcpy(hy, d_y0, N * sizeof(float), cudaMemcpyDeviceToHost));
+    for (int i = 0; i < N; ++i) {
+        if (fabsf(hy[i] - 20.0f) > 1e-4f) return 4;
+    }
+
+    // 3. Warp shuffle + Unified Memory
+    k_warp_reduce_sum<<<4, 32, 0, s0>>>(m_out, m_in);
+    CHECK_CUDA(cudaStreamSynchronize(s0));
+    const float exp_sums[4] = {528.f, 1552.f, 2576.f, 3600.f};
+    for (int b = 0; b < 4; ++b) {
+        if (fabsf(m_out[b] - exp_sums[b]) > 1e-4f) return 5;
+    }
+
+    cudaGraphExecDestroy(graphExec);
+    cudaGraphDestroy(graph);
+    cudaEventDestroy(ev0);
+    cudaEventDestroy(ev1);
+    cudaStreamDestroy(s0);
+    cudaStreamDestroy(s1);
+    cudaFree(m_in);
+    cudaFree(m_out);
+    cudaFree(d_x0);
+    cudaFree(d_y0);
+    cudaFree(d_x1);
+    cudaFree(d_y1);
+
+    printf("GATE_E PASS: streams/events(%.3fms), CUDA Graph 10x replay (20.0), warp-shuffle & cudaMallocManaged OK\n",
+           ms_stream);
+    return 0;
+}
+CUDA
+
+"$NVCC13" -O2 -arch=sm_75 "$TMP/gate_e.cu" -o "$TMP/gate_e"
+"$ENV13" "$TMP/gate_e"
 
 echo "=== [Gate D] vf doctor + regression + dmesg/CMA check ==="
 DOC_OUT=$("$VF_BIN" doctor 2>&1)

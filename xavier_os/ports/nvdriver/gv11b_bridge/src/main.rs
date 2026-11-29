@@ -21,7 +21,7 @@ use nv_rs_core::rmapi::client::{self as rm_client, UserWrites};
 use nv_rs_core::rmapi::escape;
 use nv_rs_core::rmapi::gpu::{
     self as rm_gpu, GpuFacts, GrFloorsweeping, CLASS_BINARY_API, CLASS_DEVICE, CLASS_SUBDEVICE,
-    CMD_NUM_SUBDEVICES,
+    CMD_ARCH_INFO, CMD_MC_GET_MANUFACTURER, CMD_NUM_SUBDEVICES,
 };
 use nv_rs_core::rmapi::node::{Call, ControlNode, Step};
 use nv_rs_core::rmapi::server::Caller;
@@ -786,6 +786,100 @@ fn run_gate5_cubin(
             "PASS  nvdriver-gv11b-runner cubin execution PASS ({}: {}x{}={} FP32 elements, 0/{} mismatches, zero libcuda)",
             kernel.name, grid[0], block[0], n_elems, n_elems
         );
+    } else if kname_lower.contains("wmma_gemm") || param_sizes == [8, 8, 8, 4] {
+        const N: usize = 256;
+        let grid = launch.grid.unwrap_or([(N / 16) as u32, (N / 16) as u32, 1]);
+        let block = launch.block.unwrap_or([32, 1, 1]);
+
+        let idx_a = sess.alloc_mapped(N * N * 2)?;
+        let idx_b = sess.alloc_mapped(N * N * 2)?;
+        let idx_c = sess.alloc_mapped(N * N * 4)?;
+
+        let mut a_f32 = vec![0.0f32; N * N];
+        let mut b_f32 = vec![0.0f32; N * N];
+        for r in 0..N {
+            for k in 0..N {
+                // Exact binary fractions [-1.5..+1.5] so FP16->FP32 accumulation stays exact over K=256.
+                let raw = ((((r * 3 + k * 5) % 7) as f32) - 3.0) * 0.5;
+                let h = f32_to_f16(raw);
+                sess.bufs[idx_a].write_u16((r * N + k) * 2, h);
+                a_f32[r * N + k] = f16_to_f32(h);
+            }
+        }
+        for k in 0..N {
+            for c in 0..N {
+                let raw = ((((k * 7 + c * 3) % 5) as f32) - 2.0) * 0.25;
+                let h = f32_to_f16(raw);
+                sess.bufs[idx_b].write_u16((k * N + c) * 2, h);
+                b_f32[k * N + c] = f16_to_f32(h);
+            }
+        }
+        for i in 0..(N * N) {
+            sess.bufs[idx_c].write_u32(i * 4, 0x7fc0_0000);
+        }
+        cpu_dsb_sy();
+
+        let a_va_bytes = sess.bufs[idx_a].gpu_va.unwrap().to_le_bytes();
+        let b_va_bytes = sess.bufs[idx_b].gpu_va.unwrap().to_le_bytes();
+        let c_va_bytes = sess.bufs[idx_c].gpu_va.unwrap().to_le_bytes();
+        let n_bytes = (N as i32).to_le_bytes();
+        let args_slice: [&[u8]; 4] = [&a_va_bytes, &b_va_bytes, &c_va_bytes, &n_bytes];
+
+        // Warmup run, then timed HMMA Tensor Core GEMM run.
+        dispatch_cubin_kernel(
+            &mut sess,
+            &mut ch,
+            &kernel,
+            grid,
+            block,
+            &args_slice,
+            NonZeroU32::new(0x5000_0010).unwrap(),
+        )?;
+        for i in 0..(N * N) {
+            sess.bufs[idx_c].write_u32(i * 4, 0x7fc0_0000);
+        }
+        cpu_dsb_sy();
+        let t0 = Instant::now();
+        dispatch_cubin_kernel(
+            &mut sess,
+            &mut ch,
+            &kernel,
+            grid,
+            block,
+            &args_slice,
+            NonZeroU32::new(0x5000_0011).unwrap(),
+        )?;
+        let elapsed_s = t0.elapsed().as_secs_f64();
+        let flops = 2.0 * (N as f64) * (N as f64) * (N as f64);
+        let tflops = flops / elapsed_s / 1e12;
+
+        let mut max_abs_diff = 0.0f32;
+        for r in 0..N {
+            for c in 0..N {
+                let mut acc = 0.0f32;
+                for k in 0..N {
+                    acc += a_f32[r * N + k] * b_f32[k * N + c];
+                }
+                let got = sess.bufs[idx_c].read_f32((r * N + c) * 4);
+                let diff = (got - acc).abs();
+                if diff.is_nan() || diff > max_abs_diff {
+                    max_abs_diff = diff;
+                }
+            }
+        }
+        if max_abs_diff.is_nan() || max_abs_diff >= 1e-2 {
+            return Err(format!(
+                "WMMA {N}x{N}x{N} HMMA GEMM verification failed: max_abs_diff={max_abs_diff} (expected < 1e-2)"
+            ));
+        }
+        println!(
+            "PASS  nvdriver-gv11b-runner cubin execution PASS ({}: HMMA FP16 Tensor Core {N}x{N}x{N}, max_abs_diff={:.6} across {} elements, {:.1} us, {:.3} TFLOPS, zero libcuda)",
+            kernel.name,
+            max_abs_diff,
+            N * N,
+            elapsed_s * 1e6,
+            tflops
+        );
     } else if kname_lower.contains("wmma") || kernel.uses_wmma || param_sizes == [8, 8, 8] {
         let grid = launch.grid.unwrap_or([1, 1, 1]);
         let block = launch.block.unwrap_or([32, 1, 1]);
@@ -1422,12 +1516,48 @@ fn run_gate7(chars: &GpuCharsSummary) -> Result<(), String> {
         ));
     }
 
-    // Verify ControlNode subdevice/device guard on non-GV100 (0x15b) returns NOT_SUPPORTED cleanly.
+    // Verify unlocked ControlNode device & subdevice RM_CONTROL handlers on 0x15b (GV11B Volta).
     let mut p_num_sub = vec![0u8; 4];
     let st_sub = rmapi_rm_control(&mut node, &who, client, device, CMD_NUM_SUBDEVICES, &mut p_num_sub)?;
-    if st_sub != NvStatus::NOT_SUPPORTED {
+    let num_sub = rmapi_word(&p_num_sub, 0);
+    if st_sub != NvStatus::OK || num_sub != 1 {
         return Err(format!(
-            "expected NOT_SUPPORTED for device control on 0x15b, got {st_sub:?}"
+            "CMD_NUM_SUBDEVICES on 0x15b failed: {st_sub:?} count={num_sub} (expected OK, 1)"
+        ));
+    }
+
+    let mut p_mfg = vec![0u8; 4];
+    let st_mfg = rmapi_rm_control(
+        &mut node,
+        &who,
+        client,
+        subdevice,
+        CMD_MC_GET_MANUFACTURER,
+        &mut p_mfg,
+    )?;
+    let mfg = rmapi_word(&p_mfg, 0);
+    if st_mfg != NvStatus::OK || mfg != 0x10de {
+        return Err(format!(
+            "CMD_MC_GET_MANUFACTURER on 0x15b failed: {st_mfg:?} mfg=0x{mfg:x} (expected OK, 0x10de)"
+        ));
+    }
+
+    let mut p_sub_arch = vec![0u8; 16];
+    let st_sub_arch = rmapi_rm_control(
+        &mut node,
+        &who,
+        client,
+        subdevice,
+        CMD_ARCH_INFO,
+        &mut p_sub_arch,
+    )?;
+    if st_sub_arch != NvStatus::OK
+        || rmapi_word(&p_sub_arch, 0) != chars.arch
+        || rmapi_word(&p_sub_arch, 4) != chars.impl_
+        || rmapi_word(&p_sub_arch, 8) != (chars.rev & 0xff)
+    {
+        return Err(format!(
+            "subdevice CMD_ARCH_INFO on 0x15b failed: {st_sub_arch:?}"
         ));
     }
 
@@ -1437,9 +1567,170 @@ fn run_gate7(chars: &GpuCharsSummary) -> Result<(), String> {
     println!(
         "PASS  Gate 7: nv_rs_core::rmapi self-test NvStatus::OK (ESC_CARD_INFO gpu_id=0x{:x}, \
          RM_ALLOC 0x41/0x80/0x2080/0x2081, PROBED/ATTACHED_IDS=0x{:x}, \
+         device NUM_SUBDEVICES={num_sub}, subdevice MFG=0x{mfg:04x}, \
          ARCH_INFO=0x{arch_out:x}/0x{impl_out:x}/0x{rev_out:x}, GPC_MASK=0x{gpc_mask_out:x}, sm_72)",
         card.gpu_id,
         rmapi_word(&p_probed, 0),
+    );
+    Ok(())
+}
+
+fn run_gate8(chars: &GpuCharsSummary, mode: SubmitMode) -> Result<(), String> {
+    const ROUNDS: usize = 16;
+    const CE_BYTES: usize = 1024 * 1024;
+    const CE_WORDS: usize = CE_BYTES / 4;
+    const CE_SUBCH: u8 = 4;
+
+    let fd_before = count_open_fds()?;
+    let cma_before_kb = read_cma_free_kb();
+
+    {
+        let mut sess = GpuSession::new(chars)?;
+        let idx_ce_src = sess.alloc_mapped(CE_BYTES)?;
+        let idx_ce_dst = sess.alloc_mapped(CE_BYTES)?;
+        let idx_ce_comp = sess.alloc_mapped(4096)?;
+        let idx_ce_push = sess.alloc_mapped(4096)?;
+
+        let idx_code = sess.alloc_mapped(4096)?;
+        let idx_const = sess.alloc_mapped(4096)?;
+        let idx_output = sess.alloc_mapped(4096)?;
+        let idx_qmd = sess.alloc_mapped(4096)?;
+        let idx_comp = sess.alloc_mapped(4096)?;
+        let idx_push = sess.alloc_mapped(4096)?;
+
+        // Concurrent dual channels inside one AS: copy engine + Volta compute.
+        let mut ch_ce = sess.open_channel(chars, mode, 1024, false)?;
+        let _ = ch_ce.alloc_obj_ctx(VOLTA_DMA_COPY_A)?;
+        let mut ch_comp = sess.open_channel(chars, mode, 1024, false)?;
+        let _ = ch_comp.alloc_obj_ctx(VOLTA_COMPUTE_A)?;
+
+        let src_va = sess.bufs[idx_ce_src].gpu_va.unwrap();
+        let dst_va = sess.bufs[idx_ce_dst].gpu_va.unwrap();
+        let ce_comp_va = sess.bufs[idx_ce_comp].gpu_va.unwrap();
+        let ce_push_va = sess.bufs[idx_ce_push].gpu_va.unwrap();
+
+        let bindings = gv100::Bindings {
+            code: sess.bufs[idx_code].gpu_va.unwrap(),
+            constants: sess.bufs[idx_const].gpu_va.unwrap(),
+            output: sess.bufs[idx_output].gpu_va.unwrap(),
+            qmd: sess.bufs[idx_qmd].gpu_va.unwrap(),
+            completion: sess.bufs[idx_comp].gpu_va.unwrap(),
+        };
+        let validated = bindings
+            .validate()
+            .map_err(|e| format!("Gate 8 gv100::Bindings::validate failed: {e:?}"))?;
+        sess.bufs[idx_code].write_bytes(0, gv100::CODE);
+
+        let ce_gp = GpEntry::encode(HostFormat::Turing, ce_push_va, 16 * 4, false)
+            .map_err(|e| format!("Gate 8 CE GpEntry failed: {e:?}"))?;
+        let comp_gp = GpEntry::encode(
+            HostFormat::Turing,
+            sess.bufs[idx_push].gpu_va.unwrap(),
+            (gv100::PUSH_WORDS * 4) as u32,
+            false,
+        )
+        .map_err(|e| format!("Gate 8 compute GpEntry failed: {e:?}"))?;
+
+        for round in 0..ROUNDS {
+            let ce_tag = 0x8a00_0001u32 + (round as u32);
+            let comp_seed = 0x8b00_0001u32.wrapping_add((round as u32).wrapping_mul(0x0101_0101));
+            let comp_payload = NonZeroU32::new(0x8c00_0001u32 + (round as u32)).unwrap();
+
+            let src_ptr = sess.bufs[idx_ce_src].cpu as *mut u32;
+            let dst_ptr = sess.bufs[idx_ce_dst].cpu as *mut u32;
+            for w in 0..CE_WORDS {
+                let pat = (w as u32).wrapping_mul(0x45d9_f3b) ^ ce_tag;
+                unsafe {
+                    core::ptr::write_volatile(src_ptr.add(w), pat);
+                    core::ptr::write_volatile(dst_ptr.add(w), 0xfeed_face);
+                }
+            }
+            for w in 0..gv100::OUTPUT_WORDS {
+                sess.bufs[idx_output].write_u32(w * 4, 0xaaaa_aaaa);
+            }
+            sess.bufs[idx_ce_comp].write_u32(0, 0);
+            sess.bufs[idx_comp].write_u32(0, 0);
+
+            let ce_pb = build_ce_copy_pushbuffer(
+                CE_SUBCH,
+                src_va,
+                dst_va,
+                CE_BYTES as u32,
+                ce_comp_va,
+                ce_tag,
+            )?;
+            sess.bufs[idx_ce_push].write_u32_words(0, &ce_pb[..16]);
+
+            let mut const_words = [0u32; gv100::CONSTANT_WORDS];
+            gv100::write_constants(&mut const_words, validated, comp_seed);
+            sess.bufs[idx_const].write_u32_words(0, &const_words);
+            let mut qmd_words = [0u32; gv100::QMD_WORDS];
+            gv100::write_qmd(&mut qmd_words, validated, comp_payload);
+            sess.bufs[idx_qmd].write_u32_words(0, &qmd_words);
+            let mut comp_pb = [0u32; gv100::PUSH_WORDS];
+            gv100::write_pushbuffer(&mut comp_pb, validated, 1)
+                .map_err(|e| format!("Gate 8 write_pushbuffer failed: {e:?}"))?;
+            sess.bufs[idx_push].write_u32_words(0, &comp_pb);
+            cpu_dsb_sy();
+
+            // Enqueue BOTH engines concurrently before polling either completion semaphore.
+            ch_ce.submit(&sess, ce_gp)?;
+            ch_comp.submit(&sess, comp_gp)?;
+
+            ch_ce.wait_completion(
+                &sess,
+                idx_ce_comp,
+                0,
+                ce_tag,
+                Duration::from_secs(2),
+                &format!("Gate 8 CE round {round}"),
+            )?;
+            ch_comp.wait_completion(
+                &sess,
+                idx_comp,
+                0,
+                comp_payload.get(),
+                Duration::from_secs(2),
+                &format!("Gate 8 Compute round {round}"),
+            )?;
+
+            for w in 0..CE_WORDS {
+                let expected = (w as u32).wrapping_mul(0x45d9_f3b) ^ ce_tag;
+                let got = unsafe { core::ptr::read_volatile(dst_ptr.add(w)) };
+                if got != expected {
+                    return Err(format!(
+                        "Gate 8 CE mismatch round {round} word {w}: got 0x{got:08x}, expected 0x{expected:08x}"
+                    ));
+                }
+            }
+            for w in 0..gv100::OUTPUT_WORDS {
+                let expected = gv100::expected_output(comp_seed, w as u32);
+                let got = sess.bufs[idx_output].read_u32(w * 4);
+                if got != expected {
+                    return Err(format!(
+                        "Gate 8 compute mismatch round {round} word {w}: got 0x{got:08x}, expected 0x{expected:08x}"
+                    ));
+                }
+            }
+        }
+
+        drop(ch_comp);
+        drop(ch_ce);
+        drop(sess);
+    }
+
+    let fd_after = count_open_fds()?;
+    let fd_delta = (fd_after as isize) - (fd_before as isize);
+    if fd_delta != 0 {
+        return Err(format!("Gate 8 fd leak detected: fd_delta={fd_delta}"));
+    }
+    let cma_after_kb = read_cma_free_kb();
+    let cma_msg = match (cma_before_kb, cma_after_kb) {
+        (Some(b), Some(a)) => format!("CmaFree delta={} KiB ({b}->{a} KiB)", (a as i64) - (b as i64)),
+        _ => "CmaFree n/a".to_string(),
+    };
+    println!(
+        "PASS  Gate 8: concurrent VOLTA_DMA_COPY_A (0xc3b5) + VOLTA_COMPUTE_A (0xc3c0) dual-channel overlap verified ({ROUNDS}/{ROUNDS} rounds, 0 mismatches, fd_delta={fd_delta}, {cma_msg})"
     );
     Ok(())
 }
@@ -1452,6 +1743,7 @@ struct CliConfig {
     g5: bool,
     g6: bool,
     g7: bool,
+    g8: bool,
     mode: SubmitMode,
     cubins: Vec<CubinLaunch>,
 }
@@ -1476,6 +1768,7 @@ fn parse_args() -> Result<CliConfig, String> {
         g5: false,
         g6: false,
         g7: false,
+        g8: false,
         mode: SubmitMode::Auto,
         cubins: Vec::new(),
     };
@@ -1491,6 +1784,7 @@ fn parse_args() -> Result<CliConfig, String> {
             "--gate5" => cfg.g5 = true,
             "--gate6" => cfg.g6 = true,
             "--gate7" => cfg.g7 = true,
+            "--gate8" => cfg.g8 = true,
             "--usermode" => cfg.mode = SubmitMode::Usermode,
             "--submit-ioctl" => cfg.mode = SubmitMode::Ioctl,
             "--cubin" => {
@@ -1550,7 +1844,7 @@ fn parse_args() -> Result<CliConfig, String> {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: nvdriver-gv11b-runner [--gate1..--gate7] [--usermode|--submit-ioctl] [--cubin <file> [--kernel <name>] [--grid XxYxZ] [--block XxYxZ]]"
+                    "Usage: nvdriver-gv11b-runner [--gate1..--gate8] [--usermode|--submit-ioctl] [--cubin <file> [--kernel <name>] [--grid XxYxZ] [--block XxYxZ]]"
                 );
                 std::process::exit(0);
             }
@@ -1559,13 +1853,14 @@ fn parse_args() -> Result<CliConfig, String> {
         i += 1;
     }
 
-    if !cfg.g1 && !cfg.g2 && !cfg.g3 && !cfg.g4 && !cfg.g5 && !cfg.g6 && !cfg.g7 {
+    if !cfg.g1 && !cfg.g2 && !cfg.g3 && !cfg.g4 && !cfg.g5 && !cfg.g6 && !cfg.g7 && !cfg.g8 {
         cfg.g1 = true;
         cfg.g2 = true;
         cfg.g3 = true;
         cfg.g4 = true;
         cfg.g6 = true;
         cfg.g7 = true;
+        cfg.g8 = true;
     }
     Ok(cfg)
 }
@@ -1579,7 +1874,7 @@ fn main() -> ExitCode {
         }
     };
 
-    let need_chars = cfg.g1 || cfg.g3 || cfg.g4 || cfg.g5 || cfg.g6 || cfg.g7;
+    let need_chars = cfg.g1 || cfg.g3 || cfg.g4 || cfg.g5 || cfg.g6 || cfg.g7 || cfg.g8;
     let chars = if need_chars {
         let ctrl_fd = match open_dev(NVGPU_DEV_CTRL_PATH, O_RDWR | O_CLOEXEC) {
             Ok(fd) => fd,
@@ -1650,6 +1945,14 @@ fn main() -> ExitCode {
         let c = chars.as_ref().expect("characteristics loaded for gate 7");
         if let Err(e) = run_gate7(c) {
             eprintln!("FAIL Gate 7: {e}");
+            return ExitCode::from(1);
+        }
+    }
+
+    if cfg.g8 {
+        let c = chars.as_ref().expect("characteristics loaded for gate 8");
+        if let Err(e) = run_gate8(c, cfg.mode) {
+            eprintln!("FAIL Gate 8: {e}");
             return ExitCode::from(1);
         }
     }

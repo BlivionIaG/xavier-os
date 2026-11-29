@@ -29,7 +29,7 @@ Options:
   --rebuild       Clone pinned QuixiAI/nvdriver into /tmp/nvdriver-gv11b-live,
                   compile release nvdriver-gv11b-runner, install to
                   /opt/nvdriver-gv11b/bin/nvdriver-gv11b-runner, and clean up.
-  runner args     Forwarded to nvdriver-gv11b-runner (e.g. --gate1..--gate7,
+  runner args     Forwarded to nvdriver-gv11b-runner (e.g. --gate1..--gate8,
                   --usermode, --submit-ioctl, --cubin <file> [--kernel <name>]).
 EOF
             exit 0
@@ -209,15 +209,39 @@ extern "C" __global__ void wmma_matmul_16x16x16(const half *a, const half *b, fl
 }
 EOF
 
+    cat > "${CUBIN_TMP}/wmma_gemm_256.cu" <<'EOF'
+#include <mma.h>
+using namespace nvcuda;
+
+extern "C" __global__ void wmma_gemm_256(const half *a, const half *b, float *c, int n) {
+    int row = blockIdx.y * 16;
+    int col = blockIdx.x * 16;
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a_frag;
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> b_frag;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> c_frag;
+    wmma::fill_fragment(c_frag, 0.0f);
+    for (int k = 0; k < n; k += 16) {
+        wmma::load_matrix_sync(a_frag, a + row * n + k, n);
+        wmma::load_matrix_sync(b_frag, b + k * n + col, n);
+        wmma::mma_sync(c_frag, a_frag, b_frag, c_frag);
+    }
+    wmma::store_matrix_sync(c + row * n + col, c_frag, n, wmma::mem_row_major);
+}
+EOF
+
     echo "[gate5] Compiling sm_72 cubin fixtures via ${NVCC_BIN} -arch=sm_72 -cubin..."
     "$NVCC_BIN" "${NVCC_EXTRA[@]}" -arch=sm_72 -cubin "${CUBIN_TMP}/axpy_kernel.cu" -o "${CUBIN_TMP}/axpy_kernel.cubin"
     "$NVCC_BIN" "${NVCC_EXTRA[@]}" -arch=sm_72 -cubin "${CUBIN_TMP}/wmma_matmul.cu" -o "${CUBIN_TMP}/wmma_matmul.cubin"
+    "$NVCC_BIN" "${NVCC_EXTRA[@]}" -arch=sm_72 -cubin "${CUBIN_TMP}/wmma_gemm_256.cu" -o "${CUBIN_TMP}/wmma_gemm_256.cubin"
 
     echo "[gate5] Executing Kernel A (multi-block FP32 AXPY 64x256=16384) directly via ${RUNNER}..."
     "$RUNNER" --cubin "${CUBIN_TMP}/axpy_kernel.cubin" --kernel axpy_kernel
 
     echo "[gate5] Executing Kernel B (Volta FP16 WMMA Tensor Core 16x16x16 HMMA) directly via ${RUNNER}..."
     "$RUNNER" --cubin "${CUBIN_TMP}/wmma_matmul.cubin" --kernel wmma_matmul_16x16x16
+
+    echo "[gate5] Executing Kernel C (Tiled 256x256x256 FP16 WMMA Tensor Core GEMM) directly via ${RUNNER}..."
+    "$RUNNER" --cubin "${CUBIN_TMP}/wmma_gemm_256.cubin" --kernel wmma_gemm_256
 fi
 
 if [[ "$CAN_DMESG" -gt 0 ]]; then

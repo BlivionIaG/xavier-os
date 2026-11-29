@@ -351,6 +351,8 @@ pub struct GpuSession {
     pub ctrl_fd: i32,
     pub nvmap_fd: i32,
     pub as_fd: i32,
+    pub doorbell: *mut u8,
+    pub doorbell_len: usize,
     pub space_base: u64,
     pub space_pages: u64,
     pub map_flags: u32,
@@ -390,6 +392,8 @@ impl GpuSession {
             ctrl_fd,
             nvmap_fd,
             as_fd: -1,
+            doorbell: core::ptr::null_mut(),
+            doorbell_len: 0,
             space_base,
             space_pages,
             map_flags,
@@ -544,31 +548,35 @@ impl GpuSession {
                 true,
                 verbose,
             )?;
-            for len in [65536usize, 4096usize] {
-                let p = unsafe {
-                    mmap(
-                        core::ptr::null_mut(),
-                        len,
-                        PROT_READ | PROT_WRITE,
-                        MAP_SHARED,
-                        self.ctrl_fd,
-                        0,
-                    )
-                };
-                if p != MAP_FAILED {
-                    ch.doorbell = p as *mut u8;
-                    ch.doorbell_len = len;
-                    ch.active_usermode = true;
-                    if verbose {
-                        println!("        doorbell mapped from ctrl_fd ({len} bytes)");
+            if self.doorbell.is_null() {
+                for len in [65536usize, 4096usize] {
+                    let p = unsafe {
+                        mmap(
+                            core::ptr::null_mut(),
+                            len,
+                            PROT_READ | PROT_WRITE,
+                            MAP_SHARED,
+                            self.ctrl_fd,
+                            0,
+                        )
+                    };
+                    if p != MAP_FAILED {
+                        self.doorbell = p as *mut u8;
+                        self.doorbell_len = len;
+                        if verbose {
+                            println!("        doorbell mapped from ctrl_fd ({len} bytes)");
+                        }
+                        break;
                     }
-                    break;
                 }
             }
-            if !ch.active_usermode {
+            if self.doorbell.is_null() {
                 let err = last_errno();
                 return Err(format!("mmap(ctrl_fd) for usermode doorbell failed: errno={err}"));
             }
+            ch.doorbell = self.doorbell;
+            ch.doorbell_len = self.doorbell_len;
+            ch.active_usermode = true;
         } else {
             let _ = setup_bind_channel(
                 ch.channel_fd,
@@ -586,6 +594,11 @@ impl GpuSession {
 
 impl Drop for GpuSession {
     fn drop(&mut self) {
+        if !self.doorbell.is_null() {
+            unsafe { munmap(self.doorbell as *mut c_void, self.doorbell_len) };
+            self.doorbell = core::ptr::null_mut();
+            self.doorbell_len = 0;
+        }
         for b in self.bufs.iter_mut().rev() {
             b.teardown(self.nvmap_fd, self.as_fd);
         }
@@ -728,10 +741,9 @@ impl GpuChannel {
 
 impl Drop for GpuChannel {
     fn drop(&mut self) {
-        if !self.doorbell.is_null() {
-            unsafe { munmap(self.doorbell as *mut c_void, self.doorbell_len) };
-            self.doorbell = core::ptr::null_mut();
-        }
+        // Session owns the shared usermode doorbell mmap and unmaps it on GpuSession::drop.
+        self.doorbell = core::ptr::null_mut();
+        self.doorbell_len = 0;
         if self.channel_fd >= 0 {
             unsafe { close(self.channel_fd) };
             self.channel_fd = -1;

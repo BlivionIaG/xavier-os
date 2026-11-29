@@ -57,7 +57,11 @@ int main() {
   CU(cuDeviceGetAttribute(&cmin, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev));
   cudx_info("driver_api device=\"%s\" cc=%d.%d driver_version=%d nvrtc=%d.%d", name, cmaj, cmin, drv, nv_maj, nv_min);
   CUcontext ctx;
+#if CUDA_VERSION >= 13000
+  CU(cuCtxCreate(&ctx, nullptr, 0, dev));
+#else
   CU(cuCtxCreate(&ctx, 0, dev));
+#endif
 
   for (int mode = 0; mode < 2; mode++) {
     nvrtcProgram prog;

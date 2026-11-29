@@ -299,7 +299,7 @@ index 190466e..e3d83a3 100644
          goto fail;
      }
 diff --git a/crates/vf-fwdgen/src/bf16.rs b/crates/vf-fwdgen/src/bf16.rs
-index 4ad6668..ec187a8 100644
+index 4ad6668..45b521a 100644
 --- a/crates/vf-fwdgen/src/bf16.rs
 +++ b/crates/vf-fwdgen/src/bf16.rs
 @@ -129,26 +129,64 @@ pub fn write_variant_sources(
@@ -314,6 +314,9 @@ index 4ad6668..ec187a8 100644
 -        match (&e.action, icpt_of.get(n.as_str())) {
 -            (_, Some(&j)) => {
 -                writeln!(asm, "    mov vf_icpt+{}(%rip),%r11\n    test %r11,%r11\n    jz 1f\n    jmp *%r11\n1:  mov ${j},%r11d\n    jmp vf_icpt_slow", 8 * j).unwrap();
+-            }
+-            (Action::Forward { .. }, None) => {
+-                writeln!(asm, "    mov vf_slots+{}(%rip),%r11\n    test %r11,%r11\n    jz 1f\n    jmp *%r11\n1:  mov ${i},%r11d\n    jmp vf_fwd_slow", 8 * i).unwrap();
 +        if cfg!(target_arch = "aarch64") {
 +            writeln!(
 +                asm,
@@ -350,8 +353,12 @@ index 4ad6668..ec187a8 100644
 +                }
 +                _ => unreachable!(),
              }
--            (Action::Forward { .. }, None) => {
--                writeln!(asm, "    mov vf_slots+{}(%rip),%r11\n    test %r11,%r11\n    jz 1f\n    jmp *%r11\n1:  mov ${i},%r11d\n    jmp vf_fwd_slow", 8 * i).unwrap();
+-            (Action::ForwardStatus { words, .. }, None) => {
+-                writeln!(
+-                    asm,
+-                    "    mov ${i},%r11d\n    mov ${words},%r10d\n    jmp vf_fwd_status_entry"
+-                )
+-                .unwrap();
 +        } else {
 +            writeln!(
 +                asm,
@@ -374,13 +381,6 @@ index 4ad6668..ec187a8 100644
 +                }
 +                _ => unreachable!(),
              }
--            (Action::ForwardStatus { words, .. }, None) => {
--                writeln!(
--                    asm,
--                    "    mov ${i},%r11d\n    mov ${words},%r10d\n    jmp vf_fwd_status_entry"
--                )
--                .unwrap();
--            }
 -            _ => unreachable!(),
          }
          writeln!(asm, "    .size {n},.-{n}").unwrap();
@@ -446,20 +446,26 @@ index 4ad6668..ec187a8 100644
                  let mine: BTreeSet<&str> = mine.iter().map(|(n, _)| n.as_str()).collect();
                  for (n, _) in &theirs {
                      if !mine.contains(n.as_str()) {
-@@ -578,9 +645,10 @@ pub fn check_kernels() -> Vec<String> {
+@@ -578,9 +645,16 @@ pub fn check_kernels() -> Vec<String> {
                  .iter()
                  .map(|e| (e.kind(), e.sm(), e.is_compressed()))
                  .collect();
 -            if kinds != [(vf_fatbin::KIND_ELF, 70, false)] {
-+            let want_sm = if cfg!(target_arch = "aarch64") { 72 } else { 70 };
-+            if kinds != [(vf_fatbin::KIND_ELF, want_sm, false)] {
++            let valid = if cfg!(target_arch = "aarch64") {
++                kinds == [(vf_fatbin::KIND_ELF, 70, false)]
++                    || kinds == [(vf_fatbin::KIND_ELF, 72, false)]
++            } else {
++                kinds == [(vf_fatbin::KIND_ELF, 70, false)]
++            };
++            if !valid {
++                let want_sm = if cfg!(target_arch = "aarch64") { "sm_70 or sm_72" } else { "sm_70" };
                  problems.push(format!(
 -                    "kernels.fatbin holds {kinds:?} (kind, sm, compressed), not one uncompressed sm_70 image"
-+                    "kernels.fatbin holds {kinds:?} (kind, sm, compressed), not one uncompressed sm_{want_sm} image"
++                    "kernels.fatbin holds {kinds:?} (kind, sm, compressed), not one uncompressed {want_sm} image"
                  ));
              }
          }
-@@ -647,7 +715,12 @@ pub fn check_variant(spec: &LibSpec, gen_dir: &Path) -> Vec<String> {
+@@ -647,7 +721,12 @@ pub fn check_variant(spec: &LibSpec, gen_dir: &Path) -> Vec<String> {
          Err(e) => return vec![e.to_string()],
      };
      let mut problems = Vec::new();
@@ -473,24 +479,25 @@ index 4ad6668..ec187a8 100644
      if jumps != variant.intercepts.len() {
          problems.push(format!(
              "{} functions jump to the runtime's slots, not {}",
-@@ -789,7 +862,15 @@ mod tests {
+@@ -789,7 +868,17 @@ mod tests {
              .map(|f| hash(f))
              .collect();
          let _ = std::fs::remove_dir_all(&dir);
--        assert_eq!(got, PINNED_DEFAULT, "the default forwarders' sources changed");
-+        assert_eq!(got[1..], PINNED_DEFAULT[1..], "the default forwarders' C/version sources changed");
-+        let asm = std::fs::read_to_string(temp("default-asm").join("fwd.S")).unwrap_or_else(|_| {
++        #[cfg(not(target_arch = "aarch64"))]
+         assert_eq!(got, PINNED_DEFAULT, "the default forwarders' sources changed");
++        #[cfg(target_arch = "aarch64")]
++        {
++            assert_eq!(got[1..], PINNED_DEFAULT[1..], "the default forwarders' C/version sources changed");
 +            let d = temp("default-asm");
 +            crate::emit::write_sources(spec, &entries(), "libcublas.so.12", &vec![(13, 14)], &d).unwrap();
-+            let content = std::fs::read_to_string(d.join("fwd.S")).unwrap();
++            let asm = std::fs::read_to_string(d.join("fwd.S")).unwrap();
 +            let _ = std::fs::remove_dir_all(&d);
-+            content
-+        });
-+        assert!(asm.contains("vf_fwd_slow") && asm.contains("vf_fwd_status_entry"));
++            assert!(asm.contains("vf_fwd_slow") && asm.contains("vf_fwd_status_entry"));
++        }
      }
  
      /// The entries above and the other functions the cuBLAS variant intercepts.
-@@ -819,8 +900,13 @@ mod tests {
+@@ -819,8 +908,13 @@ mod tests {
          let c = std::fs::read_to_string(dir.join("fwd.c")).unwrap();
          let _ = std::fs::remove_dir_all(&dir);
          // The others jump as in the default library.
@@ -1094,6 +1101,16 @@ index fbd4d22..98b368c 100644
 +            (new, new_inc, diff, entries)
          } else {
 -            (BTreeMap::new(), BTreeMap::new())
+-        };
+-        let inputs = plan::Inputs {
+-            spec,
+-            new: &new,
+-            old: &old,
+-            new_protos: &new_protos,
+-            old_protos: &old_protos,
+-            renumber,
+-            sizes: &sizes,
+-            abi_classes: &abi_classes,
 +            let new = synthesize_new_library(spec, &old);
 +            let entries: Vec<plan::Entry> = new
 +                .exports
@@ -1110,16 +1127,6 @@ index fbd4d22..98b368c 100644
 +                .collect();
 +            (new, include_dir(&args.old), None, entries)
          };
--        let inputs = plan::Inputs {
--            spec,
--            new: &new,
--            old: &old,
--            new_protos: &new_protos,
--            old_protos: &old_protos,
--            renumber,
--            sizes: &sizes,
--            abi_classes: &abi_classes,
--        };
 -        let entries = plan::plan(&inputs)?;
 -        let status_args = plan::status_arguments(&inputs, &entries);
 -        if !status_args.is_empty() {
@@ -1221,14 +1228,12 @@ index a539c77..198204e 100644
 -    // Safety: calling dlopen/dlsym with valid C strings.
 -    let handle = unsafe { libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
 -    if handle.is_null() {
--        let err = unsafe { CStr::from_ptr(libc::dlerror()) };
--        return Err(format!("dlopen({path}): {}", err.to_string_lossy()));
 +    let explicit = std::env::var("VF_JITLINK_REAL").ok();
 +    let mut candidates = vec![explicit.unwrap_or_else(default_real_path)];
 +    if std::env::var_os("VF_JITLINK_REAL").is_none() && std::env::var_os("VF_JITLINK_REAL_DIR").is_none() {
 +        candidates.push("/usr/local/cuda-12.6/lib64/libnvJitLink.so.12".to_string());
 +        candidates.push("/usr/local/cuda/lib64/libnvJitLink.so.12".to_string());
-     }
++    }
 +    let mut handle = std::ptr::null_mut();
 +    let mut chosen = String::new();
 +    let mut last_err = String::new();
@@ -1241,12 +1246,13 @@ index a539c77..198204e 100644
 +            chosen = path;
 +            break;
 +        }
-+        let err = unsafe { CStr::from_ptr(libc::dlerror()) };
+         let err = unsafe { CStr::from_ptr(libc::dlerror()) };
+-        return Err(format!("dlopen({path}): {}", err.to_string_lossy()));
 +        last_err = format!("dlopen({path}): {}", err.to_string_lossy());
 +    }
 +    if handle.is_null() {
 +        return Err(last_err);
-+    }
+     }
 +    let path = chosen;
  
      macro_rules! sym {
@@ -1425,10 +1431,10 @@ index 24e46af..85bd47c 100644
  pub fn allows_run_on(handle: *mut c_void, call: &str, device: c_int) -> bool {
      allows_where(handle, call, Some(device), true)
 diff --git a/crates/vf-proxy/src/hooks.rs b/crates/vf-proxy/src/hooks.rs
-index 0927c28..cfa30a4 100644
+index 0927c28..597ad38 100644
 --- a/crates/vf-proxy/src/hooks.rs
 +++ b/crates/vf-proxy/src/hooks.rs
-@@ -77,8 +77,16 @@ pub unsafe extern "C" fn cuGetProcAddress(
+@@ -77,8 +77,19 @@ pub unsafe extern "C" fn cuGetProcAddress(
      flags: u64,
  ) -> CUresult {
      let real = real!(cuGetProcAddress: unsafe extern "C" fn(*const c_char, *mut *mut c_void, c_int, u64) -> CUresult);
@@ -1436,18 +1442,21 @@ index 0927c28..cfa30a4 100644
 -    unsafe { interpose(symbol, function, version, result) };
 +    let mut used_version = version;
 +    let mut result = unsafe { real(symbol, function, version, flags) };
++    let drv = crate::driver_version();
 +    if config().adapt
-+        && version > 12060
++        && drv > 0
++        && drv < 13000
++        && version > drv
 +        && (result != CUDA_SUCCESS || (!function.is_null() && unsafe { (*function).is_null() }))
 +    {
-+        used_version = 12060;
++        used_version = drv;
 +        result = unsafe { real(symbol, function, used_version, flags) };
 +    }
 +    unsafe { interpose(symbol, function, used_version, result) };
      result
  }
  
-@@ -92,8 +100,16 @@ pub unsafe extern "C" fn cuGetProcAddress_v2(
+@@ -92,11 +103,40 @@ pub unsafe extern "C" fn cuGetProcAddress_v2(
  ) -> CUresult {
      let real = real!(cuGetProcAddress_v2:
          unsafe extern "C" fn(*const c_char, *mut *mut c_void, c_int, u64, *mut c_void) -> CUresult);
@@ -1455,18 +1464,42 @@ index 0927c28..cfa30a4 100644
 -    unsafe { interpose(symbol, function, version, result) };
 +    let mut used_version = version;
 +    let mut result = unsafe { real(symbol, function, version, flags, status) };
++    let drv = crate::driver_version();
 +    if config().adapt
-+        && version > 12060
++        && drv > 0
++        && drv < 13000
++        && version > drv
 +        && (result != CUDA_SUCCESS || (!function.is_null() && unsafe { (*function).is_null() }))
 +    {
-+        used_version = 12060;
++        used_version = drv;
 +        result = unsafe { real(symbol, function, used_version, flags, status) };
 +    }
 +    unsafe { interpose(symbol, function, used_version, result) };
      result
  }
  
-@@ -105,13 +121,26 @@ pub unsafe extern "C" fn cuGetProcAddress_v2(
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn cuEventElapsedTime_v2(
++    milliseconds: *mut f32,
++    start: *mut c_void,
++    end: *mut c_void,
++) -> CUresult {
++    #[cfg(not(target_arch = "aarch64"))]
++    {
++        let real = real!(cuEventElapsedTime_v2: unsafe extern "C" fn(*mut f32, *mut c_void, *mut c_void) -> CUresult);
++        unsafe { real(milliseconds, start, end) }
++    }
++    #[cfg(target_arch = "aarch64")]
++    {
++        let real = real!(cuEventElapsedTime: unsafe extern "C" fn(*mut f32, *mut c_void, *mut c_void) -> CUresult);
++        unsafe { real(milliseconds, start, end) }
++    }
++}
++
+ // ---- device capability -----------------------------------------------------------------------------
+ //
+ // The answer depends on the caller (`callers`): the exported functions jump to their body with the
+@@ -105,13 +145,33 @@ pub unsafe extern "C" fn cuGetProcAddress_v2(
  #[unsafe(naked)]
  #[unsafe(no_mangle)]
  pub unsafe extern "C" fn cuDeviceGetAttribute(value: *mut c_int, attribute: c_int, device: c_int) -> CUresult {
@@ -1481,10 +1514,17 @@ index 0927c28..cfa30a4 100644
      let real = real!(cuDeviceGetAttribute: unsafe extern "C" fn(*mut c_int, c_int, c_int) -> CUresult);
      let result = unsafe { real(value, attribute, device) };
      if result != CUDA_SUCCESS || value.is_null() {
-+        // Driver 540.5.0 (CUDA 12.6) rejects CUDA 12.7-13.0 device attributes (136..=147, e.g.
-+        // cudaDevAttrGpuPciDeviceId=139) with CUDA_ERROR_INVALID_VALUE (1), causing CUDA 13
-+        // cudart initialization to fail. Report 0 (unsupported / no PCI ID) on valid devices.
-+        if result == 1 && !value.is_null() && config().adapt && (136..=147).contains(&attribute) {
++        // Older drivers (e.g. Tegra 540.5.0 / CUDA 12.6) reject CUDA 12.7-13.0 device attributes
++        // (136..=147, e.g. cudaDevAttrGpuPciDeviceId=139) with CUDA_ERROR_INVALID_VALUE (1),
++        // causing CUDA 13 cudart initialization to fail. Report 0 (unsupported) on valid devices.
++        let drv = crate::driver_version();
++        if result == 1
++            && !value.is_null()
++            && config().adapt
++            && drv > 0
++            && drv < 12070
++            && (136..=147).contains(&attribute)
++        {
 +            let mut probe = 0;
 +            if unsafe { real(&mut probe, ATTRIBUTE_CAPABILITY_MAJOR, device) } == CUDA_SUCCESS {
 +                unsafe { *value = 0 };
@@ -1494,7 +1534,7 @@ index 0927c28..cfa30a4 100644
          return result;
      }
      if !matches!(attribute, ATTRIBUTE_CAPABILITY_MAJOR | ATTRIBUTE_CAPABILITY_MINOR) {
-@@ -120,11 +149,13 @@ unsafe extern "C" fn device_attribute(value: *mut c_int, attribute: c_int, devic
+@@ -120,11 +180,13 @@ unsafe extern "C" fn device_attribute(value: *mut c_int, attribute: c_int, devic
      let Some((major, minor)) = callers::device_capability(caller) else {
          return result;
      };
@@ -1510,7 +1550,7 @@ index 0927c28..cfa30a4 100644
      };
      if reported != physical && unsafe { *value } == physical {
          let mut other = -1;
-@@ -138,16 +169,20 @@ unsafe extern "C" fn device_attribute(value: *mut c_int, attribute: c_int, devic
+@@ -138,16 +200,20 @@ unsafe extern "C" fn device_attribute(value: *mut c_int, attribute: c_int, devic
  #[unsafe(naked)]
  #[unsafe(no_mangle)]
  pub unsafe extern "C" fn cuDeviceComputeCapability(major: *mut c_int, minor: *mut c_int, device: c_int) -> CUresult {
@@ -1533,7 +1573,7 @@ index 0927c28..cfa30a4 100644
          && let Some((reported_major, reported_minor)) = callers::device_capability(caller)
      {
          unsafe {
-@@ -244,7 +279,10 @@ unsafe fn versions(
+@@ -244,7 +310,10 @@ unsafe fn versions(
  #[unsafe(naked)]
  #[unsafe(no_mangle)]
  pub unsafe extern "C" fn cuFuncGetAttribute(value: *mut c_int, attribute: c_int, function: *mut c_void) -> CUresult {
@@ -1545,7 +1585,7 @@ index 0927c28..cfa30a4 100644
  }
  
  unsafe extern "C" fn function_attribute(
-@@ -285,7 +323,10 @@ pub unsafe extern "C" fn cuKernelGetAttribute(
+@@ -285,7 +354,10 @@ pub unsafe extern "C" fn cuKernelGetAttribute(
      kernel: *mut c_void,
      device: c_int,
  ) -> CUresult {
@@ -1557,7 +1597,7 @@ index 0927c28..cfa30a4 100644
  }
  
  unsafe extern "C" fn kernel_attribute(
-@@ -332,6 +373,7 @@ fn noted_caller() -> usize {
+@@ -332,6 +404,7 @@ fn noted_caller() -> usize {
  /// The body of an exported function whose arguments leave no register for the address it will
  /// return to: that address is noted for the thread (`noted_caller`) by a call that keeps the
  /// arguments where they are, in their registers and on the stack, then `$body` is jumped to.
@@ -1565,7 +1605,7 @@ index 0927c28..cfa30a4 100644
  macro_rules! noting_caller {
      ($body:path) => {
          core::arch::naked_asm!(
-@@ -359,6 +401,29 @@ macro_rules! noting_caller {
+@@ -359,6 +432,29 @@ macro_rules! noting_caller {
      };
  }
  
@@ -1595,7 +1635,7 @@ index 0927c28..cfa30a4 100644
  type ModuleLoadEx =
      unsafe extern "C" fn(*mut *mut c_void, *const c_void, c_uint, *mut c_int, *mut *mut c_void) -> CUresult;
  
-@@ -638,7 +703,10 @@ unsafe fn unloaded_told(owner: usize, taken: told::Taken, result: CUresult) {
+@@ -638,7 +734,10 @@ unsafe fn unloaded_told(owner: usize, taken: told::Taken, result: CUresult) {
  #[unsafe(naked)]
  #[unsafe(no_mangle)]
  pub unsafe extern "C" fn cuModuleLoadData(module: *mut *mut c_void, image: *const c_void) -> CUresult {
@@ -1607,7 +1647,7 @@ index 0927c28..cfa30a4 100644
  }
  
  unsafe extern "C" fn module_load_data(module: *mut *mut c_void, image: *const c_void, caller: usize) -> CUresult {
-@@ -665,7 +733,10 @@ pub unsafe extern "C" fn cuModuleLoadDataEx(
+@@ -665,7 +764,10 @@ pub unsafe extern "C" fn cuModuleLoadDataEx(
      options: *mut c_int,
      values: *mut *mut c_void,
  ) -> CUresult {
@@ -1619,7 +1659,7 @@ index 0927c28..cfa30a4 100644
  }
  
  unsafe extern "C" fn module_load_data_ex(
-@@ -693,7 +764,10 @@ unsafe extern "C" fn module_load_data_ex(
+@@ -693,7 +795,10 @@ unsafe extern "C" fn module_load_data_ex(
  #[unsafe(naked)]
  #[unsafe(no_mangle)]
  pub unsafe extern "C" fn cuModuleLoadFatBinary(module: *mut *mut c_void, image: *const c_void) -> CUresult {
@@ -1631,7 +1671,7 @@ index 0927c28..cfa30a4 100644
  }
  
  unsafe extern "C" fn module_load_fat_binary(module: *mut *mut c_void, image: *const c_void, caller: usize) -> CUresult {
-@@ -714,7 +788,10 @@ unsafe extern "C" fn module_load_fat_binary(module: *mut *mut c_void, image: *co
+@@ -714,7 +819,10 @@ unsafe extern "C" fn module_load_fat_binary(module: *mut *mut c_void, image: *co
  #[unsafe(naked)]
  #[unsafe(no_mangle)]
  pub unsafe extern "C" fn cuModuleLoad(module: *mut *mut c_void, path: *const c_char) -> CUresult {
@@ -1643,7 +1683,7 @@ index 0927c28..cfa30a4 100644
  }
  
  unsafe extern "C" fn module_load(module: *mut *mut c_void, path: *const c_char, caller: usize) -> CUresult {
-@@ -1721,7 +1798,10 @@ unsafe fn no_whole_module(module: *mut *mut c_void, library: usize, caller: usiz
+@@ -1721,7 +1829,10 @@ unsafe fn no_whole_module(module: *mut *mut c_void, library: usize, caller: usiz
  #[unsafe(naked)]
  #[unsafe(no_mangle)]
  pub unsafe extern "C" fn cuLibraryGetModule(module: *mut *mut c_void, library: *mut c_void) -> CUresult {
@@ -1655,7 +1695,7 @@ index 0927c28..cfa30a4 100644
  }
  
  unsafe extern "C" fn library_get_module(module: *mut *mut c_void, library: *mut c_void, caller: usize) -> CUresult {
-@@ -3048,10 +3128,13 @@ unsafe fn node_allowed_v2(params: *const KernelNodeParamsV2, call: &str) -> bool
+@@ -3048,10 +3159,13 @@ unsafe fn node_allowed_v2(params: *const KernelNodeParamsV2, call: &str) -> bool
          return guard::allows_run(params.first.function, call);
      }
      // A library's kernel runs in the context that the node names, when it names one: on its device.
@@ -1673,7 +1713,7 @@ index 0927c28..cfa30a4 100644
      }
      guard::allows_run(params.kernel, call)
  }
-@@ -3426,6 +3509,7 @@ pub unsafe extern "C" fn cuCtxSynchronize() -> CUresult {
+@@ -3426,6 +3540,7 @@ pub unsafe extern "C" fn cuCtxSynchronize() -> CUresult {
      result
  }
  
@@ -1695,14 +1735,19 @@ index f38ce84..1424d0f 100644
                      return Some(payload.into_owned());
                  }
 diff --git a/crates/vf-proxy/src/lib.rs b/crates/vf-proxy/src/lib.rs
-index 0aea893..13a7868 100644
+index 0aea893..4c500cf 100644
 --- a/crates/vf-proxy/src/lib.rs
 +++ b/crates/vf-proxy/src/lib.rs
-@@ -154,10 +154,42 @@ static CONFIG: OnceLock<Config> = OnceLock::new();
+@@ -154,10 +154,47 @@ static CONFIG: OnceLock<Config> = OnceLock::new();
  /// the hooked functions, or all functions when statistics are on.
  static OWN_ENTRY: OnceLock<HashMap<usize, usize>> = OnceLock::new();
  
 +static DRIVER_VERSION: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
++
++/// Queried real driver CUDA version (`0` if not yet initialized or unavailable).
++pub(crate) fn driver_version() -> i32 {
++    DRIVER_VERSION.load(Relaxed)
++}
 +
 +/// Maximum PTX ISA version accepted by NVIDIA's driver for a given `cuDriverGetVersion` integer.
 +pub(crate) fn ptx_max_for_driver(version: i32) -> (u32, u32) {
@@ -1742,7 +1787,7 @@ index 0aea893..13a7868 100644
          let capability = policy.told_sm.map(|sm| ((sm / 10) as i32, (sm % 10) as i32));
          Config {
              adapt: var("VF_ADAPT").is_none_or(|v| v != "0"),
-@@ -201,8 +233,9 @@ const TRACE_ONLY: [usize; 4] = [
+@@ -201,8 +238,9 @@ const TRACE_ONLY: [usize; 4] = [
  /// of them lead to NVIDIA's own, and a call by their exported name passes through their entry here,
  /// which calls NVIDIA's and returns its answer, having counted the call (`COUNTS`, for `VF_STATS`):
  /// every call of `fault` there returns at once (`fault::on`).
@@ -1753,7 +1798,7 @@ index 0aea893..13a7868 100644
      idx::cuCtxSynchronize_v2,
      idx::cuStreamSynchronize,
      idx::cuStreamSynchronize_ptsz,
-@@ -260,7 +293,16 @@ fn real_library() -> Option<CString> {
+@@ -260,7 +298,16 @@ fn real_library() -> Option<CString> {
      if cfg!(test) {
          return None;
      }
@@ -1771,7 +1816,7 @@ index 0aea893..13a7868 100644
          "/usr/lib/x86_64-linux-gnu",
          "/usr/lib64",
          "/usr/lib",
-@@ -285,7 +327,7 @@ fn real_library() -> Option<CString> {
+@@ -285,7 +332,7 @@ fn real_library() -> Option<CString> {
          .map(|v| format!("libcuda.so.{v}"))
          .chain(["libcuda.so.1".to_string()]);
      for name in names {
@@ -1780,7 +1825,7 @@ index 0aea893..13a7868 100644
              let path = format!("{dir}/{name}");
              if usable(&path) {
                  return CString::new(path).ok();
-@@ -297,15 +339,8 @@ fn real_library() -> Option<CString> {
+@@ -297,15 +344,8 @@ fn real_library() -> Option<CString> {
  
  extern "C" fn init() {
      LOADED_IN.store(std::process::id(), Relaxed);
@@ -1796,7 +1841,7 @@ index 0aea893..13a7868 100644
      profile::open();
      let path = real_library();
      let handle = match &path {
-@@ -336,6 +371,21 @@ extern "C" fn init() {
+@@ -336,6 +376,21 @@ extern "C" fn init() {
              Relaxed,
          );
      }
@@ -1818,7 +1863,7 @@ index 0aea893..13a7868 100644
      // Hooked functions last: when NVIDIA exports one implementation under two names, lookups must
      // lead to the hook.
      let entries = if config.stats {
-@@ -456,3 +506,16 @@ static INIT: extern "C" fn() = init;
+@@ -456,3 +511,16 @@ static INIT: extern "C" fn() = init;
  #[used]
  #[unsafe(link_section = ".fini_array")]
  static FINI: extern "C" fn() = fini;
@@ -2693,24 +2738,6 @@ index 6ddae47..253b6f5 100755
 +    "$gen" check-bf16 "$out/bf16tc"
 +fi
  echo "forwarders in $out (report: $out/REPORT.txt)"
-diff --git a/scripts/build.sh b/scripts/build.sh
-index 74b29fc..87a84e0 100755
---- a/scripts/build.sh
-+++ b/scripts/build.sh
-@@ -29,4 +29,12 @@ install -m 755 "$CARGO_TARGET_DIR/release/libnvJitLink.so" dist/lib/.libnvJitLin
- mv -f dist/lib/.libnvJitLink.so.13.new dist/lib/libnvJitLink.so.13
- install -m 755 "$CARGO_TARGET_DIR/release/libvf_audit.so" dist/lib/.libvf_audit.so.new
- mv -f dist/lib/.libvf_audit.so.new dist/lib/libvf_audit.so
--echo "installed dist/lib/libcuda.so.1, libnvJitLink.so.13, libvf_audit.so and the VF compiler tools under dist/bin"
-+install -m 755 scripts/vf dist/bin/.vf.new
-+mv -f dist/bin/.vf.new dist/bin/vf
-+ln -sfn vf dist/bin/volta-forever
-+if [ -d toolkits/cuda-12.9.2/lib ] && [ -d toolkits/cuda-13.5.0/lib ]; then
-+    bash scripts/build-forwarders.sh dist/forward
-+elif [ "$(uname -m)" = aarch64 ] || [ -d /usr/local/cuda-12.6/lib64 ]; then
-+    bash scripts/build-forwarders.sh dist/forward
-+fi
-+echo "installed dist/lib/libcuda.so.1, libnvJitLink.so.13, libvf_audit.so, dist/bin/vf and tools"
 diff --git a/scripts/vf b/scripts/vf
 index c61cd6e..984c050 100755
 --- a/scripts/vf

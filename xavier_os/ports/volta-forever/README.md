@@ -14,7 +14,7 @@ rebuilt from `kernels.cu` via `scripts/build-bf16-kernels.sh`):
 - **`crates/vf-proxy`**:
   - Extracts and selects the 644-symbol Tegra R36 export table (`symbols/libcuda-540.5.0-r36-aarch64.txt`) on `aarch64`, gating `x86_64`-only `cuCtxSynchronize_v2` and `cuCtxGetDevice_v2`.
   - Adds AAPCS64 naked pass-through and atomic-counting trampolines in `build.rs` touching only `x16`/`x17` (saving `x9` transiently in `counted_*` and preserving `x0`–`x8`, `v0`–`v7`, `x30`, and `sp`).
-  - Adds AAPCS64 `noting_caller!` and caller-passing `naked_asm!` wrappers in `src/hooks.rs`, queries `cuGetProcAddress*` with `12060` fallback for CUDA `12.7+`/`13.0` queries, returns `0` for unsupported CUDA `12.7+` device attributes (`136..=147`) on valid devices, and uses `config().policy.device_sm` instead of hardcoded `(7, 0)` in capability hooks, `fit.rs`, and `lazy.rs`.
+  - Adds AAPCS64 `noting_caller!` and caller-passing `naked_asm!` wrappers in `src/hooks.rs`, queries `cuGetProcAddress*` with `12060` fallback for CUDA `12.7+`/`13.0` queries, returns `0` for unsupported CUDA `12.7+` device attributes (`136..=147`) on valid devices, aliases `cuEventElapsedTime_v2` to `cuEventElapsedTime` on `aarch64`, and uses `config().policy.device_sm` instead of hardcoded `(7, 0)` in capability hooks, `fit.rs`, and `lazy.rs`.
   - Adds `/usr/lib/aarch64-linux-gnu/nvidia` and `/usr/lib/aarch64-linux-gnu` to `REAL_LIBCUDA_PATHS` on `aarch64`, queries `cuDriverGetVersion` (`12060 -> ptx_max=(8,5)`, `12020 -> (8,2)`, `13000 -> (9,0)`), and defaults runtime `device_sm` to `72` on `aarch64`.
 - **`crates/vf-sass` & `crates/vf-adapt`**:
   - Adds `target_sm` (`70` default, `72` on Xavier) to `vf_sass::translate::Options` so translated cubins are tagged with `EF_CUDA_SM72` (`0x48` low byte) — empirically required on Tegra R36 `nvgpu` (which rejects `sm_70` `e_flags` with `CUDA_ERROR_INVALID_SOURCE = 300`, while executing `sm_70` SASS cleanly once tagged `72`).
@@ -32,7 +32,7 @@ rebuilt from `kernels.cu` via `scripts/build-bf16-kernels.sh`):
 
 ## Opt-in CUDA `13.0.2` Toolchain & Boundaries
 
-`install_cuda13_toolchain.sh` fetches and SHA-256-verifies 6 pinned NVIDIA `linux-sbsa` `FETCH-ONLY` archives (`cuda_nvcc 13.0.88`, `libnvvm 13.0.88`, `cuda_cudart 13.0.96`, `cuda_cccl 13.0.85`, `cuda_crt 13.0.88`, `libnvjitlink 13.0.88` headers) into `/opt/cuda-13.0`, wires link-time `.so` stubs to `/opt/volta-forever/forward/*`, and installs `/usr/local/bin/xavier-nvcc-13` and `/usr/local/bin/xavier-cuda-13-env` (with `VF_CUBLAS_BF16_TC=1` and `VF_CUBLAS_BF16_SKINNY=1` enabled by default; override with `=0`) without touching `/usr/local/cuda-12.6` or login `$PATH`.
+`install_cuda13_toolchain.sh` fetches and SHA-256-verifies 6 pinned NVIDIA `linux-sbsa` `FETCH-ONLY` archives (`cuda_nvcc 13.0.88`, `libnvvm 13.0.88`, `cuda_cudart 13.0.96`, `cuda_cccl 13.0.85`, `cuda_crt 13.0.88`, `libnvjitlink 13.0.88` headers) into `/opt/cuda-13.0`, wires link-time `.so` stubs to `/opt/volta-forever/forward/*`, and installs `/usr/local/bin/xavier-nvcc-13` (transparently rewriting `-arch=sm_72`/`compute_72` -> `sm_75`/`compute_75` and `-std=c++14` -> `c++17`), `/usr/local/bin/xavier-cuda-13-env` (with `VF_CUBLAS_BF16_TC=1` and `VF_CUBLAS_BF16_SKINNY=1` enabled by default; override with `=0`), and reversible `/usr/local/bin/xavier-cuda-select [12.6 | 13.0 | status]` without modifying `/usr/local/cuda-12.6` (login default stays `12.6`).
 
 **Honest scope & requirement:**
 - **Use `-cudart shared` (default in `xavier-nvcc-13`):** dynamically linked binaries bind `libcudart.so.13`, which `vf` forwards to `libcudart.so.12` on Tegra R36 (`driver 12060`). Statically linking `libcudart_static.a` embeds CUDA 13 internal `cuGetExportTable` checks that fail on Tegra driver `540.5.0` (`cudaErrorSoftwareValidityNotEstablished = 103`).
@@ -49,10 +49,13 @@ bash xavier_os/ports/volta-forever/build_and_test.sh
 # Build, test, and install to /opt/volta-forever + /usr/local/bin/vf:
 bash xavier_os/ports/volta-forever/build_and_test.sh --install
 
-# Install opt-in CUDA 13.0.2 toolchain (/opt/cuda-13.0 + xavier-nvcc-13 + xavier-cuda-13-env):
+# Install opt-in CUDA 13.0.2 toolchain (/opt/cuda-13.0 + xavier-nvcc-13 + xavier-cuda-13-env + xavier-cuda-select):
 bash xavier_os/ports/volta-forever/install_cuda13_toolchain.sh
 
-# Run full CUDA 13 + bf16tc + 10-library live verification suite:
+# Toggle login default cleanly without touching CUDA 12.6:
+xavier-cuda-select status
+
+# Run full CUDA 13 + bf16tc (cuBLAS + cublasLt) + 10-library + Gate E live verification suite:
 bash xavier_os/ports/volta-forever/test_cuda13_full.sh
 
 # Run standalone live sm_72 smoke tests against /opt/volta-forever:

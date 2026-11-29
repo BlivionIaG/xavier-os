@@ -48,7 +48,9 @@ modules directly to the live `nvgpu` UAPI on Xavier without modifying `nv_rs_cor
      elements, `0` mismatches).
    - **Kernel B (`wmma_matmul_16x16x16`):** Volta FP16 WMMA Tensor Core `16x16x16` HMMA
      (`wmma::mma_sync`), verified against CPU FP32 reference (`max_abs_diff < 1e-2` across `256`
-     output elements).
+     output elements), and **Kernel C (`wmma_gemm_256`)**, a tiled `256x256x256` (`16x16` blocks)
+     Volta FP16 WMMA Tensor Core GEMM verified elementwise across all `65,536` outputs (`max_abs_diff < 1e-2`)
+     with HMMA TFLOPS reporting.
 6. **Gate 6 — Zero-Syscall Batched `USERMODE_SUBMIT` Stress Benchmark:**
    Pre-binds one `USERMODE_SUBMIT` channel + `VOLTA_COMPUTE_A` with 100 pre-populated
    CB0/QMD/pushbuffer/GPFIFO slots, executes 100 consecutive hardware launches with **zero**
@@ -58,8 +60,14 @@ modules directly to the live `nvgpu` UAPI on Xavier without modifying `nv_rs_cor
    Instantiates `ControlNode<8, 64, StdRmAlloc>` populated with live `GV11B` (`0x15b`, `sm_72`)
    characteristics and floorsweeping metadata, verifying `NV_ESC_CARD_INFO`, `gpu_open`,
    `RM_ALLOC` (`0x41` / `0x80` / `0x2080` / `0x2081`), client controls (`CMD_PROBED_IDS`,
-   `CMD_ATTACHED_IDS`, `CMD_ID_INFO_V2`), and `rmapi::gpu::{arch_info, grmgr_fs_info}` all
-   return `NvStatus::OK`.
+   `CMD_ATTACHED_IDS`, `CMD_ID_INFO_V2`), `rmapi::gpu::{arch_info, grmgr_fs_info}`, and
+   unlocked `GV11B` device/subdevice `RM_CONTROL` (`CMD_NUM_SUBDEVICES`, `CMD_MC_GET_MANUFACTURER`,
+   `CMD_ARCH_INFO`) all return `NvStatus::OK`.
+8. **Gate 8 — Concurrent Dual-Channel `VOLTA_DMA_COPY_A` + `VOLTA_COMPUTE_A` Overlap:**
+   Opens two independent `USERMODE_SUBMIT` channels (`0xc3b5` Copy Engine + `0xc3c0` Compute) inside
+   one GPU address space, enqueues both engines concurrently before polling either completion
+   semaphore across `16` rounds (`1 MiB` copy + compute payload), verifies `0` mismatches,
+   `fd_delta=0`, and `CmaFree` stability.
 
 ## Files
 
@@ -71,13 +79,13 @@ modules directly to the live `nvgpu` UAPI on Xavier without modifying `nv_rs_cor
   channel setup, and zero-syscall usermode doorbell submission helpers.
 - `src/qmd.rs`: Parameterized Volta QMD 2.2 (`NVC3C0_QMDV02_02`) and pushbuffer encoder + unit tests.
 - `src/cubin.rs`: Zero-dependency 64-bit CUDA ELF cubin parser and CB0 packer + unit tests.
-- `src/main.rs`: Gate 1–7 runner (`nvdriver-gv11b-runner`).
-- `run_live_gv11b.sh`: Board verification script (`ldd`, live gates 1–7, offline `nvcc -arch=sm_72 -cubin`
-  fixture builds, `dmesg` check, `--rebuild`).
+- `src/main.rs`: Gate 1–8 runner (`nvdriver-gv11b-runner`).
+- `run_live_gv11b.sh`: Board verification script (`ldd`, live gates 1–8, offline `nvcc -arch=sm_72 -cubin`
+  fixture builds including `wmma_gemm_256`, `dmesg` check, `--rebuild`).
 
 ## Usage
 
-Run all 7 live gates on Xavier from a host with SSH configured:
+Run all 8 live gates on Xavier from a host with SSH configured:
 
 ```bash
 ssh xavier 'bash -s' < xavier_os/ports/nvdriver/gv11b_bridge/run_live_gv11b.sh
@@ -93,6 +101,6 @@ ssh xavier 'bash -s -- --rebuild' < xavier_os/ports/nvdriver/gv11b_bridge/run_li
 Select a specific gate, submission path, or cubin directly on Xavier:
 
 ```bash
-/opt/nvdriver-gv11b/bin/nvdriver-gv11b-runner [--gate1..--gate7] [--usermode|--submit-ioctl]
+/opt/nvdriver-gv11b/bin/nvdriver-gv11b-runner [--gate1..--gate8] [--usermode|--submit-ioctl]
 /opt/nvdriver-gv11b/bin/nvdriver-gv11b-runner --cubin <file.cubin> [--kernel <name>] [--grid XxYxZ] [--block XxYxZ]
 ```

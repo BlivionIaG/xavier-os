@@ -1,7 +1,7 @@
-diff --git i/kernel-open/Kbuild w/kernel-open/Kbuild
+diff --git a/kernel-open/Kbuild b/kernel-open/Kbuild
 index f7ec02f..8c96315 100644
---- i/kernel-open/Kbuild
-+++ w/kernel-open/Kbuild
+--- a/kernel-open/Kbuild
++++ b/kernel-open/Kbuild
 @@ -1,6 +1,6 @@
  # Diagnostic module only. Deliberately does not produce NVIDIA driver names.
  obj-m += nvidia_rs.o
@@ -10,10 +10,10 @@ index f7ec02f..8c96315 100644
  # Record Kbuild command metadata for modpost, as with shipped binary objects.
  quiet_cmd_rustcopy = RUSTOBJ $@
        cmd_rustcopy = cp $< $@
-diff --git i/kernel-open/nvidia/pci_driver.c w/kernel-open/nvidia/pci_driver.c
+diff --git a/kernel-open/nvidia/pci_driver.c b/kernel-open/nvidia/pci_driver.c
 index 620f933..8caddc3 100644
---- i/kernel-open/nvidia/pci_driver.c
-+++ w/kernel-open/nvidia/pci_driver.c
+--- a/kernel-open/nvidia/pci_driver.c
++++ b/kernel-open/nvidia/pci_driver.c
 @@ -8,6 +8,7 @@
  #include <linux/string.h>
  #include "pci_adapter.h"
@@ -44,11 +44,11 @@ index 620f933..8caddc3 100644
      pci_unregister_driver(&nv_rs_driver);
      /* External GPU leases pin the module. Base-only removal may queue cleanup
       * during exit; the owner queue waits for every pending timer/worker owner. */
-diff --git i/kernel-open/nvidia/platform_driver.c w/kernel-open/nvidia/platform_driver.c
+diff --git a/kernel-open/nvidia/platform_driver.c b/kernel-open/nvidia/platform_driver.c
 new file mode 100644
 index 0000000..931826e
 --- /dev/null
-+++ w/kernel-open/nvidia/platform_driver.c
++++ b/kernel-open/nvidia/platform_driver.c
 @@ -0,0 +1,678 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/* Opt-in Tegra194 internal GV11B (0x15b, nvidia,gv11b) platform driver shim. */
@@ -728,11 +728,11 @@ index 0000000..931826e
 +    platform_driver_unregister(&nv_rs_platform_driver);
 +    platform_driver_registered = false;
 +}
-diff --git i/kernel-open/nvidia/platform_driver.h w/kernel-open/nvidia/platform_driver.h
+diff --git a/kernel-open/nvidia/platform_driver.h b/kernel-open/nvidia/platform_driver.h
 new file mode 100644
 index 0000000..3c536a9
 --- /dev/null
-+++ w/kernel-open/nvidia/platform_driver.h
++++ b/kernel-open/nvidia/platform_driver.h
 @@ -0,0 +1,39 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +#ifndef NV_RS_PLATFORM_DRIVER_H
@@ -773,10 +773,10 @@ index 0000000..3c536a9
 +int nv_rs_platform_irq_nonstall(const struct nv_rs_platform_gpu *g);
 +unsigned int nv_rs_platform_dma_bits(const struct nv_rs_platform_gpu *g);
 +#endif
-diff --git i/kernel-open/nvidia/rmapi_node.c w/kernel-open/nvidia/rmapi_node.c
+diff --git a/kernel-open/nvidia/rmapi_node.c b/kernel-open/nvidia/rmapi_node.c
 index fd92f75..1dc009c 100644
---- i/kernel-open/nvidia/rmapi_node.c
-+++ w/kernel-open/nvidia/rmapi_node.c
+--- a/kernel-open/nvidia/rmapi_node.c
++++ b/kernel-open/nvidia/rmapi_node.c
 @@ -1156,22 +1156,25 @@ static struct miscdevice nv_rs_rmapi_device = {
  
  /* Lists the GPU on the control node and creates its device node
@@ -933,10 +933,10 @@ index fd92f75..1dc009c 100644
  int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id)
  {
      u32 domain = (gpu_id >> 16) & 0xffffU;
-diff --git i/kernel-open/nvidia/rmapi_node.h w/kernel-open/nvidia/rmapi_node.h
+diff --git a/kernel-open/nvidia/rmapi_node.h b/kernel-open/nvidia/rmapi_node.h
 index a5de029..b53cf14 100644
---- i/kernel-open/nvidia/rmapi_node.h
-+++ w/kernel-open/nvidia/rmapi_node.h
+--- a/kernel-open/nvidia/rmapi_node.h
++++ b/kernel-open/nvidia/rmapi_node.h
 @@ -1,8 +1,31 @@
  /* SPDX-License-Identifier: GPL-2.0 */
  #ifndef NV_RS_RMAPI_NODE_H
@@ -982,19 +982,19 @@ index a5de029..b53cf14 100644
  void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev);
  u32 nv_rs_rmapi_handle_rc_fault(u32 gpu_id, u64 inst_ptr, u64 fault_va, u32 xid_code);
  #endif
-diff --git i/src/nvidia/src/gpu.rs w/src/nvidia/src/gpu.rs
+diff --git a/src/nvidia/src/gpu.rs b/src/nvidia/src/gpu.rs
 index eb4d2a2..c544613 100644
---- i/src/nvidia/src/gpu.rs
-+++ w/src/nvidia/src/gpu.rs
+--- a/src/nvidia/src/gpu.rs
++++ b/src/nvidia/src/gpu.rs
 @@ -584,3 +584,4 @@ pub mod registers;
  
  pub mod gpu_arch;
  pub mod gv100;
 +pub mod gv11b_fw;
-diff --git i/src/nvidia/src/gpu/chip_arch.rs w/src/nvidia/src/gpu/chip_arch.rs
+diff --git a/src/nvidia/src/gpu/chip_arch.rs b/src/nvidia/src/gpu/chip_arch.rs
 index d83a25d..630c4d4 100644
---- i/src/nvidia/src/gpu/chip_arch.rs
-+++ w/src/nvidia/src/gpu/chip_arch.rs
+--- a/src/nvidia/src/gpu/chip_arch.rs
++++ b/src/nvidia/src/gpu/chip_arch.rs
 @@ -94,7 +94,7 @@ impl ArchFamily {
              0x11 => Some(Self::Maxwell1),
              0x12 => Some(Self::Maxwell2),
@@ -1092,11 +1092,11 @@ index d83a25d..630c4d4 100644
          // T234 (Orin) direct and 0x23a -> 0x234 alias from hardware::soc_key
          let t234 = tegra_soc_profile_for_boot0(0x0000_2340).unwrap();
          assert_eq!(t234.soc_id, TegraSocId::T234);
-diff --git i/src/nvidia/src/gpu/gv11b_fw.rs w/src/nvidia/src/gpu/gv11b_fw.rs
+diff --git a/src/nvidia/src/gpu/gv11b_fw.rs b/src/nvidia/src/gpu/gv11b_fw.rs
 new file mode 100644
 index 0000000..25e125d
 --- /dev/null
-+++ w/src/nvidia/src/gpu/gv11b_fw.rs
++++ b/src/nvidia/src/gpu/gv11b_fw.rs
 @@ -0,0 +1,454 @@
 +//! Tegra194 (Xavier / `GV11B`, `0x15b`) `#![no_std]` firmware header validators
 +//! and bring-up capability policy.
@@ -1552,10 +1552,10 @@ index 0000000..25e125d
 +        assert_eq!(parse_netlist(&bad).err(), Some(gr_netlist::Error::Budget));
 +    }
 +}
-diff --git i/src/nvidia/src/mmu.rs w/src/nvidia/src/mmu.rs
+diff --git a/src/nvidia/src/mmu.rs b/src/nvidia/src/mmu.rs
 index 9730536..0cec480 100644
---- i/src/nvidia/src/mmu.rs
-+++ w/src/nvidia/src/mmu.rs
+--- a/src/nvidia/src/mmu.rs
++++ b/src/nvidia/src/mmu.rs
 @@ -5,6 +5,7 @@ pub enum Architecture {
      Maxwell,
      Pascal,
@@ -1600,10 +1600,10 @@ index 9730536..0cec480 100644
                  a << 8
              } else {
                  ((a & mask(25)) << 8) | ((a >> 25) << 36) | (peer << 33)
-diff --git i/src/nvidia/src/mmu/arena_tables.rs w/src/nvidia/src/mmu/arena_tables.rs
+diff --git a/src/nvidia/src/mmu/arena_tables.rs b/src/nvidia/src/mmu/arena_tables.rs
 index c3d429f..7dcb9a0 100644
---- i/src/nvidia/src/mmu/arena_tables.rs
-+++ w/src/nvidia/src/mmu/arena_tables.rs
+--- a/src/nvidia/src/mmu/arena_tables.rs
++++ b/src/nvidia/src/mmu/arena_tables.rs
 @@ -129,6 +129,7 @@ impl<'a, B: Pool> Tree<'a, B> {
              arch,
              Architecture::Pascal
@@ -1612,10 +1612,10 @@ index c3d429f..7dcb9a0 100644
                  | Architecture::Turing
                  | Architecture::Ampere
          ) || nodes.is_empty()
-diff --git i/src/nvidia/src/mmu/table_store.rs w/src/nvidia/src/mmu/table_store.rs
+diff --git a/src/nvidia/src/mmu/table_store.rs b/src/nvidia/src/mmu/table_store.rs
 index cd386dd..1ae4b6e 100644
---- i/src/nvidia/src/mmu/table_store.rs
-+++ w/src/nvidia/src/mmu/table_store.rs
+--- a/src/nvidia/src/mmu/table_store.rs
++++ b/src/nvidia/src/mmu/table_store.rs
 @@ -155,6 +155,7 @@ impl<B: CpuAccessBackend, const N: usize> TableStore<B, N> {
              self.arch,
              Architecture::Pascal
@@ -1624,10 +1624,10 @@ index cd386dd..1ae4b6e 100644
                  | Architecture::Turing
                  | Architecture::Ampere
          )
-diff --git i/src/nvidia/src/mmu/tests.rs w/src/nvidia/src/mmu/tests.rs
+diff --git a/src/nvidia/src/mmu/tests.rs b/src/nvidia/src/mmu/tests.rs
 index b1f3984..7ba586c 100644
---- i/src/nvidia/src/mmu/tests.rs
-+++ w/src/nvidia/src/mmu/tests.rs
+--- a/src/nvidia/src/mmu/tests.rs
++++ b/src/nvidia/src/mmu/tests.rs
 @@ -222,3 +222,87 @@ fn inherited_encoders() {
          .page_sizes
          .contains(&G256));
@@ -1715,4 +1715,225 @@ index b1f3984..7ba586c 100644
 +        encode_pte(Architecture::VoltaIntegrated, sys_ncoh, M512),
 +        Err(Error::UnsupportedPage)
 +    );
++}
+diff --git a/src/nvidia/src/rmapi/gpu.rs b/src/nvidia/src/rmapi/gpu.rs
+index 64af5fc..959006a 100644
+--- a/src/nvidia/src/rmapi/gpu.rs
++++ b/src/nvidia/src/rmapi/gpu.rs
+@@ -2619,11 +2619,20 @@ impl GpuFacts {
+         let revision = (boot0 >> 4 & 0xf) << 4 | boot0 & 0xf;
+         [architecture, implementation, revision]
+     }
+-    /// The chip the commands of this module were established for.
++    /// The chip the commands of this module were established for (`GV100`, `0x140:0`).
+     pub fn is_gv100(&self) -> bool {
+         let [architecture, implementation, _] = self.arch();
+         (architecture, implementation) == (0x140, 0)
+     }
++    /// Tegra194 Xavier integrated Volta GPU (`GV11B`, `0x150:0xb` / `0x15b`).
++    pub fn is_gv11b(&self) -> bool {
++        let [architecture, implementation, _] = self.arch();
++        (architecture, implementation) == (0x150, 0xb)
++    }
++    /// Discrete (`GV100`) or integrated Xavier (`GV11B`) Volta GPU.
++    pub fn is_volta(&self) -> bool {
++        self.is_gv100() || self.is_gv11b()
++    }
+ }
+ 
+ /// System-wide inputs of the commands above.
+@@ -3758,9 +3767,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
+         if !self
+             .gpus
+             .facts_mut(device.gpu_id)
+-            .is_some_and(|facts| facts.is_gv100())
++            .is_some_and(|facts| facts.is_volta())
+         {
+-            // The format constants of `vaspace` are a GV100's.
++            // The format constants of `vaspace` are Volta (GV100 / GV11B).
+             return status::NOT_SUPPORTED;
+         }
+         let default = (device.va_mode != 2 && device.va_plain).then_some(VaSpace::DEVICE_DEFAULT);
+@@ -3954,7 +3963,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
+         if !self
+             .gpus
+             .facts_mut(device.gpu_id)
+-            .is_some_and(|facts| facts.is_gv100())
++            .is_some_and(|facts| facts.is_volta())
+         {
+             return status::NOT_SUPPORTED;
+         }
+@@ -3985,7 +3994,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
+             return status::INVALID_OBJECT_PARENT;
+         };
+         let region = match self.gpus.facts_mut(device.gpu_id) {
+-            Some(facts) if facts.is_gv100() => facts.video,
++            Some(facts) if facts.is_volta() => facts.video,
+             _ => None,
+         };
+         let Some(region) = region else {
+@@ -4313,7 +4322,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
+         if !self
+             .gpus
+             .facts_mut(device.gpu_id)
+-            .is_some_and(|facts| facts.is_gv100())
++            .is_some_and(|facts| facts.is_volta())
+         {
+             return Err(status::NOT_SUPPORTED);
+         }
+@@ -5058,8 +5067,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
+             // The GPU left the driver while the object was alive.
+             return status::INVALID_STATE;
+         };
+-        if !gpu.is_gv100() {
+-            // The bodies below were established for a GV100 only.
++        if !gpu.is_volta() {
++            // The bodies below are for Volta (GV100 and integrated Xavier GV11B).
+             return status::NOT_SUPPORTED;
+         }
+         match method.id {
+diff --git a/src/nvidia/src/rmapi/gpu_tests.rs b/src/nvidia/src/rmapi/gpu_tests.rs
+index 053af7e..7431a71 100644
+--- a/src/nvidia/src/rmapi/gpu_tests.rs
++++ b/src/nvidia/src/rmapi/gpu_tests.rs
+@@ -2818,3 +2818,140 @@ fn ctrl_ext9_and_ext10_complete_100pct_580_table() {
+     assert_eq!(ctrl_ext9::dispatch(0xDEAD_BEEF, &mut []), None);
+     assert_eq!(ctrl_ext10::dispatch(0xDEAD_BEEF, &mut []), None);
+ }
++
++#[test]
++fn gv11b_volta_device_and_subdevice_controls_succeed_while_non_volta_is_rejected() {
++    use crate::rmapi::client::UserWrites;
++    use crate::rmapi::escape;
++    use crate::rmapi::node::{Call, ControlNode, Step};
++    use crate::rmapi::server::Caller;
++    use crate::rmapi::system::Gpu;
++    use nv_rs_abi::{CardInfo, PciInfo, RmControl, Wire};
++
++    let run_for_boot0 = |boot0: u32, device_id: u16| -> (GpuFacts, u32, u32, u32) {
++        let mut node = ControlNode::<8, 64>::new();
++        let gpu_id = u32::from(device_id);
++        let facts = GpuFacts::new(boot0, (u32::from(device_id) << 16) | 0x10de, 0, boot0 as u8);
++        let facts_copy = facts.clone();
++        node.gpus
++            .add(Gpu {
++                card: CardInfo {
++                    valid: 0,
++                    pci_info: PciInfo {
++                        domain: 0,
++                        bus: 0,
++                        slot: 0,
++                        function: 0,
++                        vendor_id: 0x10de,
++                        device_id,
++                    },
++                    gpu_id,
++                    interrupt_line: 0,
++                    reg_address: 0x1700_0000,
++                    reg_size: 0x0100_0000,
++                    fb_address: 0,
++                    fb_size: 0,
++                    minor_number: 0,
++                    dev_name: [0; 10],
++                },
++                extra: 0,
++                excluded: false,
++                attached: None,
++                facts: Some(facts),
++                opens: 0,
++            })
++            .unwrap();
++        node.gpu_open(0).unwrap();
++
++        let who = Caller {
++            owner: 1,
++            pid: 1,
++            admin: false,
++            gpu_access: 1,
++            pinned: false,
++        };
++        let mut exec = |esc: u32, top: &mut [u8], params: &mut [u8]| -> i32 {
++            let call = Call {
++                caller: who,
++                escape: esc,
++                control_node: true,
++            };
++            let mut writes = UserWrites::default();
++            match node.prepare(&call, top) {
++                Step::Finish(rc) => rc,
++                Step::Copy { .. } => node.execute(&call, top, params, &mut writes),
++            }
++        };
++
++        let mut root_req = [0u8; 0x30];
++        assert_eq!(exec(escape::RM_ALLOC, &mut root_req, &mut []), 0);
++        let client = u32::from_le_bytes(root_req[8..12].try_into().unwrap());
++
++        let mut dev_params = [0u8; 56];
++        dev_params[4..8].copy_from_slice(&client.to_le_bytes());
++        dev_params[48] = 2;
++        let mut dev_req = [0u8; 0x30];
++        dev_req[0..4].copy_from_slice(&client.to_le_bytes());
++        dev_req[4..8].copy_from_slice(&client.to_le_bytes());
++        dev_req[12..16].copy_from_slice(&0x80u32.to_le_bytes());
++        dev_req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
++        assert_eq!(exec(escape::RM_ALLOC, &mut dev_req, &mut dev_params), 0);
++        let device = u32::from_le_bytes(dev_req[8..12].try_into().unwrap());
++
++        let mut sub_params = [0u8; 4];
++        let mut sub_req = [0u8; 0x30];
++        sub_req[0..4].copy_from_slice(&client.to_le_bytes());
++        sub_req[4..8].copy_from_slice(&device.to_le_bytes());
++        sub_req[12..16].copy_from_slice(&0x2080u32.to_le_bytes());
++        sub_req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
++        assert_eq!(exec(escape::RM_ALLOC, &mut sub_req, &mut sub_params), 0);
++        let subdevice = u32::from_le_bytes(sub_req[8..12].try_into().unwrap());
++
++        let mut ctrl = |obj: u32, cmd: u32, params: &mut [u8]| -> u32 {
++            let mut top = [0u8; RmControl::SIZE];
++            RmControl {
++                h_client: client,
++                h_object: obj,
++                cmd,
++                flags: 0,
++                params: 0x1000,
++                params_size: params.len() as u32,
++                status: 0,
++            }
++            .encode(&mut top)
++            .unwrap();
++            assert_eq!(exec(escape::RM_CONTROL, &mut top, params), 0);
++            RmControl::decode(&top).unwrap().status
++        };
++
++        let mut p_num_sub = [0u8; 4];
++        let st_num_sub = ctrl(device, CMD_NUM_SUBDEVICES, &mut p_num_sub);
++        let num_sub = u32::from_le_bytes(p_num_sub);
++
++        let mut p_mfg = [0u8; 4];
++        let st_mfg = ctrl(subdevice, CMD_MC_GET_MANUFACTURER, &mut p_mfg);
++
++        (facts_copy, st_num_sub, num_sub, st_mfg)
++    };
++
++    let (gv100, st_sub_100, num_100, st_mfg_100) = run_for_boot0(0x1400_00a1, 0x1db5);
++    assert!(gv100.is_gv100());
++    assert!(!gv100.is_gv11b());
++    assert!(gv100.is_volta());
++    assert_eq!(st_sub_100, status::OK.0);
++    assert_eq!(num_100, 1);
++    assert_eq!(st_mfg_100, status::OK.0);
++
++    let (gv11b, st_sub_11b, num_11b, st_mfg_11b) = run_for_boot0(0x15b0_00a2, 0x15b0);
++    assert!(!gv11b.is_gv100());
++    assert!(gv11b.is_gv11b());
++    assert!(gv11b.is_volta());
++    assert_eq!(st_sub_11b, status::OK.0);
++    assert_eq!(num_11b, 1);
++    assert_eq!(st_mfg_11b, status::OK.0);
++
++    let (tu102, st_sub_other, _, st_mfg_other) = run_for_boot0(0x1620_00a1, 0x1e04);
++    assert!(!tu102.is_volta());
++    assert_eq!(st_sub_other, status::NOT_SUPPORTED.0);
++    assert_eq!(st_mfg_other, status::NOT_SUPPORTED.0);
 +}

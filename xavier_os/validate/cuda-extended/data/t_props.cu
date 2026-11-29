@@ -22,7 +22,7 @@ int main() {
   cudx_info("attr unified_addressing=%d managed_memory=%d concurrent_managed_access=%d pageable_memory_access=%d direct_managed_from_host=%d can_map_host=%d", p.unifiedAddressing,
             at(cudaDevAttrManagedMemory), at(cudaDevAttrConcurrentManagedAccess), at(cudaDevAttrPageableMemoryAccess), at(cudaDevAttrDirectManagedMemAccessFromHost), p.canMapHostMemory);
   cudx_info("attr concurrent_kernels=%d async_engines=%d cooperative_launch=%d compute_mode=%d ecc=%d memory_pools=%d stream_priorities=%d host_native_atomics=%d", p.concurrentKernels, p.asyncEngineCount,
-            at(cudaDevAttrCooperativeLaunch), p.computeMode, p.ECCEnabled, at(cudaDevAttrMemoryPoolsSupported), p.streamPrioritiesSupported, at(cudaDevAttrHostNativeAtomicSupported));
+            at(cudaDevAttrCooperativeLaunch), at(cudaDevAttrComputeMode), p.ECCEnabled, at(cudaDevAttrMemoryPoolsSupported), p.streamPrioritiesSupported, at(cudaDevAttrHostNativeAtomicSupported));
   if (p.major != 7 || p.minor != 2) cudx_result("WARN", "compute capability %d.%d is not 7.2", p.major, p.minor);
   else cudx_result("PASS", "sm_%d%d %d SMs driver=%d runtime=%d", p.major, p.minor, p.multiProcessorCount, drv, rt);
   return 0;

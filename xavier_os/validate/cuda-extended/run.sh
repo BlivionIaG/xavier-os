@@ -339,9 +339,10 @@ chk_CUDX_01() {
   done
   if ((${#failed[@]})); then bad "build failed: ${failed[*]} ($(grep -h -m1 -E 'error' "$WORK/${failed[0]}.build.log" | cut -c1-200))"; return 0; fi
   local co=${CUDX_CUOBJDUMP:-$CUDA_HOME/bin/cuobjdump}
+  local expected_arch=${CUDX_EXPECT_SM:-sm_72}
   if [[ -x $co ]]; then
     o=$("${ENVCMD[@]}" "$co" -lelf "${BUILT_EXE[t_props]}" 2>&1)
-    [[ $o == *sm_72* ]] && ok "nvcc $v built $n programs; ${BUILT_EXE[t_props]##*/} embeds sm_72 SASS" || bad "no sm_72 ELF in t_props: $(head -n1 <<<"$o")"
+    [[ $o == *"$expected_arch"* ]] && ok "nvcc $v built $n programs; ${BUILT_EXE[t_props]##*/} embeds $expected_arch SASS" || bad "no $expected_arch ELF in t_props: $(head -n1 <<<"$o")"
   else
     warn "cuobjdump not found at $co: built $n programs but the sm_72 SASS was not inspected"
   fi

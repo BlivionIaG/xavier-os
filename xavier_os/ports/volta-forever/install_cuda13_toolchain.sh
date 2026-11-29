@@ -170,14 +170,36 @@ set -euo pipefail
 CUDA13_PREFIX="${CUDA13_PREFIX}"
 VF_PREFIX="${VF_PREFIX}"
 EXTRA_ARGS=()
+USER_ARGS=()
 
 has_ccbin=0
 has_cudart=0
+expect_arch_val=0
+expect_std_val=0
 for arg in "\$@"; do
-    case "\$arg" in
-        -ccbin|--compiler-bindir|-ccbin=*|--compiler-bindir=*) has_ccbin=1 ;;
-        -cudart|--cudart|-cudart=*|--cudart=*) has_cudart=1 ;;
-    esac
+    if [[ "\$expect_arch_val" -eq 1 ]]; then
+        arg="\${arg//sm_72/sm_75}"
+        arg="\${arg//compute_72/compute_75}"
+        expect_arch_val=0
+    elif [[ "\$expect_std_val" -eq 1 ]]; then
+        [[ "\$arg" == "c++14" ]] && arg="c++17"
+        expect_std_val=0
+    else
+        case "\$arg" in
+            -ccbin|--compiler-bindir|-ccbin=*|--compiler-bindir=*) has_ccbin=1 ;;
+            -cudart|--cudart|-cudart=*|--cudart=*) has_cudart=1 ;;
+            -arch|--gpu-architecture|-gencode|--generate-code) expect_arch_val=1 ;;
+            -std|--std) expect_std_val=1 ;;
+            -arch=*|--gpu-architecture=*|-gencode=*|--generate-code=*)
+                arg="\${arg//sm_72/sm_75}"
+                arg="\${arg//compute_72/compute_75}"
+                ;;
+            -std=c++14|--std=c++14)
+                arg="\${arg/c++14/c++17}"
+                ;;
+        esac
+    fi
+    USER_ARGS+=("\$arg")
 done
 
 if [[ "\$has_ccbin" -eq 0 && -x /usr/bin/g++-12 ]]; then
@@ -191,7 +213,7 @@ if [[ "\$has_cudart" -eq 0 ]]; then
 fi
 EXTRA_ARGS+=("-L\${CUDA13_PREFIX}/lib64")
 
-exec "\${CUDA13_PREFIX}/bin/nvcc" "\${EXTRA_ARGS[@]}" "\$@"
+exec "\${CUDA13_PREFIX}/bin/nvcc" "\${EXTRA_ARGS[@]}" "\${USER_ARGS[@]}"
 EOF
 sudo chmod 755 /usr/local/bin/xavier-nvcc-13
 
@@ -219,5 +241,83 @@ exec "${VF_PREFIX}/bin/vf" "\$@"
 EOF
 sudo chmod 755 /usr/local/bin/xavier-cuda-13-env
 
+sudo tee /usr/local/bin/xavier-cuda-select >/dev/null <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+
+PROFILE_DROPIN="/etc/profile.d/zz-xavier-cuda-13.sh"
+LEGACY_DROPIN="/etc/profile.d/95-xavier-cuda-13.sh"
+CUDA12_DIR="/usr/local/cuda-12.6"
+CUDA13_DIR="${CUDA13_PREFIX}"
+VF_DIR="${VF_PREFIX}"
+
+cmd="\${1:-status}"
+case "\$cmd" in
+    status)
+        if [[ -f "\$PROFILE_DROPIN" ]]; then
+            echo "login_default=13.0 (drop-in: \$PROFILE_DROPIN)"
+        else
+            echo "login_default=12.6 (native zero-shim default)"
+        fi
+        if [[ -x "\${CUDA12_DIR}/bin/nvcc" ]]; then
+            echo "cuda_12_6=\$("\${CUDA12_DIR}/bin/nvcc" --version | grep -oE 'release [0-9.]+, V[0-9.]+' || echo present)"
+        else
+            echo "cuda_12_6=absent"
+        fi
+        if [[ -x "\${CUDA13_DIR}/bin/nvcc" ]]; then
+            echo "cuda_13_0=\$("\${CUDA13_DIR}/bin/nvcc" --version | grep -oE 'release [0-9.]+, V[0-9.]+' || echo present)"
+        else
+            echo "cuda_13_0=absent"
+        fi
+        if [[ -x "\${VF_DIR}/bin/vf" ]]; then
+            echo "volta_forever=present (\${VF_DIR})"
+        else
+            echo "volta_forever=absent"
+        fi
+        ;;
+    13.0)
+        [[ -x "\${CUDA13_DIR}/bin/nvcc" ]] || { echo "error: \${CUDA13_DIR}/bin/nvcc not found" >&2; exit 1; }
+        [[ -x "\${VF_DIR}/bin/vf" ]] || { echo "error: \${VF_DIR}/bin/vf not found" >&2; exit 1; }
+        if [[ "\$(id -u)" -ne 0 ]]; then
+            echo "error: switching login default requires root (run with sudo)" >&2
+            exit 1
+        fi
+        rm -f "\$LEGACY_DROPIN"
+        cat > "\$PROFILE_DROPIN" <<'PROFILE_EOF'
+# Opt-in login default for CUDA 13.0.2 toolchain (managed by xavier-cuda-select).
+# Sorts after /etc/profile.d/xavier-userland.sh so login shells pick CUDA 13.0 + volta-forever.
+export CUDA_HOME=/opt/cuda-13.0
+export CUDA_PATH=/opt/cuda-13.0
+export PATH="/opt/cuda-13.0/bin:\${PATH}"
+export NVCC_PREPEND_FLAGS="-ccbin /usr/bin/g++-12 -isystem /opt/volta-forever/nvcc-host -cudart shared -L/opt/cuda-13.0/lib64"
+export CUDAHOSTCXX=/usr/bin/g++-12
+export CUDAARCHS=75
+export LD_LIBRARY_PATH="/opt/volta-forever/forward/bf16tc:/opt/volta-forever/forward:/opt/volta-forever/lib\${LD_LIBRARY_PATH:+:\${LD_LIBRARY_PATH}}"
+export VF_CUBLAS_BF16_TC="\${VF_CUBLAS_BF16_TC:-1}"
+export VF_CUBLAS_BF16_SKINNY="\${VF_CUBLAS_BF16_SKINNY:-1}"
+PROFILE_EOF
+        chmod 644 "\$PROFILE_DROPIN"
+        echo "Login shell default set to CUDA 13.0 (/opt/cuda-13.0 via \$PROFILE_DROPIN; native 12.6 preserved)"
+        ;;
+    12.6)
+        if [[ "\$(id -u)" -ne 0 ]]; then
+            echo "error: switching login default requires root (run with sudo)" >&2
+            exit 1
+        fi
+        rm -f "\$PROFILE_DROPIN" "\$LEGACY_DROPIN"
+        echo "Login shell default restored to native zero-shim CUDA 12.6"
+        ;;
+    -h|--help|help)
+        echo "Usage: xavier-cuda-select [12.6 | 13.0 | status]"
+        ;;
+    *)
+        echo "Usage: xavier-cuda-select [12.6 | 13.0 | status]" >&2
+        exit 2
+        ;;
+esac
+EOF
+sudo chmod 755 /usr/local/bin/xavier-cuda-select
+
 echo "CUDA 13.0.2 toolchain installed cleanly:"
 /usr/local/bin/xavier-nvcc-13 --version | tail -n 2
+/usr/local/bin/xavier-cuda-select status
