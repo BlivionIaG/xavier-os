@@ -459,10 +459,10 @@ chk_CUDX_16() {
   state_t=absent; [[ -n $trt ]] && state_t=present
   info "cuDNN: $state_c ${cudnn}; TensorRT: $state_t ${trt}"
   local rel; rel=$(toolkit_release)
-  if [[ -z ${_ENVSAVE[EXPECT_CUDNN]:-}${_ENVSAVE[EXPECT_TENSORRT]:-} && $rel == 12.6 ]]; then
-    # The native 12.6 stack carries its own optional libraries (cuDNN 9 present, TensorRT 10 absent); the
-    # 12.2-era expectations in thresholds.conf describe the JetPack set, so 12.6 presence is reported, not judged.
-    info "selected toolkit 12.6: optional-library presence is reported, not judged"
+  if [[ -z ${_ENVSAVE[EXPECT_CUDNN]:-}${_ENVSAVE[EXPECT_TENSORRT]:-} && ( $rel == 12.6 || $rel == 13.0 ) ]]; then
+    # The native 12.6 stack (and opt-in CUDA 13 forwarders atop it) carries its own optional libraries (cuDNN 9 present, TensorRT 10 absent); the
+    # 12.2-era expectations in thresholds.conf describe the JetPack set, so 12.6/13.0 presence is reported, not judged.
+    info "selected toolkit $rel: optional-library presence is reported, not judged"
     ok "cuDNN $state_c, TensorRT $state_t inside toolkit $rel"
     return
   fi

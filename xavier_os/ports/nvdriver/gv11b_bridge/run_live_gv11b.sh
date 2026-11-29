@@ -269,11 +269,65 @@ extern "C" __global__ void wmma_gemm_smem_512(const half *a, const half *b, floa
 }
 EOF
 
+    cat > "${CUBIN_TMP}/wmma_gemm_smem_1024.cu" <<'EOF'
+#include <mma.h>
+using namespace nvcuda;
+
+extern "C" __global__ void wmma_gemm_smem_1024(const half *a, const half *b, float *c, int n) {
+    // +8 half padding preserves 16-byte alignment for vectorized LDG.128 and WMMA while eliminating SMEM bank conflicts.
+    __shared__ half As[32][40];
+    __shared__ half Bs[32][40];
+
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int warp_row = (warp_id >> 1) * 16;
+    const int warp_col = (warp_id & 1) * 16;
+    const int cta_row = blockIdx.y * 32;
+    const int cta_col = blockIdx.x * 32;
+    const int r = tid >> 2;
+    const int col = (tid & 3) * 8;
+
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a_frag;
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> b_frag;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> c_frag;
+    wmma::fill_fragment(c_frag, 0.0f);
+
+    for (int kt = 0; kt < n; kt += 32) {
+        *(uint4 *)&As[r][col] = *(const uint4 *)&a[(cta_row + r) * n + (kt + col)];
+        *(uint4 *)&Bs[r][col] = *(const uint4 *)&b[(kt + r) * n + (cta_col + col)];
+        __syncthreads();
+
+        for (int ks = 0; ks < 32; ks += 16) {
+            wmma::load_matrix_sync(a_frag, &As[warp_row][ks], 40);
+            wmma::load_matrix_sync(b_frag, &Bs[ks][warp_col], 40);
+            wmma::mma_sync(c_frag, a_frag, b_frag, c_frag);
+        }
+        __syncthreads();
+    }
+    wmma::store_matrix_sync(c + (cta_row + warp_row) * n + (cta_col + warp_col), c_frag, n, wmma::mem_row_major);
+}
+EOF
+
+    cat > "${CUBIN_TMP}/swiglu_f32.cu" <<'EOF'
+#include <cuda_fp16.h>
+
+extern "C" __global__ void swiglu_f32(const float *gate, const float *up, half *out, int n) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        float g = gate[idx];
+        float silu = g / (1.0f + expf(-g));
+        out[idx] = __float2half(silu * up[idx]);
+    }
+}
+EOF
+
     echo "[gate5] Compiling sm_72 cubin fixtures via ${NVCC_BIN} -arch=sm_72 -cubin..."
     "$NVCC_BIN" "${NVCC_EXTRA[@]}" -arch=sm_72 -cubin "${CUBIN_TMP}/axpy_kernel.cu" -o "${CUBIN_TMP}/axpy_kernel.cubin"
     "$NVCC_BIN" "${NVCC_EXTRA[@]}" -arch=sm_72 -cubin "${CUBIN_TMP}/wmma_matmul.cu" -o "${CUBIN_TMP}/wmma_matmul.cubin"
     "$NVCC_BIN" "${NVCC_EXTRA[@]}" -arch=sm_72 -cubin "${CUBIN_TMP}/wmma_gemm_256.cu" -o "${CUBIN_TMP}/wmma_gemm_256.cubin"
     "$NVCC_BIN" "${NVCC_EXTRA[@]}" -arch=sm_72 -cubin "${CUBIN_TMP}/wmma_gemm_smem_512.cu" -o "${CUBIN_TMP}/wmma_gemm_smem_512.cubin"
+    "$NVCC_BIN" "${NVCC_EXTRA[@]}" -arch=sm_72 -cubin "${CUBIN_TMP}/wmma_gemm_smem_1024.cu" -o "${CUBIN_TMP}/wmma_gemm_smem_1024.cubin"
+    "$NVCC_BIN" "${NVCC_EXTRA[@]}" -arch=sm_72 -cubin "${CUBIN_TMP}/swiglu_f32.cu" -o "${CUBIN_TMP}/swiglu_f32.cubin"
 
     echo "[gate5] Executing Kernel A (multi-block FP32 AXPY 64x256=16384) directly via ${RUNNER}..."
     "$RUNNER" --cubin "${CUBIN_TMP}/axpy_kernel.cubin" --kernel axpy_kernel
@@ -286,6 +340,12 @@ EOF
 
     echo "[gate5] Executing Kernel D (SMEM-tiled 4-warp 512x512x512 FP16 WMMA GEMM) directly via ${RUNNER}..."
     "$RUNNER" --cubin "${CUBIN_TMP}/wmma_gemm_smem_512.cubin" --kernel wmma_gemm_smem_512
+
+    echo "[gate5] Executing Kernel E (Bank-free SMEM 1024x1024x1024 FP16 WMMA GEMM) directly via ${RUNNER}..."
+    "$RUNNER" --cubin "${CUBIN_TMP}/wmma_gemm_smem_1024.cubin" --kernel wmma_gemm_smem_1024
+
+    echo "[gate5] Executing Pipeline F (4-kernel chained Transformer SwiGLU MLP) directly via ${RUNNER}..."
+    "$RUNNER" --swiglu-pipeline "${CUBIN_TMP}/wmma_gemm_256.cubin" "${CUBIN_TMP}/swiglu_f32.cubin"
 fi
 
 if [[ "$CAN_DMESG" -gt 0 ]]; then

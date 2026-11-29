@@ -50,21 +50,29 @@ modules directly to the live `nvgpu` UAPI on Xavier without modifying `nv_rs_cor
      (`wmma::mma_sync`), verified against CPU FP32 reference (`max_abs_diff < 1e-2` across `256`
      output elements), **Kernel C (`wmma_gemm_256`)**, a tiled `256x256x256` (`16x16` blocks)
      Volta FP16 WMMA Tensor Core GEMM verified elementwise across all `65,536` outputs (`max_abs_diff < 1e-2`)
-     with HMMA TFLOPS reporting, and **Kernel D (`wmma_gemm_smem_512`)**, a shared-memory-tiled
+     with HMMA TFLOPS reporting, **Kernel D (`wmma_gemm_smem_512`)**, a shared-memory-tiled
      4-warp (`128` threads/block, `4 KiB` static SMEM, `__syncthreads()`) `512x512x512` FP16 WMMA
-     Tensor Core GEMM verified across all `262,144` outputs with timed average TFLOPS reporting.
+     Tensor Core GEMM verified across all `262,144` outputs with timed average TFLOPS reporting,
+     **Kernel E (`wmma_gemm_smem_1024`)**, a bank-free `1024x1024x1024` SMEM-tiled FP16 WMMA
+     Tensor Core GEMM (`1,048,576` elements, `0.177–0.178 TFLOPS`), and **Pipeline F (`--swiglu-pipeline`)**,
+     a 4-kernel chained Transformer SwiGLU MLP (`256x256` Gate / Up / SiLU / Down) executed on a
+     single `GpuChannel` via `USERMODE_SUBMIT` (`65,536` elements, `max_abs_diff=0.000000`, `fd_delta=0`,
+     `CmaFree` delta `0 KiB`).
 6. **Gate 6 — Zero-Syscall Batched `USERMODE_SUBMIT` Stress Benchmark:**
    Pre-binds one `USERMODE_SUBMIT` channel + `VOLTA_COMPUTE_A` with 100 pre-populated
    CB0/QMD/pushbuffer/GPFIFO slots, executes 100 consecutive hardware launches with **zero**
    `ioctl` syscalls inside the hot loop, reports median / p95 / min / max latency (`us`) and
    launches/sec, and verifies `0/100` output mismatches, `fd_delta=0`, and `CmaFree` drift.
-7. **Gate 7 — `nv_rs_core::rmapi` Protocol Self-Test:**
+7. **Gate 7 — `nv_rs_core::rmapi` Full Channel/Engine Lifecycle Self-Test:**
    Instantiates `ControlNode<8, 64, StdRmAlloc>` populated with live `GV11B` (`0x15b`, `sm_72`)
    characteristics and floorsweeping metadata, verifying `NV_ESC_CARD_INFO`, `gpu_open`,
-   `RM_ALLOC` (`0x41` / `0x80` / `0x2080` / `0x2081` / `0x90f1` `FERMI_VASPACE_A`), client controls
+   full `RM_ALLOC` (`0x41` / `0x80` / `0x2080` / `0x2081` / `0x90f1` `FERMI_VASPACE_A` /
+   `0x40` `CLASS_VIDEO` USERD / `0x3e` `CLASS_SYSTEM` notifier / `0xa06c` TSG / `0x9067` share /
+   `0xc36f` channel / `0xc3c0` compute / `0xc3b5` copy / `0xc361` usermode), client controls
    (`CMD_PROBED_IDS`, `CMD_ATTACHED_IDS`, `CMD_ID_INFO_V2`), `rmapi::gpu::{arch_info, grmgr_fs_info}`,
-   and unlocked `GV11B` device/subdevice `RM_CONTROL` (`CMD_NUM_SUBDEVICES`, `CMD_VA_CAPS`,
-   `CMD_MC_GET_MANUFACTURER`, `CMD_ARCH_INFO`) all return `NvStatus::OK`.
+   unlocked `GV11B` device/subdevice `RM_CONTROL` (`CMD_NUM_SUBDEVICES`, `CMD_VA_CAPS`,
+   `CMD_MC_GET_MANUFACTURER`, `CMD_ARCH_INFO`, `CMD_CLASS_ENGINE_ID`, `CMD_WORK_SUBMIT_TOKEN` = `0x10`),
+   and reverse-order `RM_FREE` teardown all return `NvStatus::OK`.
 8. **Gate 8 — Concurrent Dual-Channel `VOLTA_DMA_COPY_A` + `VOLTA_COMPUTE_A` Overlap:**
    Opens two independent `USERMODE_SUBMIT` channels (`0xc3b5` Copy Engine + `0xc3c0` Compute) inside
    one GPU address space, enqueues both engines concurrently before polling either completion
@@ -83,7 +91,8 @@ modules directly to the live `nvgpu` UAPI on Xavier without modifying `nv_rs_cor
 - `src/cubin.rs`: Zero-dependency 64-bit CUDA ELF cubin parser and CB0 packer + unit tests.
 - `src/main.rs`: Gate 1–8 runner (`nvdriver-gv11b-runner`).
 - `run_live_gv11b.sh`: Board verification script (`ldd`, live gates 1–8, offline `nvcc -arch=sm_72 -cubin`
-  fixture builds including `wmma_gemm_256`, `dmesg` check, `--rebuild`).
+  fixture builds including `wmma_gemm_256`, `wmma_gemm_smem_512`, `wmma_gemm_smem_1024`, and the
+  4-kernel SwiGLU Transformer MLP pipeline `--swiglu-pipeline`, `dmesg` check, `--rebuild`).
 
 ## Usage
 
@@ -100,9 +109,10 @@ and run all gates:
 ssh xavier 'bash -s -- --rebuild' < xavier_os/ports/nvdriver/gv11b_bridge/run_live_gv11b.sh
 ```
 
-Select a specific gate, submission path, or cubin directly on Xavier:
+Select a specific gate, submission path, SwiGLU pipeline, or cubin directly on Xavier:
 
 ```bash
 /opt/nvdriver-gv11b/bin/nvdriver-gv11b-runner [--gate1..--gate8] [--usermode|--submit-ioctl]
 /opt/nvdriver-gv11b/bin/nvdriver-gv11b-runner --cubin <file.cubin> [--kernel <name>] [--grid XxYxZ] [--block XxYxZ]
+/opt/nvdriver-gv11b/bin/nvdriver-gv11b-runner --swiglu-pipeline <cubin_dir>
 ```

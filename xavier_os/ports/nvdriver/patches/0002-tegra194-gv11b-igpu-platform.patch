@@ -1716,11 +1716,155 @@ index b1f3984..7ba586c 100644
 +        Err(Error::UnsupportedPage)
 +    );
 +}
+diff --git a/src/nvidia/src/rmapi/channel_tests.rs b/src/nvidia/src/rmapi/channel_tests.rs
+index a84a21f..736ce60 100644
+--- a/src/nvidia/src/rmapi/channel_tests.rs
++++ b/src/nvidia/src/rmapi/channel_tests.rs
+@@ -3503,6 +3503,128 @@ fn register_windows_usermode_and_subdevice_master() {
+     }
+ }
+ 
++fn gv11b() -> Gpu {
++    let mut facts = GpuFacts::new(0x15b0_00a2, 0x15b0_10de, 0x15b0_10de, 0xa2);
++    facts.video = Some(VideoRegion {
++        base: 0,
++        last: 0x7_ffff_ffff,
++    });
++    Gpu {
++        card: CardInfo {
++            valid: 0,
++            pci_info: PciInfo {
++                domain: 0,
++                bus: 0xb3,
++                slot: 0,
++                function: 0,
++                vendor_id: 0x10de,
++                device_id: 0x15b0,
++            },
++            gpu_id: GPU,
++            interrupt_line: 0xd3,
++            reg_address: 0xa900_0000,
++            reg_size: 0x100_0000,
++            fb_address: 0,
++            fb_size: 0x8_0000_0000,
++            minor_number: 0,
++            dev_name: [0; 10],
++        },
++        extra: 0,
++        excluded: false,
++        attached: None,
++        facts: Some(facts),
++        opens: 0,
++    }
++}
++
++#[test]
++fn gv11b_channel_and_engine_lifecycle_succeeds() {
++    let mut node = Box::new(Node::new());
++    node.gpus.add(gv11b()).unwrap();
++    node.gpu_open(0).unwrap();
++    let mut world = World {
++        node,
++        engine: RecordingEngine::default(),
++        os: TestOs::default(),
++        who: Caller {
++            owner: 0x1000,
++            pid: 0,
++            admin: false,
++            gpu_access: 1,
++            pinned: false,
++        },
++        client: 0,
++    };
++    world.client = world.root(0x1000);
++    let client = world.client;
++    world.populate(client);
++    world.engine.kernel.channel_blocks = 0b11;
++
++    world.compute_group(TSG, SHARE);
++    assert_eq!(
++        world
++            .channel(TSG, CH0, &ChannelParams::workload(0, NOTIFIER, SHARE))
++            .0,
++        0
++    );
++    assert_eq!(
++        world
++            .channel(TSG, CH1, &ChannelParams::workload(1, 0, SHARE))
++            .0,
++        0
++    );
++
++    let compute_obj = 0x5c00_0050;
++    let copy_obj = 0x5c00_0051;
++    let usermode_obj = 0x5c00_0080;
++    assert_eq!(
++        world
++            .alloc(CH0, compute_obj, channel::CLASS_COMPUTE, &[0; 16])
++            .0,
++        0
++    );
++    assert_eq!(
++        world
++            .alloc(CH1, copy_obj, channel::CLASS_COPY, &copy_params(0, 1))
++            .0,
++        0
++    );
++    assert_eq!(
++        world
++            .alloc(SUBDEVICE, usermode_obj, memory::CLASS_USERMODE, &[])
++            .0,
++        0
++    );
++
++    let mut q_comp = vec![0u8; 16];
++    put(&mut q_comp, 0, compute_obj);
++    let (rc, reply) = world.control(CH0, channel::CMD_CLASS_ENGINE_ID, &q_comp);
++    assert_eq!(
++        (rc, word(&reply, 4), word(&reply, 8), word(&reply, 12)),
++        (0, 0xc3c0, 0xc3c0, 1)
++    );
++
++    let mut q_copy = vec![0u8; 16];
++    put(&mut q_copy, 0, copy_obj);
++    let (rc, reply) = world.control(CH1, channel::CMD_CLASS_ENGINE_ID, &q_copy);
++    assert_eq!(
++        (rc, word(&reply, 4), word(&reply, 8), word(&reply, 12)),
++        (0, 0xc3b5, 0xc3b5, 0xa)
++    );
++
++    let (rc, tok0) = world.control(CH0, channel::CMD_WORK_SUBMIT_TOKEN, &[0; 4]);
++    assert_eq!((rc, word(&tok0, 0)), (0, 0x10));
++    let (rc, tok1) = world.control(CH1, channel::CMD_WORK_SUBMIT_TOKEN, &[0; 4]);
++    assert_eq!((rc, word(&tok1, 0)), (0, 0x11));
++
++    assert_eq!(world.free(usermode_obj), 0);
++    assert_eq!(world.free(copy_obj), 0);
++    assert_eq!(world.free(compute_obj), 0);
++    assert_eq!(world.free(CH1), 0);
++    assert_eq!(world.free(CH0), 0);
++    assert_eq!(world.free(TSG), 0);
++}
++
+ /// The record of the original (`tools/check_rmapi_channel_binary.py`). Until that record
+ /// exists this only checks that the path is given.
+ #[test]
 diff --git a/src/nvidia/src/rmapi/gpu.rs b/src/nvidia/src/rmapi/gpu.rs
-index 64af5fc..959006a 100644
+index 64af5fc..ed7a84e 100644
 --- a/src/nvidia/src/rmapi/gpu.rs
 +++ b/src/nvidia/src/rmapi/gpu.rs
-@@ -2619,11 +2619,20 @@ impl GpuFacts {
+@@ -2595,7 +2595,9 @@ impl GpuFacts {
+         if !self.swept {
+             return Some(Stage::Constructed);
+         }
+-        let fuse = self.display_fuse?;
++        let fuse = self
++            .display_fuse
++            .or_else(|| self.is_gv11b().then_some(DisplayFuse { jtag: 0, fuse: 1 }))?;
+         Some(match self.ce {
+             CeState::Loaded(mapping) => kernel_ce::stage(fuse, &mapping),
+             // With the mapping unknown the class list is taken as unaffected, which holds
+@@ -2619,11 +2621,20 @@ impl GpuFacts {
          let revision = (boot0 >> 4 & 0xf) << 4 | boot0 & 0xf;
          [architecture, implementation, revision]
      }
@@ -1742,7 +1886,7 @@ index 64af5fc..959006a 100644
  }
  
  /// System-wide inputs of the commands above.
-@@ -3758,9 +3767,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
+@@ -3758,9 +3769,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
          if !self
              .gpus
              .facts_mut(device.gpu_id)
@@ -1754,7 +1898,7 @@ index 64af5fc..959006a 100644
              return status::NOT_SUPPORTED;
          }
          let default = (device.va_mode != 2 && device.va_plain).then_some(VaSpace::DEVICE_DEFAULT);
-@@ -3954,7 +3963,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
+@@ -3954,7 +3965,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
          if !self
              .gpus
              .facts_mut(device.gpu_id)
@@ -1763,7 +1907,7 @@ index 64af5fc..959006a 100644
          {
              return status::NOT_SUPPORTED;
          }
-@@ -3985,7 +3994,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
+@@ -3985,7 +3996,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
              return status::INVALID_OBJECT_PARENT;
          };
          let region = match self.gpus.facts_mut(device.gpu_id) {
@@ -1772,7 +1916,7 @@ index 64af5fc..959006a 100644
              _ => None,
          };
          let Some(region) = region else {
-@@ -4313,7 +4322,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
+@@ -4313,7 +4324,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
          if !self
              .gpus
              .facts_mut(device.gpu_id)
@@ -1781,7 +1925,7 @@ index 64af5fc..959006a 100644
          {
              return Err(status::NOT_SUPPORTED);
          }
-@@ -5058,8 +5067,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
+@@ -5058,8 +5069,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
              // The GPU left the driver while the object was alive.
              return status::INVALID_STATE;
          };

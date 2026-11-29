@@ -17,12 +17,19 @@ use nv_rs_core::gpu::chip_arch::{self, ArchFamily, MmuFormat, TegraSocId};
 use nv_rs_core::gpu::gr_golden::method_class_kind;
 use nv_rs_core::gpu::gv11b_fw;
 use nv_rs_core::mmu;
+use nv_rs_core::mmu::ramin::Aperture;
+use nv_rs_core::rmapi::channel::{
+    self as rm_channel, ContextBuffer, Engine as RmEngine, GrObject, Instance, KernelIds, PageDir,
+    Phase, RamfcPolicy, RUNQUEUES,
+};
 use nv_rs_core::rmapi::client::{self as rm_client, UserWrites};
 use nv_rs_core::rmapi::escape;
 use nv_rs_core::rmapi::gpu::{
     self as rm_gpu, GpuFacts, GrFloorsweeping, CLASS_BINARY_API, CLASS_DEVICE, CLASS_SUBDEVICE,
     CMD_ARCH_INFO, CMD_MC_GET_MANUFACTURER, CMD_NUM_SUBDEVICES,
 };
+use nv_rs_core::rmapi::memory::{self as rm_memory, MappingContext, OsMemory, OsToken, VideoRegion};
+use nv_rs_core::rmapi::status as rm_status;
 use nv_rs_core::rmapi::vaspace::{CLASS_VASPACE, CMD_VA_CAPS, PARAMS_BYTES, VA_CAPS_BYTES};
 use nv_rs_core::rmapi::node::{Call, ControlNode, Step};
 use nv_rs_core::rmapi::server::Caller;
@@ -788,8 +795,16 @@ fn run_gate5_cubin(
             kernel.name, grid[0], block[0], n_elems, n_elems
         );
     } else if kname_lower.contains("wmma_gemm") || param_sizes == [8, 8, 8, 4] {
-        let is_smem = kname_lower.contains("smem");
-        let n_dim: usize = if is_smem { 512 } else { 256 };
+        let is_smem_1024 = kname_lower.contains("smem_1024");
+        let is_smem_512 = kname_lower.contains("smem_512") || (!is_smem_1024 && kname_lower.contains("smem"));
+        let is_smem = is_smem_1024 || is_smem_512;
+        let n_dim: usize = if is_smem_1024 {
+            1024
+        } else if is_smem_512 {
+            512
+        } else {
+            256
+        };
         let grid = launch.grid.unwrap_or(if is_smem {
             [(n_dim / 32) as u32, (n_dim / 32) as u32, 1]
         } else {
@@ -797,7 +812,9 @@ fn run_gate5_cubin(
         });
         let block = launch.block.unwrap_or(if is_smem { [128, 1, 1] } else { [32, 1, 1] });
         let timed_iters: usize = if is_smem { 5 } else { 1 };
-        let label = if is_smem {
+        let label = if is_smem_1024 {
+            "Bank-free SMEM HMMA FP16 Tensor Core 1024x1024x1024"
+        } else if is_smem_512 {
             "SMEM-tiled HMMA FP16 Tensor Core 512x512x512"
         } else {
             "HMMA FP16 Tensor Core 256x256x256"
@@ -993,6 +1010,189 @@ fn run_gate5_cubin(
         ));
     }
 
+    Ok(())
+}
+
+fn run_swiglu_pipeline(
+    chars: &GpuCharsSummary,
+    mode: SubmitMode,
+    gemm_path: &str,
+    swiglu_path: &str,
+) -> Result<(), String> {
+    const N_DIM: usize = 256;
+    const N_ELEMS: usize = N_DIM * N_DIM;
+
+    let gemm_elf = fs::read(gemm_path).map_err(|e| format!("read cubin '{gemm_path}': {e}"))?;
+    let swiglu_elf =
+        fs::read(swiglu_path).map_err(|e| format!("read cubin '{swiglu_path}': {e}"))?;
+    let gemm_k = parse_cubin(&gemm_elf, Some("wmma_gemm_256"))?;
+    let swiglu_k = parse_cubin(&swiglu_elf, Some("swiglu_f32"))?;
+    if gemm_k.sm_arch != 72 || swiglu_k.sm_arch != 72 {
+        return Err("SwiGLU pipeline cubins must target sm_72".to_string());
+    }
+
+    let fd_before = count_open_fds()?;
+    let cma_before = read_cma_free_kb();
+
+    let (max_abs_diff, elapsed_us) = {
+        let mut sess = GpuSession::new(chars)?;
+        let mut ch = sess.open_channel(chars, mode, 1024, false)?;
+        let _ = ch.alloc_obj_ctx(VOLTA_COMPUTE_A)?;
+
+        let idx_x = sess.alloc_mapped(N_ELEMS * 2)?;
+        let idx_w_gate = sess.alloc_mapped(N_ELEMS * 2)?;
+        let idx_w_up = sess.alloc_mapped(N_ELEMS * 2)?;
+        let idx_w_down = sess.alloc_mapped(N_ELEMS * 2)?;
+        let idx_h_gate = sess.alloc_mapped(N_ELEMS * 4)?;
+        let idx_h_up = sess.alloc_mapped(N_ELEMS * 4)?;
+        let idx_h_act = sess.alloc_mapped(N_ELEMS * 2)?;
+        let idx_y = sess.alloc_mapped(N_ELEMS * 4)?;
+
+        let mut x_host = vec![0.0f64; N_ELEMS];
+        let mut wg_host = vec![0.0f64; N_ELEMS];
+        let mut wu_host = vec![0.0f64; N_ELEMS];
+        let mut wd_host = vec![0.0f64; N_ELEMS];
+
+        for r in 0..N_DIM {
+            for c in 0..N_DIM {
+                let idx = r * N_DIM + c;
+                let vx = f32_to_f16(((((r * 5 + c * 3) % 9) as f32) - 4.0) * 0.0625);
+                let vg = f32_to_f16(((((r * 3 + c * 7) % 7) as f32) - 3.0) * 0.0625);
+                let vu = f32_to_f16(((((r * 7 + c * 5) % 11) as f32) - 5.0) * 0.0625);
+                let vd = f32_to_f16(((((r * 11 + c * 3) % 5) as f32) - 2.0) * 0.0625);
+
+                sess.bufs[idx_x].write_u16(idx * 2, vx);
+                sess.bufs[idx_w_gate].write_u16(idx * 2, vg);
+                sess.bufs[idx_w_up].write_u16(idx * 2, vu);
+                sess.bufs[idx_w_down].write_u16(idx * 2, vd);
+
+                x_host[idx] = f64::from(f16_to_f32(vx));
+                wg_host[idx] = f64::from(f16_to_f32(vg));
+                wu_host[idx] = f64::from(f16_to_f32(vu));
+                wd_host[idx] = f64::from(f16_to_f32(vd));
+            }
+        }
+        for i in 0..N_ELEMS {
+            sess.bufs[idx_y].write_u32(i * 4, 0x7fc0_0000);
+        }
+        cpu_dsb_sy();
+
+        let va_x = sess.bufs[idx_x].gpu_va.unwrap().to_le_bytes();
+        let va_wg = sess.bufs[idx_w_gate].gpu_va.unwrap().to_le_bytes();
+        let va_wu = sess.bufs[idx_w_up].gpu_va.unwrap().to_le_bytes();
+        let va_wd = sess.bufs[idx_w_down].gpu_va.unwrap().to_le_bytes();
+        let va_hg = sess.bufs[idx_h_gate].gpu_va.unwrap().to_le_bytes();
+        let va_hu = sess.bufs[idx_h_up].gpu_va.unwrap().to_le_bytes();
+        let va_ha = sess.bufs[idx_h_act].gpu_va.unwrap().to_le_bytes();
+        let va_y = sess.bufs[idx_y].gpu_va.unwrap().to_le_bytes();
+        let n_dim_bytes = (N_DIM as i32).to_le_bytes();
+        let n_elems_bytes = (N_ELEMS as i32).to_le_bytes();
+
+        let gemm_grid = [(N_DIM / 16) as u32, (N_DIM / 16) as u32, 1];
+        let gemm_block = [32, 1, 1];
+        let act_grid = [(N_ELEMS / 256) as u32, 1, 1];
+        let act_block = [256, 1, 1];
+
+        let t0 = Instant::now();
+        // Stage 1: H_gate = X * W_gate
+        dispatch_cubin_kernel(
+            &mut sess,
+            &mut ch,
+            &gemm_k,
+            gemm_grid,
+            gemm_block,
+            &[&va_x, &va_wg, &va_hg, &n_dim_bytes],
+            NonZeroU32::new(0x5200_0001).unwrap(),
+        )?;
+        // Stage 2: H_up = X * W_up
+        dispatch_cubin_kernel(
+            &mut sess,
+            &mut ch,
+            &gemm_k,
+            gemm_grid,
+            gemm_block,
+            &[&va_x, &va_wu, &va_hu, &n_dim_bytes],
+            NonZeroU32::new(0x5200_0002).unwrap(),
+        )?;
+        // Stage 3: H_act (FP16) = SiLU(H_gate) * H_up
+        dispatch_cubin_kernel(
+            &mut sess,
+            &mut ch,
+            &swiglu_k,
+            act_grid,
+            act_block,
+            &[&va_hg, &va_hu, &va_ha, &n_elems_bytes],
+            NonZeroU32::new(0x5200_0003).unwrap(),
+        )?;
+        // Stage 4: Y = H_act * W_down
+        dispatch_cubin_kernel(
+            &mut sess,
+            &mut ch,
+            &gemm_k,
+            gemm_grid,
+            gemm_block,
+            &[&va_ha, &va_wd, &va_y, &n_dim_bytes],
+            NonZeroU32::new(0x5200_0004).unwrap(),
+        )?;
+        let elapsed_us = t0.elapsed().as_secs_f64() * 1e6;
+
+        let mut h_act_ref = vec![0.0f64; N_ELEMS];
+        for r in 0..N_DIM {
+            for c in 0..N_DIM {
+                let mut g = 0.0f64;
+                let mut u = 0.0f64;
+                for k in 0..N_DIM {
+                    let xv = x_host[r * N_DIM + k];
+                    g += xv * wg_host[k * N_DIM + c];
+                    u += xv * wu_host[k * N_DIM + c];
+                }
+                let silu = g / (1.0 + (-g).exp());
+                let q = f16_to_f32(f32_to_f16((silu * u) as f32));
+                h_act_ref[r * N_DIM + c] = f64::from(q);
+            }
+        }
+
+        let mut max_abs_diff = 0.0f64;
+        for r in 0..N_DIM {
+            for c in 0..N_DIM {
+                let mut acc = 0.0f64;
+                for k in 0..N_DIM {
+                    acc += h_act_ref[r * N_DIM + k] * wd_host[k * N_DIM + c];
+                }
+                let got = f64::from(sess.bufs[idx_y].read_f32((r * N_DIM + c) * 4));
+                let diff = (got - acc).abs();
+                if diff.is_nan() || diff > max_abs_diff {
+                    max_abs_diff = diff;
+                }
+            }
+        }
+        if max_abs_diff.is_nan() || max_abs_diff >= 1e-2 {
+            return Err(format!(
+                "SwiGLU 4-kernel MLP verification failed: max_abs_diff={max_abs_diff} (expected < 1e-2)"
+            ));
+        }
+        (max_abs_diff, elapsed_us)
+    };
+
+    let fd_after = count_open_fds()?;
+    let cma_after = read_cma_free_kb();
+    if fd_after != fd_before {
+        return Err(format!("SwiGLU pipeline FD leak: {fd_before} -> {fd_after}"));
+    }
+    let cma_str = match (cma_before, cma_after) {
+        (Some(b), Some(a)) => {
+            let delta = a as i64 - b as i64;
+            if delta.abs() > 16 * 1024 {
+                return Err(format!("SwiGLU pipeline CMA drift {delta} KiB ({b}->{a})"));
+            }
+            format!("CmaFree delta={delta} KiB ({b}->{a} KiB)")
+        }
+        _ => "CmaFree=unknown".to_string(),
+    };
+    println!(
+        "PASS  nvdriver-gv11b-runner SwiGLU 4-kernel MLP PASS (256x256 Gate/Up/SiLU/Down chained on 1 GpuChannel via USERMODE_SUBMIT, 65536 elems max_abs_diff={:.6}, total {:.1} us, fd_delta=0, {cma_str}, zero libcuda)",
+        max_abs_diff, elapsed_us
+    );
     Ok(())
 }
 
@@ -1251,6 +1451,237 @@ fn rmapi_word(bytes: &[u8], off: usize) -> u32 {
     u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
 }
 
+fn rmapi_escape_full_call(
+    node: &mut ControlNode<8, 64, StdRmAlloc>,
+    os: &mut dyn OsMemory,
+    engine: &mut dyn RmEngine,
+    call: &Call,
+    top: &mut [u8],
+    params: &mut Vec<u8>,
+) -> i32 {
+    let mut writes = UserWrites::default();
+    match node.prepare(call, top) {
+        Step::Finish(rc) => rc,
+        Step::Copy { len, .. } => {
+            params.resize(params.len().max(len), 0);
+            node.execute_full(os, engine, call, top, &mut params[..len], &mut [], &mut writes)
+        }
+    }
+}
+
+struct BridgeOs {
+    next_token: u64,
+    next_addr: u64,
+}
+
+impl Default for BridgeOs {
+    fn default() -> Self {
+        Self {
+            next_token: 1,
+            next_addr: 0xec00_0000,
+        }
+    }
+}
+
+impl OsMemory for BridgeOs {
+    fn alloc_pages(
+        &mut self,
+        _gpu: u32,
+        _pages: u64,
+        _align: u64,
+        _contiguous: bool,
+        _cache: u32,
+        _node: i32,
+    ) -> Result<OsToken, NvStatus> {
+        let tok = self.next_token;
+        self.next_token += 1;
+        Ok(tok)
+    }
+    fn free_pages(&mut self, _: u32, _: OsToken, _: u64, _: bool, _: u32) {}
+    fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn kernel_unmap(&mut self, _: u32, _: OsToken) {}
+    fn user_map(&mut self, _: OsToken, _: u64, _: u32, size: u64, _: u32) -> Result<u64, NvStatus> {
+        let addr = self.next_addr;
+        self.next_addr += size.max(0x1000).next_multiple_of(0x1000);
+        Ok(addr)
+    }
+    fn user_unmap(&mut self, _: OsToken, _: u64) {}
+    fn match_offset(&mut self, _: OsToken, _: u64) -> Option<u64> {
+        Some(0)
+    }
+    fn add_context(&mut self, _: &MappingContext) -> NvStatus {
+        NvStatus::OK
+    }
+    fn lock_user_pages(&mut self, _: u64, _: u64, _: bool) -> Result<OsToken, NvStatus> {
+        let tok = self.next_token;
+        self.next_token += 1;
+        Ok(tok)
+    }
+    fn unlock_user_pages(&mut self, _: OsToken, _: u64, _: bool) {}
+    fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
+        rm_status::INVALID_ADDRESS
+    }
+    fn register_user_pages(&mut self, _: u32, _: OsToken, _: u64, _: bool) -> Result<OsToken, NvStatus> {
+        let tok = self.next_token;
+        self.next_token += 1;
+        Ok(tok)
+    }
+    fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
+    fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
+        NvStatus::OK
+    }
+    fn flush_gpu_cache(&mut self, _: u32) {}
+    fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
+        Err(NvStatus(0x56))
+    }
+    fn unmap_video(&mut self, _: u32, _: u64) {}
+    fn map_register(
+        &mut self,
+        _: u32,
+        offset: u64,
+        _size: u64,
+        _write_only: bool,
+        _descriptor: i32,
+    ) -> Result<u64, NvStatus> {
+        Ok(0xec00_0000 + offset)
+    }
+    fn kernel_write(&mut self, _: u32, _: OsToken, _: u64, _: &[u8]) -> NvStatus {
+        NvStatus::OK
+    }
+}
+
+struct BridgeEngine {
+    next_phys: u64,
+    next_method_buf: u64,
+}
+
+impl Default for BridgeEngine {
+    fn default() -> Self {
+        Self {
+            next_phys: 0x10_0000,
+            next_method_buf: 0x20_0000,
+        }
+    }
+}
+
+impl RmEngine for BridgeEngine {
+    fn present(&self, _: u32) -> bool {
+        true
+    }
+    fn kernel_ids(&mut self, _: u32) -> KernelIds {
+        KernelIds {
+            channel_blocks: 0b11,
+            groups: 0,
+            channels: 0x1000,
+        }
+    }
+    fn engine_runlist(&mut self, _: u32, engine: u32) -> Option<u32> {
+        if engine == rm_channel::ENGINE_GR0
+            || (rm_channel::ENGINE_COPY0..rm_channel::ENGINE_COPY0 + 20).contains(&engine)
+        {
+            Some(0)
+        } else {
+            None
+        }
+    }
+    fn ramfc_policy(&mut self, _: u32) -> RamfcPolicy {
+        RamfcPolicy {
+            flag_3f9: false,
+            engine_mode_84c: None,
+            subdevice: 0,
+        }
+    }
+    fn timestamp(&mut self, _: u32) -> [u32; 2] {
+        [0x1122_3344, 0x5566_7788]
+    }
+    fn dummy_page(&mut self, _: u32) -> Option<u64> {
+        Some(0x8_0000)
+    }
+    fn method_buffers_alloc(&mut self, _: u32, _: u32) -> Result<[u64; RUNQUEUES], NvStatus> {
+        let a = self.next_method_buf;
+        self.next_method_buf += 0x2_0000;
+        Ok([a, a + 0x1_0000])
+    }
+    fn method_buffers_free(&mut self, _: u32, _: u32) {}
+    fn instance_alloc(&mut self, _: u32, _: u32) -> Result<Instance, NvStatus> {
+        let addr = self.next_phys;
+        self.next_phys += 0x4000;
+        Ok(Instance {
+            address: addr,
+            aperture: Aperture::SystemCoherent,
+        })
+    }
+    fn instance_free(&mut self, _: u32, _: u32, _: Instance) {}
+    fn instance_begin(&mut self, _: u32, _: Instance, _: Phase) -> NvStatus {
+        NvStatus::OK
+    }
+    fn instance_end(&mut self, _: u32, _: Instance, _: Phase) {}
+    fn instance_zero(&mut self, _: u32, _: Instance, _: u32, _: u32) -> NvStatus {
+        NvStatus::OK
+    }
+    fn instance_write(&mut self, _: u32, _: Instance, _: &[(u32, u32)]) -> NvStatus {
+        NvStatus::OK
+    }
+    fn instance_write64(&mut self, _: u32, _: Instance, _: u32, _: u64) -> NvStatus {
+        NvStatus::OK
+    }
+    fn instance_flush(&mut self, _: u32, _: Instance) {}
+    fn instance_modify(&mut self, _: u32, _: Instance, _: u32, _: u32, _: u32) -> NvStatus {
+        NvStatus::OK
+    }
+    fn userd_clear(&mut self, _: u32, _: u64, _: u32) -> NvStatus {
+        NvStatus::OK
+    }
+    fn bind(&mut self, _: u32, _: u32, _: u32) -> NvStatus {
+        NvStatus::OK
+    }
+    fn enable(&mut self, _: u32, _: u32) -> NvStatus {
+        NvStatus::OK
+    }
+    fn disable(&mut self, _: u32, _: u32) -> NvStatus {
+        NvStatus::OK
+    }
+    fn channel_idle(&mut self, _: u32, _: u32) {}
+    fn unbind(&mut self, _: u32, _: u32) -> NvStatus {
+        NvStatus::OK
+    }
+    fn channel_status(&mut self, _: u32, _: u32) -> u32 {
+        0
+    }
+    fn bus_flush(&mut self, _: u32) {}
+    fn runlist_flush(&mut self, _: u32) {}
+    fn runlist_begin(&mut self, _: u32, _: u32) -> NvStatus {
+        NvStatus::OK
+    }
+    fn runlist_group(&mut self, _: u32, _: [u32; 4]) -> NvStatus {
+        NvStatus::OK
+    }
+    fn runlist_channel(&mut self, _: u32, _: [u32; 4]) -> NvStatus {
+        NvStatus::OK
+    }
+    fn runlist_submit(&mut self, _: u32, _: u32) -> NvStatus {
+        NvStatus::OK
+    }
+    fn timeslice_fields(&mut self, _: u32, _: u64) -> Result<(u8, u8), NvStatus> {
+        Ok((rm_channel::DEFAULT_TIMESLICE_TIMEOUT, rm_channel::DEFAULT_TIMESLICE_SCALE))
+    }
+    fn set_timeslice(&mut self, _: u32, _: Option<u32>, _: u32, _: u64) -> NvStatus {
+        NvStatus::OK
+    }
+    fn preempt_group(&mut self, _: u32, _: u32, _: bool, _: Option<u32>) -> NvStatus {
+        NvStatus::OK
+    }
+    fn gr_object_alloc(&mut self, _: u32, _: &GrObject) -> NvStatus {
+        NvStatus::OK
+    }
+    fn gr_object_free(&mut self, _: u32, _: &GrObject) {}
+    fn gr_context_buffers(&mut self, _: u32, _: u32, _: &mut [ContextBuffer; 16]) -> Result<usize, NvStatus> {
+        Ok(0)
+    }
+}
+
 fn rmapi_rm_control(
     node: &mut ControlNode<8, 64, StdRmAlloc>,
     who: &Caller,
@@ -1298,6 +1729,10 @@ fn run_gate7(chars: &GpuCharsSummary) -> Result<(), String> {
         gpc_mask: chars.gpc_mask,
         tpc_masks: [tpc_mask, 0, 0, 0, 0, 0, 0, 0],
     });
+    facts.video = Some(VideoRegion {
+        base: 0,
+        last: 0x7_ffff_ffff,
+    });
 
     let gpu = Gpu {
         card: CardInfo {
@@ -1315,7 +1750,7 @@ fn run_gate7(chars: &GpuCharsSummary) -> Result<(), String> {
             reg_address: 0x1700_0000,
             reg_size: 0x0100_0000,
             fb_address: 0,
-            fb_size: 0,
+            fb_size: 0x8_0000_0000,
             minor_number: 0,
             dev_name: [0; 10],
         },
@@ -1578,6 +2013,7 @@ fn run_gate7(chars: &GpuCharsSummary) -> Result<(), String> {
     }
 
     let mut va_params = vec![0u8; PARAMS_BYTES];
+    va_params[4..8].copy_from_slice(&0x48u32.to_le_bytes()); // FLAG_EXTERNALLY_OWNED | FLAG_PAGE_FAULTING
     let mut va_req = [0u8; 0x30];
     va_req[0..4].copy_from_slice(&client.to_le_bytes());
     va_req[4..8].copy_from_slice(&device.to_le_bytes());
@@ -1611,14 +2047,326 @@ fn run_gate7(chars: &GpuCharsSummary) -> Result<(), String> {
         ));
     }
 
+    // 5. Full GV11B channel & engine RMAPI lifecycle (0xa06c -> 0x9067 -> 0xc36f -> 0xc3c0/0xc3b5/0xc361).
+    let st_pdb = node.classes.set_page_directory(
+        client,
+        vaspace,
+        Some(PageDir {
+            address: 0x7_fdf6_4000,
+            entries: 4,
+            sysmem: true,
+        }),
+    );
+    if st_pdb != NvStatus::OK {
+        return Err(format!("set_page_directory(GV11B) failed: {st_pdb:?}"));
+    }
+
+    let mut bridge_os = BridgeOs::default();
+    let mut bridge_engine = BridgeEngine::default();
+    let rm_call = Call {
+        caller: who,
+        escape: escape::RM_ALLOC,
+        control_node: true,
+    };
+
+    let mut vid_params = vec![0u8; rm_memory::PARAMS];
+    vid_params[0..4].copy_from_slice(&client.to_le_bytes());
+    vid_params[8..12].copy_from_slice(&0x0001_c101u32.to_le_bytes());
+    vid_params[24..28].copy_from_slice(&0x1800_0000u32.to_le_bytes());
+    vid_params[64..72].copy_from_slice(&0x20_0000u64.to_le_bytes());
+    vid_params[72..80].copy_from_slice(&0x20_0000u64.to_le_bytes());
+    let mut userd_req = [0u8; 0x30];
+    userd_req[0..4].copy_from_slice(&client.to_le_bytes());
+    userd_req[4..8].copy_from_slice(&device.to_le_bytes());
+    userd_req[12..16].copy_from_slice(&rm_memory::CLASS_VIDEO.to_le_bytes());
+    userd_req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    let rc = rmapi_escape_full_call(
+        &mut node,
+        &mut bridge_os,
+        &mut bridge_engine,
+        &rm_call,
+        &mut userd_req,
+        &mut vid_params,
+    );
+    if rc != 0 || rmapi_word(&userd_req, 40) != NvStatus::OK.0 {
+        return Err(format!(
+            "RM_ALLOC CLASS_VIDEO USERD on 0x15b failed: rc={rc} status=0x{:x}",
+            rmapi_word(&userd_req, 40)
+        ));
+    }
+    let userd_mem = rmapi_word(&userd_req, 8);
+
+    let mut sys_params = vec![0u8; rm_memory::PARAMS];
+    sys_params[0..4].copy_from_slice(&device.to_le_bytes());
+    sys_params[4..8].copy_from_slice(&0xdu32.to_le_bytes());
+    sys_params[8..12].copy_from_slice(&0xc001u32.to_le_bytes());
+    sys_params[24..28].copy_from_slice(&0x3a00_0000u32.to_le_bytes());
+    sys_params[64..72].copy_from_slice(&0x1000u64.to_le_bytes());
+    let mut notif_req = [0u8; 0x30];
+    notif_req[0..4].copy_from_slice(&client.to_le_bytes());
+    notif_req[4..8].copy_from_slice(&device.to_le_bytes());
+    notif_req[12..16].copy_from_slice(&rm_memory::CLASS_SYSTEM.to_le_bytes());
+    notif_req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    let rc = rmapi_escape_full_call(
+        &mut node,
+        &mut bridge_os,
+        &mut bridge_engine,
+        &rm_call,
+        &mut notif_req,
+        &mut sys_params,
+    );
+    if rc != 0 || rmapi_word(&notif_req, 40) != NvStatus::OK.0 {
+        return Err(format!(
+            "RM_ALLOC CLASS_SYSTEM notifier on 0x15b failed: rc={rc} status=0x{:x}",
+            rmapi_word(&notif_req, 40)
+        ));
+    }
+    let notifier = rmapi_word(&notif_req, 8);
+
+    let mut grp_params = vec![0u8; rm_channel::GROUP_PARAMS];
+    grp_params[12..16].copy_from_slice(&rm_channel::ENGINE_GR0.to_le_bytes());
+    let mut grp_req = [0u8; 0x30];
+    grp_req[0..4].copy_from_slice(&client.to_le_bytes());
+    grp_req[4..8].copy_from_slice(&device.to_le_bytes());
+    grp_req[12..16].copy_from_slice(&rm_channel::CLASS_GROUP.to_le_bytes());
+    grp_req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    let rc = rmapi_escape_full_call(
+        &mut node,
+        &mut bridge_os,
+        &mut bridge_engine,
+        &rm_call,
+        &mut grp_req,
+        &mut grp_params,
+    );
+    if rc != 0 || rmapi_word(&grp_req, 40) != NvStatus::OK.0 {
+        return Err(format!(
+            "RM_ALLOC CLASS_GROUP (0xa06c) failed: rc={rc} status=0x{:x}",
+            rmapi_word(&grp_req, 40)
+        ));
+    }
+    let tsg = rmapi_word(&grp_req, 8);
+
+    let mut share_params = vec![0u8; rm_channel::SHARE_PARAMS];
+    share_params[0..4].copy_from_slice(&vaspace.to_le_bytes());
+    share_params[4..8].copy_from_slice(&rm_channel::SHARE_ASYNC.to_le_bytes());
+    let mut share_req = [0u8; 0x30];
+    share_req[0..4].copy_from_slice(&client.to_le_bytes());
+    share_req[4..8].copy_from_slice(&tsg.to_le_bytes());
+    share_req[12..16].copy_from_slice(&rm_channel::CLASS_SHARE.to_le_bytes());
+    share_req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    let rc = rmapi_escape_full_call(
+        &mut node,
+        &mut bridge_os,
+        &mut bridge_engine,
+        &rm_call,
+        &mut share_req,
+        &mut share_params,
+    );
+    if rc != 0 || rmapi_word(&share_req, 40) != NvStatus::OK.0 {
+        return Err(format!(
+            "RM_ALLOC CLASS_SHARE (0x9067) failed: rc={rc} status=0x{:x}",
+            rmapi_word(&share_req, 40)
+        ));
+    }
+    let share = rmapi_word(&share_req, 8);
+
+    let mut ch_params = vec![0u8; rm_channel::CHANNEL_PARAMS];
+    ch_params[0..4].copy_from_slice(&notifier.to_le_bytes());
+    ch_params[4..8].copy_from_slice(&userd_mem.to_le_bytes());
+    ch_params[8..16].copy_from_slice(&0x2_0040_0000u64.to_le_bytes());
+    ch_params[16..20].copy_from_slice(&0x400u32.to_le_bytes());
+    ch_params[24..28].copy_from_slice(&share.to_le_bytes());
+    ch_params[32..36].copy_from_slice(&userd_mem.to_le_bytes());
+    ch_params[64..72].copy_from_slice(&0x2000u64.to_le_bytes());
+    let mut ch_req = [0u8; 0x30];
+    ch_req[0..4].copy_from_slice(&client.to_le_bytes());
+    ch_req[4..8].copy_from_slice(&tsg.to_le_bytes());
+    ch_req[12..16].copy_from_slice(&rm_channel::CLASS_CHANNEL.to_le_bytes());
+    ch_req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    let rc = rmapi_escape_full_call(
+        &mut node,
+        &mut bridge_os,
+        &mut bridge_engine,
+        &rm_call,
+        &mut ch_req,
+        &mut ch_params,
+    );
+    if rc != 0 || rmapi_word(&ch_req, 40) != NvStatus::OK.0 {
+        return Err(format!(
+            "RM_ALLOC CLASS_CHANNEL (0xc36f) failed: rc={rc} status=0x{:x}",
+            rmapi_word(&ch_req, 40)
+        ));
+    }
+    let rm_ch = rmapi_word(&ch_req, 8);
+
+    let mut comp_params = vec![0u8; 16];
+    let mut comp_req = [0u8; 0x30];
+    comp_req[0..4].copy_from_slice(&client.to_le_bytes());
+    comp_req[4..8].copy_from_slice(&rm_ch.to_le_bytes());
+    comp_req[12..16].copy_from_slice(&rm_channel::CLASS_COMPUTE.to_le_bytes());
+    comp_req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    let rc = rmapi_escape_full_call(
+        &mut node,
+        &mut bridge_os,
+        &mut bridge_engine,
+        &rm_call,
+        &mut comp_req,
+        &mut comp_params,
+    );
+    if rc != 0 || rmapi_word(&comp_req, 40) != NvStatus::OK.0 {
+        return Err(format!(
+            "RM_ALLOC CLASS_COMPUTE (0xc3c0) failed: rc={rc} status=0x{:x}",
+            rmapi_word(&comp_req, 40)
+        ));
+    }
+    let rm_comp = rmapi_word(&comp_req, 8);
+
+    let mut copy_params = vec![0u8; 8];
+    copy_params[4..8].copy_from_slice(&1u32.to_le_bytes());
+    let mut copy_req = [0u8; 0x30];
+    copy_req[0..4].copy_from_slice(&client.to_le_bytes());
+    copy_req[4..8].copy_from_slice(&rm_ch.to_le_bytes());
+    copy_req[12..16].copy_from_slice(&rm_channel::CLASS_COPY.to_le_bytes());
+    copy_req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    let rc = rmapi_escape_full_call(
+        &mut node,
+        &mut bridge_os,
+        &mut bridge_engine,
+        &rm_call,
+        &mut copy_req,
+        &mut copy_params,
+    );
+    if rc != 0 || rmapi_word(&copy_req, 40) != NvStatus::OK.0 {
+        return Err(format!(
+            "RM_ALLOC CLASS_COPY (0xc3b5) failed: rc={rc} status=0x{:x}",
+            rmapi_word(&copy_req, 40)
+        ));
+    }
+    let rm_copy = rmapi_word(&copy_req, 8);
+
+    let mut um_req = [0u8; 0x30];
+    um_req[0..4].copy_from_slice(&client.to_le_bytes());
+    um_req[4..8].copy_from_slice(&subdevice.to_le_bytes());
+    um_req[12..16].copy_from_slice(&rm_memory::CLASS_USERMODE.to_le_bytes());
+    let rc = rmapi_escape_full_call(
+        &mut node,
+        &mut bridge_os,
+        &mut bridge_engine,
+        &rm_call,
+        &mut um_req,
+        &mut Vec::new(),
+    );
+    if rc != 0 || rmapi_word(&um_req, 40) != NvStatus::OK.0 {
+        return Err(format!(
+            "RM_ALLOC CLASS_USERMODE (0xc361) failed: rc={rc} status=0x{:x}",
+            rmapi_word(&um_req, 40)
+        ));
+    }
+    let rm_um = rmapi_word(&um_req, 8);
+
+    let mut ceid_params = vec![0u8; 16];
+    ceid_params[0..4].copy_from_slice(&rm_comp.to_le_bytes());
+    let ctl_call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let mut ctl_top = [0u8; RmControl::SIZE];
+    RmControl {
+        h_client: client,
+        h_object: rm_ch,
+        cmd: rm_channel::CMD_CLASS_ENGINE_ID,
+        flags: 0,
+        params: 0x1000,
+        params_size: 16,
+        status: 0,
+    }
+    .encode(&mut ctl_top)
+    .map_err(|e| format!("RmControl encode: {e:?}"))?;
+    let rc = rmapi_escape_full_call(
+        &mut node,
+        &mut bridge_os,
+        &mut bridge_engine,
+        &ctl_call,
+        &mut ctl_top,
+        &mut ceid_params,
+    );
+    let ctl_out = RmControl::decode(&ctl_top).map_err(|e| format!("RmControl decode: {e:?}"))?;
+    if rc != 0
+        || ctl_out.status != NvStatus::OK.0
+        || rmapi_word(&ceid_params, 4) != rm_channel::CLASS_COMPUTE
+    {
+        return Err(format!(
+            "CMD_CLASS_ENGINE_ID on 0x15b failed: rc={rc} st=0x{:x} class=0x{:x}",
+            ctl_out.status,
+            rmapi_word(&ceid_params, 4)
+        ));
+    }
+
+    let mut tok_params = vec![0u8; 4];
+    RmControl {
+        h_client: client,
+        h_object: rm_ch,
+        cmd: rm_channel::CMD_WORK_SUBMIT_TOKEN,
+        flags: 0,
+        params: 0x1000,
+        params_size: 4,
+        status: 0,
+    }
+    .encode(&mut ctl_top)
+    .map_err(|e| format!("RmControl encode: {e:?}"))?;
+    let rc = rmapi_escape_full_call(
+        &mut node,
+        &mut bridge_os,
+        &mut bridge_engine,
+        &ctl_call,
+        &mut ctl_top,
+        &mut tok_params,
+    );
+    let tok_out = RmControl::decode(&ctl_top).map_err(|e| format!("RmControl decode: {e:?}"))?;
+    let work_token = rmapi_word(&tok_params, 0);
+    if rc != 0 || tok_out.status != NvStatus::OK.0 || work_token != 0x10 {
+        return Err(format!(
+            "CMD_WORK_SUBMIT_TOKEN on 0x15b failed: rc={rc} st=0x{:x} tok=0x{work_token:x}",
+            tok_out.status
+        ));
+    }
+
+    for obj in [rm_um, rm_copy, rm_comp, rm_ch, share, tsg, notifier, userd_mem] {
+        let mut free_top = [0u8; 0x10];
+        free_top[0..4].copy_from_slice(&client.to_le_bytes());
+        free_top[8..12].copy_from_slice(&obj.to_le_bytes());
+        let free_call = Call {
+            caller: who,
+            escape: escape::RM_FREE,
+            control_node: true,
+        };
+        let mut empty = Vec::new();
+        let frc = rmapi_escape_full_call(
+            &mut node,
+            &mut bridge_os,
+            &mut bridge_engine,
+            &free_call,
+            &mut free_top,
+            &mut empty,
+        );
+        if frc != 0 || rmapi_word(&free_top, 12) != NvStatus::OK.0 {
+            return Err(format!(
+                "RM_FREE(0x{obj:x}) failed: rc={frc} st=0x{:x}",
+                rmapi_word(&free_top, 12)
+            ));
+        }
+    }
+
     let _ = node.close(who.owner);
     let _ = node.gpu_release(0);
 
     println!(
         "PASS  Gate 7: nv_rs_core::rmapi self-test NvStatus::OK (ESC_CARD_INFO gpu_id=0x{:x}, \
-         RM_ALLOC 0x41/0x80/0x2080/0x2081/0x90f1, PROBED/ATTACHED_IDS=0x{:x}, \
-         device NUM_SUBDEVICES={num_sub} VA_BITS={va_bits_rm}, subdevice MFG=0x{mfg:04x}, \
-         ARCH_INFO=0x{arch_out:x}/0x{impl_out:x}/0x{rev_out:x}, GPC_MASK=0x{gpc_mask_out:x}, sm_72)",
+         RM_ALLOC 0x41/0x80/0x2080/0x2081/0x90f1/0x40/0x3e/0xa06c/0x9067/0xc36f/0xc3c0/0xc3b5/0xc361, \
+         PROBED/ATTACHED_IDS=0x{:x}, device NUM_SUBDEVICES={num_sub} VA_BITS={va_bits_rm}, \
+         subdevice MFG=0x{mfg:04x}, ARCH_INFO=0x{arch_out:x}/0x{impl_out:x}/0x{rev_out:x}, \
+         GPC_MASK=0x{gpc_mask_out:x}, work_token=0x{work_token:x}, sm_72)",
         card.gpu_id,
         rmapi_word(&p_probed, 0),
     );
@@ -1796,6 +2544,7 @@ struct CliConfig {
     g8: bool,
     mode: SubmitMode,
     cubins: Vec<CubinLaunch>,
+    swiglu_pipeline: Option<(String, String)>,
 }
 
 fn parse_dim3(s: &str) -> Result<[u32; 3], String> {
@@ -1821,6 +2570,7 @@ fn parse_args() -> Result<CliConfig, String> {
         g8: false,
         mode: SubmitMode::Auto,
         cubins: Vec::new(),
+        swiglu_pipeline: None,
     };
 
     let args: Vec<String> = env::args().skip(1).collect();
@@ -1892,9 +2642,22 @@ fn parse_args() -> Result<CliConfig, String> {
                     .ok_or_else(|| "--block must follow --cubin".to_string())?;
                 last.block = Some(b);
             }
+            "--swiglu-pipeline" => {
+                i += 1;
+                let gemm = args
+                    .get(i)
+                    .ok_or_else(|| "--swiglu-pipeline requires <gemm_cubin> <swiglu_cubin>".to_string())?
+                    .clone();
+                i += 1;
+                let act = args
+                    .get(i)
+                    .ok_or_else(|| "--swiglu-pipeline requires <gemm_cubin> <swiglu_cubin>".to_string())?
+                    .clone();
+                cfg.swiglu_pipeline = Some((gemm, act));
+            }
             "--help" | "-h" => {
                 println!(
-                    "Usage: nvdriver-gv11b-runner [--gate1..--gate8] [--usermode|--submit-ioctl] [--cubin <file> [--kernel <name>] [--grid XxYxZ] [--block XxYxZ]]"
+                    "Usage: nvdriver-gv11b-runner [--gate1..--gate8] [--usermode|--submit-ioctl] [--cubin <file> [--kernel <name>] [--grid XxYxZ] [--block XxYxZ]] [--swiglu-pipeline <gemm_cubin> <swiglu_cubin>]"
                 );
                 std::process::exit(0);
             }
@@ -1903,7 +2666,16 @@ fn parse_args() -> Result<CliConfig, String> {
         i += 1;
     }
 
-    if !cfg.g1 && !cfg.g2 && !cfg.g3 && !cfg.g4 && !cfg.g5 && !cfg.g6 && !cfg.g7 && !cfg.g8 {
+    if !cfg.g1
+        && !cfg.g2
+        && !cfg.g3
+        && !cfg.g4
+        && !cfg.g5
+        && !cfg.g6
+        && !cfg.g7
+        && !cfg.g8
+        && cfg.swiglu_pipeline.is_none()
+    {
         cfg.g1 = true;
         cfg.g2 = true;
         cfg.g3 = true;
@@ -1924,7 +2696,14 @@ fn main() -> ExitCode {
         }
     };
 
-    let need_chars = cfg.g1 || cfg.g3 || cfg.g4 || cfg.g5 || cfg.g6 || cfg.g7 || cfg.g8;
+    let need_chars = cfg.g1
+        || cfg.g3
+        || cfg.g4
+        || cfg.g5
+        || cfg.g6
+        || cfg.g7
+        || cfg.g8
+        || cfg.swiglu_pipeline.is_some();
     let chars = if need_chars {
         let ctrl_fd = match open_dev(NVGPU_DEV_CTRL_PATH, O_RDWR | O_CLOEXEC) {
             Ok(fd) => fd,
@@ -1980,6 +2759,16 @@ fn main() -> ExitCode {
                 eprintln!("FAIL Gate 5: {e}");
                 return ExitCode::from(1);
             }
+        }
+    }
+
+    if let Some((ref gemm_path, ref swiglu_path)) = cfg.swiglu_pipeline {
+        let c = chars
+            .as_ref()
+            .expect("characteristics loaded for SwiGLU pipeline");
+        if let Err(e) = run_swiglu_pipeline(c, cfg.mode, gemm_path, swiglu_path) {
+            eprintln!("FAIL Gate 5 SwiGLU pipeline: {e}");
+            return ExitCode::from(1);
         }
     }
 
