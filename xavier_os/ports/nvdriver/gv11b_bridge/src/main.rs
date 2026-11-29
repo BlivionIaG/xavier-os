@@ -28,7 +28,7 @@ use nv_rs_core::rmapi::gpu::{
     self as rm_gpu, GpuFacts, GrFloorsweeping, CLASS_BINARY_API, CLASS_DEVICE, CLASS_SUBDEVICE,
     CMD_ARCH_INFO, CMD_MC_GET_MANUFACTURER, CMD_NUM_SUBDEVICES,
 };
-use nv_rs_core::rmapi::memory::{self as rm_memory, MappingContext, OsMemory, OsToken, VideoRegion};
+use nv_rs_core::rmapi::memory::{self as rm_memory, MappingContext, OsMemory, OsToken};
 use nv_rs_core::rmapi::status as rm_status;
 use nv_rs_core::rmapi::vaspace::{CLASS_VASPACE, CMD_VA_CAPS, PARAMS_BYTES, VA_CAPS_BYTES};
 use nv_rs_core::rmapi::node::{Call, ControlNode, Step};
@@ -795,24 +795,32 @@ fn run_gate5_cubin(
             kernel.name, grid[0], block[0], n_elems, n_elems
         );
     } else if kname_lower.contains("wmma_gemm") || param_sizes == [8, 8, 8, 4] {
-        let is_smem_1024 = kname_lower.contains("smem_1024");
-        let is_smem_512 = kname_lower.contains("smem_512") || (!is_smem_1024 && kname_lower.contains("smem"));
+        let is_opt_1024 = kname_lower.contains("opt_1024");
+        let is_smem_1024 = !is_opt_1024 && kname_lower.contains("smem_1024");
+        let is_smem_512 = !is_opt_1024
+            && (kname_lower.contains("smem_512") || (!is_smem_1024 && kname_lower.contains("smem")));
         let is_smem = is_smem_1024 || is_smem_512;
-        let n_dim: usize = if is_smem_1024 {
+        let n_dim: usize = if is_opt_1024 || is_smem_1024 {
             1024
         } else if is_smem_512 {
             512
         } else {
             256
         };
-        let grid = launch.grid.unwrap_or(if is_smem {
+        let grid = launch.grid.unwrap_or(if is_opt_1024 {
+            [(n_dim / 64) as u32, (n_dim / 64) as u32, 1]
+        } else if is_smem {
             [(n_dim / 32) as u32, (n_dim / 32) as u32, 1]
         } else {
             [(n_dim / 16) as u32, (n_dim / 16) as u32, 1]
         });
-        let block = launch.block.unwrap_or(if is_smem { [128, 1, 1] } else { [32, 1, 1] });
-        let timed_iters: usize = if is_smem { 5 } else { 1 };
-        let label = if is_smem_1024 {
+        let block = launch
+            .block
+            .unwrap_or(if is_opt_1024 || is_smem { [128, 1, 1] } else { [32, 1, 1] });
+        let timed_iters: usize = if is_opt_1024 || is_smem { 5 } else { 1 };
+        let label = if is_opt_1024 {
+            "Double-buffered 4-WMMA/warp 64x64 CTA 1024x1024x1024"
+        } else if is_smem_1024 {
             "Bank-free SMEM HMMA FP16 Tensor Core 1024x1024x1024"
         } else if is_smem_512 {
             "SMEM-tiled HMMA FP16 Tensor Core 512x512x512"
@@ -1191,6 +1199,185 @@ fn run_swiglu_pipeline(
     };
     println!(
         "PASS  nvdriver-gv11b-runner SwiGLU 4-kernel MLP PASS (256x256 Gate/Up/SiLU/Down chained on 1 GpuChannel via USERMODE_SUBMIT, 65536 elems max_abs_diff={:.6}, total {:.1} us, fd_delta=0, {cma_str}, zero libcuda)",
+        max_abs_diff, elapsed_us
+    );
+    Ok(())
+}
+
+fn run_attention_pipeline(
+    chars: &GpuCharsSummary,
+    mode: SubmitMode,
+    cubin_dir: &str,
+) -> Result<(), String> {
+    const H: usize = 4;
+    const S: usize = 128;
+    const D: usize = 64;
+    const QKV_ELEMS: usize = H * S * D;
+    const ATTN_ELEMS: usize = H * S * S;
+
+    let qk_path = format!("{cubin_dir}/attn_qk_scores.cubin");
+    let sm_path = format!("{cubin_dir}/attn_causal_softmax.cubin");
+    let pv_path = format!("{cubin_dir}/attn_pv_matmul.cubin");
+    let qk_elf = fs::read(&qk_path).map_err(|e| format!("read cubin '{qk_path}': {e}"))?;
+    let sm_elf = fs::read(&sm_path).map_err(|e| format!("read cubin '{sm_path}': {e}"))?;
+    let pv_elf = fs::read(&pv_path).map_err(|e| format!("read cubin '{pv_path}': {e}"))?;
+    let qk_k = parse_cubin(&qk_elf, Some("attn_qk_scores"))?;
+    let sm_k = parse_cubin(&sm_elf, Some("attn_causal_softmax"))?;
+    let pv_k = parse_cubin(&pv_elf, Some("attn_pv_matmul"))?;
+    if qk_k.sm_arch != 72 || sm_k.sm_arch != 72 || pv_k.sm_arch != 72 {
+        return Err("Attention pipeline cubins must target sm_72".to_string());
+    }
+
+    let fd_before = count_open_fds()?;
+    let cma_before = read_cma_free_kb();
+
+    let (max_abs_diff, elapsed_us) = {
+        let mut sess = GpuSession::new(chars)?;
+        let mut ch = sess.open_channel(chars, mode, 1024, false)?;
+        let _ = ch.alloc_obj_ctx(VOLTA_COMPUTE_A)?;
+
+        let idx_q = sess.alloc_mapped(QKV_ELEMS * 4)?;
+        let idx_k = sess.alloc_mapped(QKV_ELEMS * 4)?;
+        let idx_v = sess.alloc_mapped(QKV_ELEMS * 4)?;
+        let idx_scores = sess.alloc_mapped(ATTN_ELEMS * 4)?;
+        let idx_probs = sess.alloc_mapped(ATTN_ELEMS * 4)?;
+        let idx_out = sess.alloc_mapped(QKV_ELEMS * 4)?;
+
+        let mut q_host = vec![0.0f64; QKV_ELEMS];
+        let mut k_host = vec![0.0f64; QKV_ELEMS];
+        let mut v_host = vec![0.0f64; QKV_ELEMS];
+        for h in 0..H {
+            for s in 0..S {
+                for d in 0..D {
+                    let idx = (h * S + s) * D + d;
+                    let vq = ((((h * 7 + s * 5 + d * 3) % 13) as f32) - 6.0) * 0.125;
+                    let vk = ((((h * 11 + s * 3 + d * 7) % 11) as f32) - 5.0) * 0.125;
+                    let vv = ((((h * 5 + s * 11 + d * 13) % 9) as f32) - 4.0) * 0.125;
+                    sess.bufs[idx_q].write_u32(idx * 4, vq.to_bits());
+                    sess.bufs[idx_k].write_u32(idx * 4, vk.to_bits());
+                    sess.bufs[idx_v].write_u32(idx * 4, vv.to_bits());
+                    q_host[idx] = f64::from(vq);
+                    k_host[idx] = f64::from(vk);
+                    v_host[idx] = f64::from(vv);
+                    sess.bufs[idx_out].write_u32(idx * 4, 0x7fc0_0000);
+                }
+            }
+        }
+        cpu_dsb_sy();
+
+        let va_q = sess.bufs[idx_q].gpu_va.unwrap().to_le_bytes();
+        let va_k = sess.bufs[idx_k].gpu_va.unwrap().to_le_bytes();
+        let va_v = sess.bufs[idx_v].gpu_va.unwrap().to_le_bytes();
+        let va_scores = sess.bufs[idx_scores].gpu_va.unwrap().to_le_bytes();
+        let va_probs = sess.bufs[idx_probs].gpu_va.unwrap().to_le_bytes();
+        let va_out = sess.bufs[idx_out].gpu_va.unwrap().to_le_bytes();
+        let s_bytes = (S as i32).to_le_bytes();
+        let d_bytes = (D as i32).to_le_bytes();
+        let scale_f32: f32 = 1.0 / (D as f32).sqrt();
+        let scale_bytes = scale_f32.to_le_bytes();
+
+        let t0 = Instant::now();
+        // Stage 1: Scores = mask(Q * K^T * scale)
+        dispatch_cubin_kernel(
+            &mut sess,
+            &mut ch,
+            &qk_k,
+            [(S / 16) as u32, (S / 16) as u32, H as u32],
+            [16, 16, 1],
+            &[&va_q, &va_k, &va_scores, &s_bytes, &d_bytes, &scale_bytes],
+            NonZeroU32::new(0x5300_0001).unwrap(),
+        )?;
+        // Stage 2: Probs = causal_softmax(Scores)
+        dispatch_cubin_kernel(
+            &mut sess,
+            &mut ch,
+            &sm_k,
+            [S as u32, H as u32, 1],
+            [S as u16, 1, 1],
+            &[&va_scores, &va_probs, &s_bytes],
+            NonZeroU32::new(0x5300_0002).unwrap(),
+        )?;
+        // Stage 3: Out = Probs * V
+        dispatch_cubin_kernel(
+            &mut sess,
+            &mut ch,
+            &pv_k,
+            [(D / 16) as u32, (S / 16) as u32, H as u32],
+            [16, 16, 1],
+            &[&va_probs, &va_v, &va_out, &s_bytes, &d_bytes],
+            NonZeroU32::new(0x5300_0003).unwrap(),
+        )?;
+        let elapsed_us = t0.elapsed().as_secs_f64() * 1e6;
+
+        let scale_f64 = f64::from(scale_f32);
+        let mut max_abs_diff = 0.0f64;
+        let mut row_scores = vec![0.0f64; S];
+        let mut row_probs = vec![0.0f64; S];
+        for h in 0..H {
+            for i in 0..S {
+                let mut row_max = f64::NEG_INFINITY;
+                for j in 0..=i {
+                    let mut dot = 0.0f64;
+                    for d in 0..D {
+                        dot += q_host[(h * S + i) * D + d] * k_host[(h * S + j) * D + d];
+                    }
+                    let s = dot * scale_f64;
+                    row_scores[j] = s;
+                    if s > row_max {
+                        row_max = s;
+                    }
+                }
+                let mut denom = 0.0f64;
+                for j in 0..=i {
+                    let e = (row_scores[j] - row_max).exp();
+                    row_probs[j] = e;
+                    denom += e;
+                }
+                for j in 0..=i {
+                    row_probs[j] /= denom;
+                }
+                for d in 0..D {
+                    let mut ref_out = 0.0f64;
+                    for j in 0..=i {
+                        ref_out += row_probs[j] * v_host[(h * S + j) * D + d];
+                    }
+                    let got = f64::from(sess.bufs[idx_out].read_f32(((h * S + i) * D + d) * 4));
+                    let diff = (got - ref_out).abs();
+                    if diff.is_nan() || diff > max_abs_diff {
+                        max_abs_diff = diff;
+                    }
+                }
+            }
+        }
+        if max_abs_diff.is_nan() || max_abs_diff >= 1e-2 {
+            return Err(format!(
+                "Causal Attention 3-kernel verification failed: max_abs_diff={max_abs_diff} (expected < 1e-2)"
+            ));
+        }
+        (max_abs_diff, elapsed_us)
+    };
+
+    let fd_after = count_open_fds()?;
+    let cma_after = read_cma_free_kb();
+    if fd_after != fd_before {
+        return Err(format!(
+            "Causal Attention pipeline FD leak: {fd_before} -> {fd_after}"
+        ));
+    }
+    let cma_str = match (cma_before, cma_after) {
+        (Some(b), Some(a)) => {
+            let delta = a as i64 - b as i64;
+            if delta.abs() > 16 * 1024 {
+                return Err(format!(
+                    "Causal Attention pipeline CMA drift {delta} KiB ({b}->{a})"
+                ));
+            }
+            format!("CmaFree delta={delta} KiB ({b}->{a} KiB)")
+        }
+        _ => "CmaFree=unknown".to_string(),
+    };
+    println!(
+        "PASS  nvdriver-gv11b-runner Causal Attention 3-kernel pipeline PASS (H={H} S={S} D={D} QK->CausalSoftmax->PV on 1 GpuChannel via USERMODE_SUBMIT, {QKV_ELEMS} elems max_abs_diff={:.6}, total {:.1} us, fd_delta=0, {cma_str}, zero libcuda)",
         max_abs_diff, elapsed_us
     );
     Ok(())
@@ -1729,10 +1916,6 @@ fn run_gate7(chars: &GpuCharsSummary) -> Result<(), String> {
         gpc_mask: chars.gpc_mask,
         tpc_masks: [tpc_mask, 0, 0, 0, 0, 0, 0, 0],
     });
-    facts.video = Some(VideoRegion {
-        base: 0,
-        last: 0x7_ffff_ffff,
-    });
 
     let gpu = Gpu {
         card: CardInfo {
@@ -1750,7 +1933,7 @@ fn run_gate7(chars: &GpuCharsSummary) -> Result<(), String> {
             reg_address: 0x1700_0000,
             reg_size: 0x0100_0000,
             fb_address: 0,
-            fb_size: 0x8_0000_0000,
+            fb_size: 0,
             minor_number: 0,
             dev_name: [0; 10],
         },
@@ -2069,16 +2252,16 @@ fn run_gate7(chars: &GpuCharsSummary) -> Result<(), String> {
         control_node: true,
     };
 
-    let mut vid_params = vec![0u8; rm_memory::PARAMS];
-    vid_params[0..4].copy_from_slice(&client.to_le_bytes());
-    vid_params[8..12].copy_from_slice(&0x0001_c101u32.to_le_bytes());
-    vid_params[24..28].copy_from_slice(&0x1800_0000u32.to_le_bytes());
-    vid_params[64..72].copy_from_slice(&0x20_0000u64.to_le_bytes());
-    vid_params[72..80].copy_from_slice(&0x20_0000u64.to_le_bytes());
+    let mut userd_params = vec![0u8; rm_memory::PARAMS];
+    userd_params[0..4].copy_from_slice(&device.to_le_bytes());
+    userd_params[4..8].copy_from_slice(&0xdu32.to_le_bytes());
+    userd_params[8..12].copy_from_slice(&0xc001u32.to_le_bytes());
+    userd_params[24..28].copy_from_slice(&0x3a00_0000u32.to_le_bytes());
+    userd_params[64..72].copy_from_slice(&0x20_0000u64.to_le_bytes());
     let mut userd_req = [0u8; 0x30];
     userd_req[0..4].copy_from_slice(&client.to_le_bytes());
     userd_req[4..8].copy_from_slice(&device.to_le_bytes());
-    userd_req[12..16].copy_from_slice(&rm_memory::CLASS_VIDEO.to_le_bytes());
+    userd_req[12..16].copy_from_slice(&rm_memory::CLASS_SYSTEM.to_le_bytes());
     userd_req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
     let rc = rmapi_escape_full_call(
         &mut node,
@@ -2086,11 +2269,11 @@ fn run_gate7(chars: &GpuCharsSummary) -> Result<(), String> {
         &mut bridge_engine,
         &rm_call,
         &mut userd_req,
-        &mut vid_params,
+        &mut userd_params,
     );
     if rc != 0 || rmapi_word(&userd_req, 40) != NvStatus::OK.0 {
         return Err(format!(
-            "RM_ALLOC CLASS_VIDEO USERD on 0x15b failed: rc={rc} status=0x{:x}",
+            "RM_ALLOC CLASS_SYSTEM USERD on 0x15b failed: rc={rc} status=0x{:x}",
             rmapi_word(&userd_req, 40)
         ));
     }
@@ -2332,6 +2515,35 @@ fn run_gate7(chars: &GpuCharsSummary) -> Result<(), String> {
         ));
     }
 
+    node.classes.channels.set_context_bound(client, rm_ch, true);
+    let mut sched_params = vec![1u8, 0u8, 0u8];
+    RmControl {
+        h_client: client,
+        h_object: tsg,
+        cmd: rm_channel::CMD_SCHEDULE,
+        flags: 0,
+        params: 0x1000,
+        params_size: 3,
+        status: 0,
+    }
+    .encode(&mut ctl_top)
+    .map_err(|e| format!("RmControl encode: {e:?}"))?;
+    let rc = rmapi_escape_full_call(
+        &mut node,
+        &mut bridge_os,
+        &mut bridge_engine,
+        &ctl_call,
+        &mut ctl_top,
+        &mut sched_params,
+    );
+    let sched_out = RmControl::decode(&ctl_top).map_err(|e| format!("RmControl decode: {e:?}"))?;
+    if rc != 0 || sched_out.status != NvStatus::OK.0 {
+        return Err(format!(
+            "CMD_SCHEDULE (0xa06c0101) on 0x15b failed: rc={rc} st=0x{:x}",
+            sched_out.status
+        ));
+    }
+
     for obj in [rm_um, rm_copy, rm_comp, rm_ch, share, tsg, notifier, userd_mem] {
         let mut free_top = [0u8; 0x10];
         free_top[0..4].copy_from_slice(&client.to_le_bytes());
@@ -2363,10 +2575,10 @@ fn run_gate7(chars: &GpuCharsSummary) -> Result<(), String> {
 
     println!(
         "PASS  Gate 7: nv_rs_core::rmapi self-test NvStatus::OK (ESC_CARD_INFO gpu_id=0x{:x}, \
-         RM_ALLOC 0x41/0x80/0x2080/0x2081/0x90f1/0x40/0x3e/0xa06c/0x9067/0xc36f/0xc3c0/0xc3b5/0xc361, \
+         RM_ALLOC 0x41/0x80/0x2080/0x2081/0x90f1/0x3e/0xa06c/0x9067/0xc36f/0xc3c0/0xc3b5/0xc361, \
          PROBED/ATTACHED_IDS=0x{:x}, device NUM_SUBDEVICES={num_sub} VA_BITS={va_bits_rm}, \
          subdevice MFG=0x{mfg:04x}, ARCH_INFO=0x{arch_out:x}/0x{impl_out:x}/0x{rev_out:x}, \
-         GPC_MASK=0x{gpc_mask_out:x}, work_token=0x{work_token:x}, sm_72)",
+         GPC_MASK=0x{gpc_mask_out:x}, work_token=0x{work_token:x}, sysmem_userd CMD_SCHEDULE=OK, sm_72)",
         card.gpu_id,
         rmapi_word(&p_probed, 0),
     );
@@ -2545,6 +2757,7 @@ struct CliConfig {
     mode: SubmitMode,
     cubins: Vec<CubinLaunch>,
     swiglu_pipeline: Option<(String, String)>,
+    attention_pipeline: Option<String>,
 }
 
 fn parse_dim3(s: &str) -> Result<[u32; 3], String> {
@@ -2571,6 +2784,7 @@ fn parse_args() -> Result<CliConfig, String> {
         mode: SubmitMode::Auto,
         cubins: Vec::new(),
         swiglu_pipeline: None,
+        attention_pipeline: None,
     };
 
     let args: Vec<String> = env::args().skip(1).collect();
@@ -2655,9 +2869,17 @@ fn parse_args() -> Result<CliConfig, String> {
                     .clone();
                 cfg.swiglu_pipeline = Some((gemm, act));
             }
+            "--attention-pipeline" => {
+                i += 1;
+                let dir = args
+                    .get(i)
+                    .ok_or_else(|| "--attention-pipeline requires <cubin_dir>".to_string())?
+                    .clone();
+                cfg.attention_pipeline = Some(dir);
+            }
             "--help" | "-h" => {
                 println!(
-                    "Usage: nvdriver-gv11b-runner [--gate1..--gate8] [--usermode|--submit-ioctl] [--cubin <file> [--kernel <name>] [--grid XxYxZ] [--block XxYxZ]] [--swiglu-pipeline <gemm_cubin> <swiglu_cubin>]"
+                    "Usage: nvdriver-gv11b-runner [--gate1..--gate8] [--usermode|--submit-ioctl] [--cubin <file> [--kernel <name>] [--grid XxYxZ] [--block XxYxZ]] [--swiglu-pipeline <gemm_cubin> <swiglu_cubin>] [--attention-pipeline <cubin_dir>]"
                 );
                 std::process::exit(0);
             }
@@ -2675,6 +2897,7 @@ fn parse_args() -> Result<CliConfig, String> {
         && !cfg.g7
         && !cfg.g8
         && cfg.swiglu_pipeline.is_none()
+        && cfg.attention_pipeline.is_none()
     {
         cfg.g1 = true;
         cfg.g2 = true;
@@ -2703,7 +2926,8 @@ fn main() -> ExitCode {
         || cfg.g6
         || cfg.g7
         || cfg.g8
-        || cfg.swiglu_pipeline.is_some();
+        || cfg.swiglu_pipeline.is_some()
+        || cfg.attention_pipeline.is_some();
     let chars = if need_chars {
         let ctrl_fd = match open_dev(NVGPU_DEV_CTRL_PATH, O_RDWR | O_CLOEXEC) {
             Ok(fd) => fd,
@@ -2768,6 +2992,16 @@ fn main() -> ExitCode {
             .expect("characteristics loaded for SwiGLU pipeline");
         if let Err(e) = run_swiglu_pipeline(c, cfg.mode, gemm_path, swiglu_path) {
             eprintln!("FAIL Gate 5 SwiGLU pipeline: {e}");
+            return ExitCode::from(1);
+        }
+    }
+
+    if let Some(ref attn_dir) = cfg.attention_pipeline {
+        let c = chars
+            .as_ref()
+            .expect("characteristics loaded for Causal Attention pipeline");
+        if let Err(e) = run_attention_pipeline(c, cfg.mode, attn_dir) {
+            eprintln!("FAIL Gate 5 Causal Attention pipeline: {e}");
             return ExitCode::from(1);
         }
     }

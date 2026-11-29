@@ -13,6 +13,7 @@ CUDA13_PREFIX=${CUDA13_PREFIX:-/opt/cuda-13.0}
 VF_PREFIX=${VF_PREFIX:-/opt/volta-forever}
 CUDA12_PREFIX=${CUDA12_PREFIX:-/usr/local/cuda-12.6}
 CACHE_DIR=${CUDA13_CACHE_DIR:-}
+WRAPPERS_ONLY=0
 REDIST_BASE="https://developer.download.nvidia.com/compute/cuda/redist"
 
 ARCHIVES=(
@@ -28,7 +29,7 @@ ARCHIVES=(
 
 usage() {
     cat <<'EOF'
-Usage: install_cuda13_toolchain.sh [--prefix DIR] [--cache-dir DIR]
+Usage: install_cuda13_toolchain.sh [--prefix DIR] [--cache-dir DIR] [--wrappers-only]
 
 Environment overrides:
   CUDA13_PREFIX     Target prefix (default: /opt/cuda-13.0)
@@ -48,6 +49,10 @@ while [[ $# -gt 0 ]]; do
             CACHE_DIR="${2:?--cache-dir requires a directory}"
             shift 2
             ;;
+        --wrappers-only)
+            WRAPPERS_ONLY=1
+            shift
+            ;;
         -h|--help)
             usage
             exit 0
@@ -63,6 +68,8 @@ done
 [ "$(uname -m)" = "aarch64" ] || { echo "error: expected aarch64 host" >&2; exit 2; }
 [ -x "$VF_PREFIX/bin/vf" ] || { echo "error: install volta-forever to $VF_PREFIX first" >&2; exit 2; }
 [ -d "$VF_PREFIX/forward" ] || { echo "error: missing $VF_PREFIX/forward" >&2; exit 2; }
+
+if [[ "$WRAPPERS_ONLY" -eq 0 ]]; then
 command -v curl >/dev/null || { echo "error: curl is required" >&2; exit 2; }
 command -v sha256sum >/dev/null || { echo "error: sha256sum is required" >&2; exit 2; }
 command -v tar >/dev/null || { echo "error: tar is required" >&2; exit 2; }
@@ -159,6 +166,9 @@ chmod 755 "$STAGE_DIR"
 sudo cp -a "$STAGE_DIR/." "$CUDA13_PREFIX/"
 sudo chown -R root:root "$CUDA13_PREFIX"
 sudo chmod 755 "$CUDA13_PREFIX"
+else
+[ -x "$CUDA13_PREFIX/bin/nvcc" ] || { echo "error: $CUDA13_PREFIX/bin/nvcc not found; run without --wrappers-only first" >&2; exit 2; }
+fi
 
 NVCC_HOST_INC=""
 if [[ -d "$VF_PREFIX/nvcc-host" ]]; then
@@ -213,11 +223,13 @@ fi
 if [[ "\$has_cudart" -eq 0 ]]; then
     EXTRA_ARGS+=(-cudart shared)
 fi
-EXTRA_ARGS+=("-L\${CUDA13_PREFIX}/lib64")
+EXTRA_ARGS+=("-L\${CUDA13_PREFIX}/lib64" "-Xlinker" "-rpath-link=\${VF_PREFIX}/forward")
 
 exec "\${CUDA13_PREFIX}/bin/nvcc" "\${EXTRA_ARGS[@]}" "\${USER_ARGS[@]}"
 EOF
 sudo chmod 755 /usr/local/bin/xavier-nvcc-13
+sudo mkdir -p "${CUDA13_PREFIX}/bin-wrap"
+sudo ln -sfn /usr/local/bin/xavier-nvcc-13 "${CUDA13_PREFIX}/bin-wrap/nvcc"
 
 sudo tee /usr/local/bin/xavier-cuda-13-env >/dev/null <<EOF
 #!/usr/bin/env bash
@@ -225,7 +237,7 @@ set -euo pipefail
 
 export CUDA_HOME="${CUDA13_PREFIX}"
 export CUDA_PATH="${CUDA13_PREFIX}"
-export PATH="${CUDA13_PREFIX}/bin:\$PATH"
+export PATH="${CUDA13_PREFIX}/bin-wrap:${CUDA13_PREFIX}/bin:\$PATH"
 export VF_CUBLAS_BF16_TC="\${VF_CUBLAS_BF16_TC:-1}"
 export VF_CUBLAS_BF16_SKINNY="\${VF_CUBLAS_BF16_SKINNY:-1}"
 
@@ -290,11 +302,11 @@ case "\$cmd" in
 # Sorts after /etc/profile.d/xavier-userland.sh so login shells pick CUDA 13.0 + volta-forever.
 export CUDA_HOME=/opt/cuda-13.0
 export CUDA_PATH=/opt/cuda-13.0
-export PATH="/opt/cuda-13.0/bin:\${PATH}"
-export NVCC_PREPEND_FLAGS="-ccbin /usr/bin/g++-12 -isystem /opt/volta-forever/nvcc-host -cudart shared -L/opt/cuda-13.0/lib64"
+export PATH="/opt/cuda-13.0/bin-wrap:/opt/cuda-13.0/bin:\${PATH}"
+unset NVCC_PREPEND_FLAGS
 export CUDAHOSTCXX=/usr/bin/g++-12
 export CUDAARCHS=75
-export LD_LIBRARY_PATH="/opt/volta-forever/forward/bf16tc:/opt/volta-forever/forward:/opt/volta-forever/lib\${LD_LIBRARY_PATH:+:\${LD_LIBRARY_PATH}}"
+export LD_LIBRARY_PATH="/opt/volta-forever/lib:/opt/volta-forever/forward/bf16tc:/opt/volta-forever/forward:/usr/local/cuda-12.6/lib64\${LD_LIBRARY_PATH:+:\${LD_LIBRARY_PATH}}"
 export VF_CUBLAS_BF16_TC="\${VF_CUBLAS_BF16_TC:-1}"
 export VF_CUBLAS_BF16_SKINNY="\${VF_CUBLAS_BF16_SKINNY:-1}"
 PROFILE_EOF

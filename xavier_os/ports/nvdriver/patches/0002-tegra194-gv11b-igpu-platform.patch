@@ -1716,11 +1716,175 @@ index b1f3984..7ba586c 100644
 +        Err(Error::UnsupportedPage)
 +    );
 +}
+diff --git a/src/nvidia/src/rmapi/channel.rs b/src/nvidia/src/rmapi/channel.rs
+index aa35814..765106a 100644
+--- a/src/nvidia/src/rmapi/channel.rs
++++ b/src/nvidia/src/rmapi/channel.rs
+@@ -804,6 +804,7 @@ pub struct Channel {
+     pub userd_memory: u32,
+     pub userd_base: u64,
+     pub userd: u64,
++    pub userd_aperture: Aperture,
+     pub instance: Instance,
+     pub gpfifo: u64,
+     pub entries: u32,
+@@ -926,6 +927,8 @@ pub struct ChannelRequest<'a> {
+     pub gpu: u32,
+     /// Caller has admin / kernel privilege (`NVOS04_FLAGS_PRIVILEGED_CHANNEL`).
+     pub admin: bool,
++    /// Integrated Volta (`GV11B`) permits unified system-memory USERD (`CLASS_SYSTEM` -> `SystemCoherent`).
++    pub allow_sysmem_userd: bool,
+     /// Isolation id of the caller's channel ids. The original uses (domain, process id,
+     /// subprocess id) of the client; here the file the client was allocated through.
+     pub owner: u64,
+@@ -1547,10 +1550,16 @@ impl<A: RmAlloc> Table<A> {
+             cleanup_rm_group(self, engine);
+             return status::OBJECT_NOT_FOUND;
+         };
+-        let Backing::Video { offset: base, .. } = memory.backing else {
+-            cleanup_rm_group(self, engine);
+-            // USERD in system memory is not established.
+-            return status::NOT_SUPPORTED;
++        let (base, userd_aperture) = match memory.backing {
++            Backing::Video { offset: base, .. } => (base, Aperture::Video),
++            Backing::System { .. } if request.allow_sysmem_userd => {
++                (0, Aperture::SystemCoherent)
++            }
++            _ => {
++                cleanup_rm_group(self, engine);
++                // USERD in system memory is only supported on unified-memory GV11B.
++                return status::NOT_SUPPORTED;
++            }
+         };
+         let Some(userd) = base.checked_add(userd_offset).filter(|_| {
+             (userd_offset & !0x1ff)
+@@ -1560,7 +1569,7 @@ impl<A: RmAlloc> Table<A> {
+             cleanup_rm_group(self, engine);
+             return status::INVALID_ADDRESS;
+         };
+-        let Ok(userd_words) = fifo::userd_words(userd & !0x1ff, Aperture::Video) else {
++        let Ok(userd_words) = fifo::userd_words(userd & !0x1ff, userd_aperture) else {
+             cleanup_rm_group(self, engine);
+             return status::INVALID_ADDRESS;
+         };
+@@ -1623,6 +1632,7 @@ impl<A: RmAlloc> Table<A> {
+                 subcontexts,
+                 legacy,
+                 userd,
++                userd_aperture,
+                 userd_words,
+                 acquire_timeout: flags & CHANNEL_FLAG_ACQUIRE_TIMEOUT != 0,
+                 privileged: request.admin,
+@@ -1652,6 +1662,7 @@ impl<A: RmAlloc> Table<A> {
+             userd_memory,
+             userd_base: base,
+             userd,
++            userd_aperture,
+             instance,
+             gpfifo,
+             entries,
+@@ -1797,10 +1808,12 @@ impl<A: RmAlloc> Table<A> {
+         if result != status::OK {
+             return result;
+         }
+-        // `_nv040419rm`: never skipped for USERD in video memory.
+-        let result = engine.userd_clear(gpu, physical.userd, fifo::USERD_BYTES as u32);
+-        if result != status::OK {
+-            return result;
++        // `_nv040419rm`: never skipped for USERD in video memory; integrated sysmem USERD has no BAR2 window.
++        if physical.userd_aperture == Aperture::Video {
++            let result = engine.userd_clear(gpu, physical.userd, fifo::USERD_BYTES as u32);
++            if result != status::OK {
++                return result;
++            }
+         }
+         // `_nv027749rm`.
+         let result = engine.instance_begin(gpu, instance, Phase::Userd);
+@@ -2105,8 +2118,9 @@ impl<A: RmAlloc> Table<A> {
+                     break;
+                 };
+                 prev_ch = Some(channel.id);
+-                let Some(entry) = image::runlist_entry(
++                let Some(entry) = image::runlist_entry_with_aperture(
+                     channel.userd,
++                    channel.userd_aperture,
+                     channel.instance,
+                     channel.id,
+                     channel.runqueue,
+@@ -3081,6 +3095,7 @@ struct Physical<'a> {
+     subcontexts: u64,
+     legacy: bool,
+     userd: u64,
++    userd_aperture: Aperture,
+     userd_words: [u32; 2],
+     acquire_timeout: bool,
+     privileged: bool,
+diff --git a/src/nvidia/src/rmapi/channel_image.rs b/src/nvidia/src/rmapi/channel_image.rs
+index e4ada16..9c0d157 100644
+--- a/src/nvidia/src/rmapi/channel_image.rs
++++ b/src/nvidia/src/rmapi/channel_image.rs
+@@ -216,10 +216,10 @@ pub fn runlist_header(timeout: u8, scale: u8, length: u32, group: u32) -> [u32;
+     ]
+ }
+ 
+-/// Channel entry of a runlist (`fifo::single_channel_runlist`, words 4..8). USERD is in
+-/// the client's video memory.
+-pub fn runlist_entry(
++/// Channel entry of a runlist (`fifo::single_channel_runlist`, words 4..8) with explicit USERD aperture.
++pub fn runlist_entry_with_aperture(
+     userd: u64,
++    userd_aperture: Aperture,
+     instance: Instance,
+     channel: u32,
+     runqueue: u8,
+@@ -231,7 +231,7 @@ pub fn runlist_entry(
+         instance_address: instance.address,
+         instance_aperture: instance.aperture,
+         userd_address: userd,
+-        userd_aperture: Aperture::Video,
++        userd_aperture,
+         timeslice_scale: 0,
+         timeslice_timeout: 0,
+     })
+@@ -239,6 +239,17 @@ pub fn runlist_entry(
+     Some([words[4], words[5], words[6], words[7]])
+ }
+ 
++/// Channel entry of a runlist (`fifo::single_channel_runlist`, words 4..8). USERD is in
++/// the client's video memory.
++pub fn runlist_entry(
++    userd: u64,
++    instance: Instance,
++    channel: u32,
++    runqueue: u8,
++) -> Option<[u32; 4]> {
++    runlist_entry_with_aperture(userd, Aperture::Video, instance, channel, runqueue)
++}
++
+ /// The stores that fill one `NvNotification` at `base`, in the order
+ /// `kchannelUpdateNotifierMem_IMPL` makes them: info16, info32, the two timestamp words,
+ /// status. Each item is (offset, value, bytes).
 diff --git a/src/nvidia/src/rmapi/channel_tests.rs b/src/nvidia/src/rmapi/channel_tests.rs
-index a84a21f..736ce60 100644
+index a84a21f..8ea0e17 100644
 --- a/src/nvidia/src/rmapi/channel_tests.rs
 +++ b/src/nvidia/src/rmapi/channel_tests.rs
-@@ -3503,6 +3503,128 @@ fn register_windows_usermode_and_subdevice_master() {
+@@ -1223,6 +1223,7 @@ fn image_has_the_words_of_the_traced_kernel_channel() {
+                 va_mode: 0,
+                 gpu: GPU,
+                 admin: false,
++                allow_sysmem_userd: false,
+                 owner: 1,
+                 params: &mut params,
+                 internal: &generated,
+@@ -1958,6 +1959,7 @@ fn work_submit_token_writes_the_notifier() {
+                 va_mode: 0,
+                 gpu: GPU,
+                 admin: false,
++                allow_sysmem_userd: false,
+                 owner: 1,
+                 params: &mut params,
+                 internal: &generated,
+@@ -3503,6 +3505,274 @@ fn register_windows_usermode_and_subdevice_master() {
      }
  }
  
@@ -1846,11 +2010,157 @@ index a84a21f..736ce60 100644
 +    assert_eq!(world.free(TSG), 0);
 +}
 +
++#[test]
++fn gv11b_sysmem_userd_channel_lifecycle_succeeds() {
++    let mut gpu = gv11b();
++    gpu.card.fb_size = 0;
++    gpu.facts.as_mut().unwrap().video = None;
++
++    let mut node = Box::new(Node::new());
++    node.gpus.add(gpu).unwrap();
++    node.gpu_open(0).unwrap();
++    let mut world = World {
++        node,
++        engine: RecordingEngine::default(),
++        os: TestOs::default(),
++        who: Caller {
++            owner: 0x1000,
++            pid: 0,
++            admin: false,
++            gpu_access: 1,
++            pinned: false,
++        },
++        client: 0,
++    };
++    world.client = world.root(0x1000);
++    let client = world.client;
++    world.engine.kernel.channel_blocks = 0b11;
++
++    let mut device = [0u8; 56];
++    put(&mut device, 4, client);
++    device[48] = 2;
++    assert_eq!(world.alloc_in(client, client, DEVICE, 0x80, &device).0, 0);
++    assert_eq!(
++        world.alloc_in(client, DEVICE, SUBDEVICE, 0x2080, &[0; 4]).0,
++        0
++    );
++    let space = hex("0000000048000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000");
++    assert_eq!(
++        world
++            .alloc_in(client, DEVICE, SPACE, vaspace::CLASS_VASPACE, &space)
++            .0,
++        0
++    );
++    assert_eq!(
++        world
++            .node
++            .classes
++            .set_page_directory(client, SPACE, Some(DIRECTORY)),
++        status::OK
++    );
++    // GV11B has no dedicated VRAM: USERD and notifier both come from CLASS_SYSTEM.
++    assert_eq!(world.notifier(client, USERD, 0x20_0000), 0);
++    assert_eq!(world.notifier(client, NOTIFIER, 0x1000), 0);
++
++    world.compute_group(TSG, SHARE);
++    assert_eq!(
++        world
++            .channel(TSG, CH0, &ChannelParams::workload(0, NOTIFIER, SHARE))
++            .0,
++        0
++    );
++    let compute_obj = 0x5c00_0050;
++    let usermode_obj = 0x5c00_0080;
++    assert_eq!(
++        world
++            .alloc(CH0, compute_obj, channel::CLASS_COMPUTE, &[0; 16])
++            .0,
++        0
++    );
++    assert_eq!(
++        world
++            .alloc(SUBDEVICE, usermode_obj, memory::CLASS_USERMODE, &[])
++            .0,
++        0
++    );
++    assert!(world
++        .node
++        .classes
++        .channels
++        .set_context_bound(client, CH0, true));
++    assert_eq!(
++        world
++            .control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0])
++            .0,
++        0
++    );
++
++    let (rc, tok0) = world.control(CH0, channel::CMD_WORK_SUBMIT_TOKEN, &[0; 4]);
++    assert_eq!((rc, word(&tok0, 0)), (0, 0x10));
++
++    let log = world.engine.take();
++    assert!(
++        log.iter().all(|line| !line.starts_with("userd-clear")),
++        "GV11B sysmem USERD must not invoke BAR2 userd_clear: {log:?}"
++    );
++    let rl_line = log
++        .iter()
++        .find(|line| line.starts_with("runlist-channel "))
++        .expect("runlist-channel entry recorded");
++    let word0 = u32::from_str_radix(rl_line.split_whitespace().nth(1).unwrap(), 16).unwrap();
++    assert_eq!(word0 & 0xc0, 0x80, "expected SystemCoherent USERD aperture bits");
++
++    assert_eq!(world.free(usermode_obj), 0);
++    assert_eq!(world.free(compute_obj), 0);
++    assert_eq!(world.free(CH0), 0);
++    assert_eq!(world.free(TSG), 0);
++}
++
++#[test]
++fn gv100_rejects_sysmem_userd() {
++    let mut world = World::bare();
++    let client = world.client;
++    world.engine.kernel.channel_blocks = 0b11;
++
++    let mut device = [0u8; 56];
++    put(&mut device, 4, client);
++    device[48] = 2;
++    assert_eq!(world.alloc_in(client, client, DEVICE, 0x80, &device).0, 0);
++    assert_eq!(
++        world.alloc_in(client, DEVICE, SUBDEVICE, 0x2080, &[0; 4]).0,
++        0
++    );
++    let space = hex("0000000048000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000");
++    assert_eq!(
++        world
++            .alloc_in(client, DEVICE, SPACE, vaspace::CLASS_VASPACE, &space)
++            .0,
++        0
++    );
++    assert_eq!(
++        world
++            .node
++            .classes
++            .set_page_directory(client, SPACE, Some(DIRECTORY)),
++        status::OK
++    );
++    assert_eq!(world.notifier(client, USERD, 0x20_0000), 0);
++    assert_eq!(world.notifier(client, NOTIFIER, 0x1000), 0);
++
++    world.compute_group(TSG, SHARE);
++    assert_eq!(
++        world
++            .channel(TSG, CH0, &ChannelParams::workload(0, NOTIFIER, SHARE))
++            .0,
++        status::NOT_SUPPORTED.0
++    );
++}
++
  /// The record of the original (`tools/check_rmapi_channel_binary.py`). Until that record
  /// exists this only checks that the path is given.
  #[test]
 diff --git a/src/nvidia/src/rmapi/gpu.rs b/src/nvidia/src/rmapi/gpu.rs
-index 64af5fc..ed7a84e 100644
+index 64af5fc..5239005 100644
 --- a/src/nvidia/src/rmapi/gpu.rs
 +++ b/src/nvidia/src/rmapi/gpu.rs
 @@ -2595,7 +2595,9 @@ impl GpuFacts {
@@ -1925,7 +2235,26 @@ index 64af5fc..ed7a84e 100644
          {
              return Err(status::NOT_SUPPORTED);
          }
-@@ -5058,8 +5069,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
+@@ -4398,6 +4409,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
+             Ok(device) => device,
+             Err(status) => return status,
+         };
++        let allow_sysmem_userd = self
++            .gpus
++            .facts_mut(device.gpu_id)
++            .is_some_and(|facts| facts.is_gv11b());
+         let parent_is_group = self
+             .classes
+             .find(object.client, object.parent)
+@@ -4422,6 +4437,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
+                 va_mode: device.va_mode,
+                 gpu: device.gpu_id,
+                 admin: scope.caller.admin,
++                allow_sysmem_userd,
+                 owner,
+                 params,
+                 internal: scope.internal,
+@@ -5058,8 +5074,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
              // The GPU left the driver while the object was alive.
              return status::INVALID_STATE;
          };

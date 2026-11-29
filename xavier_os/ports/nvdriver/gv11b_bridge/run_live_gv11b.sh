@@ -321,13 +321,181 @@ extern "C" __global__ void swiglu_f32(const float *gate, const float *up, half *
 }
 EOF
 
+    cat > "${CUBIN_TMP}/wmma_gemm_opt_1024.cu" <<'EOF'
+#include <mma.h>
+using namespace nvcuda;
+
+extern "C" __global__ void wmma_gemm_opt_1024(const half *a, const half *b, float *c, int n) {
+    __shared__ half As[2][64][40];
+    __shared__ half Bs[2][32][72];
+
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int warp_row = (warp_id >> 1) * 32;
+    const int warp_col = (warp_id & 1) * 32;
+    const int cta_row = blockIdx.y * 64;
+    const int cta_col = blockIdx.x * 64;
+
+    const int ar0 = tid >> 2;
+    const int ac0 = (tid & 3) * 8;
+    const int ar1 = (tid + 128) >> 2;
+    const int ac1 = ((tid + 128) & 3) * 8;
+    const int br0 = tid >> 3;
+    const int bc0 = (tid & 7) * 8;
+    const int br1 = (tid + 128) >> 3;
+    const int bc1 = ((tid + 128) & 7) * 8;
+
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a_frag[2];
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> b_frag[2];
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> c_frag[2][2];
+    for (int mi = 0; mi < 2; mi++) {
+        for (int nj = 0; nj < 2; nj++) {
+            wmma::fill_fragment(c_frag[mi][nj], 0.0f);
+        }
+    }
+
+    *(uint4 *)&As[0][ar0][ac0] = *(const uint4 *)&a[(cta_row + ar0) * n + ac0];
+    *(uint4 *)&As[0][ar1][ac1] = *(const uint4 *)&a[(cta_row + ar1) * n + ac1];
+    *(uint4 *)&Bs[0][br0][bc0] = *(const uint4 *)&b[br0 * n + (cta_col + bc0)];
+    *(uint4 *)&Bs[0][br1][bc1] = *(const uint4 *)&b[br1 * n + (cta_col + bc1)];
+    __syncthreads();
+
+    const int stages = n / 32;
+    for (int stage = 0; stage < stages; stage++) {
+        const int cur = stage & 1;
+        const int nxt = cur ^ 1;
+        const int kt_next = (stage + 1) * 32;
+        uint4 ra0, ra1, rb0, rb1;
+        if (stage + 1 < stages) {
+            ra0 = *(const uint4 *)&a[(cta_row + ar0) * n + (kt_next + ac0)];
+            ra1 = *(const uint4 *)&a[(cta_row + ar1) * n + (kt_next + ac1)];
+            rb0 = *(const uint4 *)&b[(kt_next + br0) * n + (cta_col + bc0)];
+            rb1 = *(const uint4 *)&b[(kt_next + br1) * n + (cta_col + bc1)];
+        }
+
+        for (int ks = 0; ks < 32; ks += 16) {
+            wmma::load_matrix_sync(a_frag[0], &As[cur][warp_row][ks], 40);
+            wmma::load_matrix_sync(a_frag[1], &As[cur][warp_row + 16][ks], 40);
+            wmma::load_matrix_sync(b_frag[0], &Bs[cur][ks][warp_col], 72);
+            wmma::load_matrix_sync(b_frag[1], &Bs[cur][ks][warp_col + 16], 72);
+            wmma::mma_sync(c_frag[0][0], a_frag[0], b_frag[0], c_frag[0][0]);
+            wmma::mma_sync(c_frag[0][1], a_frag[0], b_frag[1], c_frag[0][1]);
+            wmma::mma_sync(c_frag[1][0], a_frag[1], b_frag[0], c_frag[1][0]);
+            wmma::mma_sync(c_frag[1][1], a_frag[1], b_frag[1], c_frag[1][1]);
+        }
+
+        if (stage + 1 < stages) {
+            *(uint4 *)&As[nxt][ar0][ac0] = ra0;
+            *(uint4 *)&As[nxt][ar1][ac1] = ra1;
+            *(uint4 *)&Bs[nxt][br0][bc0] = rb0;
+            *(uint4 *)&Bs[nxt][br1][bc1] = rb1;
+            __syncthreads();
+        }
+    }
+
+    for (int mi = 0; mi < 2; mi++) {
+        for (int nj = 0; nj < 2; nj++) {
+            wmma::store_matrix_sync(
+                c + (cta_row + warp_row + mi * 16) * n + (cta_col + warp_col + nj * 16),
+                c_frag[mi][nj],
+                n,
+                wmma::mem_row_major
+            );
+        }
+    }
+}
+EOF
+
+    cat > "${CUBIN_TMP}/attn_qk_scores.cu" <<'EOF'
+extern "C" __global__ void attn_qk_scores(
+    const float *Q, const float *K, float *Scores, int S, int D, float scale
+) {
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    int i = blockIdx.y * blockDim.y + threadIdx.y;
+    int h = blockIdx.z;
+    if (i < S && j < S) {
+        int out_idx = (h * S + i) * S + j;
+        if (j > i) {
+            Scores[out_idx] = -1e30f;
+        } else {
+            float acc = 0.0f;
+            int q_base = (h * S + i) * D;
+            int k_base = (h * S + j) * D;
+            for (int d = 0; d < D; d++) {
+                acc += Q[q_base + d] * K[k_base + d];
+            }
+            Scores[out_idx] = acc * scale;
+        }
+    }
+}
+EOF
+
+    cat > "${CUBIN_TMP}/attn_causal_softmax.cu" <<'EOF'
+extern "C" __global__ void attn_causal_softmax(const float *Scores, float *Probs, int S) {
+    __shared__ float smem[128];
+    int j = threadIdx.x;
+    int i = blockIdx.x;
+    int h = blockIdx.y;
+    int row_off = (h * S + i) * S;
+
+    float x = (j <= i) ? Scores[row_off + j] : -1e30f;
+    smem[j] = x;
+    __syncthreads();
+    for (int stride = 64; stride > 0; stride >>= 1) {
+        if (j < stride && smem[j + stride] > smem[j]) {
+            smem[j] = smem[j + stride];
+        }
+        __syncthreads();
+    }
+    float row_max = smem[0];
+    __syncthreads();
+
+    float e = (j <= i) ? expf(x - row_max) : 0.0f;
+    smem[j] = e;
+    __syncthreads();
+    for (int stride = 64; stride > 0; stride >>= 1) {
+        if (j < stride) {
+            smem[j] += smem[j + stride];
+        }
+        __syncthreads();
+    }
+    float inv_sum = 1.0f / smem[0];
+    if (j < S) {
+        Probs[row_off + j] = e * inv_sum;
+    }
+}
+EOF
+
+    cat > "${CUBIN_TMP}/attn_pv_matmul.cu" <<'EOF'
+extern "C" __global__ void attn_pv_matmul(
+    const float *Probs, const float *V, float *Out, int S, int D
+) {
+    int d = blockIdx.x * blockDim.x + threadIdx.x;
+    int i = blockIdx.y * blockDim.y + threadIdx.y;
+    int h = blockIdx.z;
+    if (i < S && d < D) {
+        float acc = 0.0f;
+        int row_off = (h * S + i) * S;
+        int v_base = h * S * D + d;
+        for (int j = 0; j <= i; j++) {
+            acc += Probs[row_off + j] * V[v_base + j * D];
+        }
+        Out[(h * S + i) * D + d] = acc;
+    }
+}
+EOF
+
     echo "[gate5] Compiling sm_72 cubin fixtures via ${NVCC_BIN} -arch=sm_72 -cubin..."
     "$NVCC_BIN" "${NVCC_EXTRA[@]}" -arch=sm_72 -cubin "${CUBIN_TMP}/axpy_kernel.cu" -o "${CUBIN_TMP}/axpy_kernel.cubin"
     "$NVCC_BIN" "${NVCC_EXTRA[@]}" -arch=sm_72 -cubin "${CUBIN_TMP}/wmma_matmul.cu" -o "${CUBIN_TMP}/wmma_matmul.cubin"
     "$NVCC_BIN" "${NVCC_EXTRA[@]}" -arch=sm_72 -cubin "${CUBIN_TMP}/wmma_gemm_256.cu" -o "${CUBIN_TMP}/wmma_gemm_256.cubin"
     "$NVCC_BIN" "${NVCC_EXTRA[@]}" -arch=sm_72 -cubin "${CUBIN_TMP}/wmma_gemm_smem_512.cu" -o "${CUBIN_TMP}/wmma_gemm_smem_512.cubin"
     "$NVCC_BIN" "${NVCC_EXTRA[@]}" -arch=sm_72 -cubin "${CUBIN_TMP}/wmma_gemm_smem_1024.cu" -o "${CUBIN_TMP}/wmma_gemm_smem_1024.cubin"
+    "$NVCC_BIN" "${NVCC_EXTRA[@]}" -arch=sm_72 -cubin "${CUBIN_TMP}/wmma_gemm_opt_1024.cu" -o "${CUBIN_TMP}/wmma_gemm_opt_1024.cubin"
     "$NVCC_BIN" "${NVCC_EXTRA[@]}" -arch=sm_72 -cubin "${CUBIN_TMP}/swiglu_f32.cu" -o "${CUBIN_TMP}/swiglu_f32.cubin"
+    "$NVCC_BIN" "${NVCC_EXTRA[@]}" -arch=sm_72 -cubin "${CUBIN_TMP}/attn_qk_scores.cu" -o "${CUBIN_TMP}/attn_qk_scores.cubin"
+    "$NVCC_BIN" "${NVCC_EXTRA[@]}" -arch=sm_72 -cubin "${CUBIN_TMP}/attn_causal_softmax.cu" -o "${CUBIN_TMP}/attn_causal_softmax.cubin"
+    "$NVCC_BIN" "${NVCC_EXTRA[@]}" -arch=sm_72 -cubin "${CUBIN_TMP}/attn_pv_matmul.cu" -o "${CUBIN_TMP}/attn_pv_matmul.cubin"
 
     echo "[gate5] Executing Kernel A (multi-block FP32 AXPY 64x256=16384) directly via ${RUNNER}..."
     "$RUNNER" --cubin "${CUBIN_TMP}/axpy_kernel.cubin" --kernel axpy_kernel
@@ -344,8 +512,14 @@ EOF
     echo "[gate5] Executing Kernel E (Bank-free SMEM 1024x1024x1024 FP16 WMMA GEMM) directly via ${RUNNER}..."
     "$RUNNER" --cubin "${CUBIN_TMP}/wmma_gemm_smem_1024.cubin" --kernel wmma_gemm_smem_1024
 
+    echo "[gate5] Executing Kernel F (Double-buffered 64x64 CTA 4-WMMA/warp 1024x1024x1024) directly via ${RUNNER}..."
+    "$RUNNER" --cubin "${CUBIN_TMP}/wmma_gemm_opt_1024.cubin" --kernel wmma_gemm_opt_1024
+
     echo "[gate5] Executing Pipeline F (4-kernel chained Transformer SwiGLU MLP) directly via ${RUNNER}..."
     "$RUNNER" --swiglu-pipeline "${CUBIN_TMP}/wmma_gemm_256.cubin" "${CUBIN_TMP}/swiglu_f32.cubin"
+
+    echo "[gate5] Executing Pipeline G (3-kernel chained Multi-Head Causal Self-Attention H=4 S=128 D=64) directly via ${RUNNER}..."
+    "$RUNNER" --attention-pipeline "${CUBIN_TMP}"
 fi
 
 if [[ "$CAN_DMESG" -gt 0 ]]; then

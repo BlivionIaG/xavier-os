@@ -9,6 +9,7 @@ LLAMA_SRC="${LLAMA_SRC:-$HOME/llama.cpp-cuda126}"
 BUILD_DIR="${BUILD_DIR:-/var/tmp/llama-cuda13-build}"
 MODEL="${MODEL:-/mnt/llm-models/Llama-3.2-3B-Instruct-Q4_K_M.gguf}"
 CUDA12_BENCH="${CUDA12_BENCH:-$LLAMA_SRC/build/bin/llama-bench}"
+FORCE_CUBLAS="${FORCE_CUBLAS:-ON}"
 KEEP_BUILD="${KEEP_BUILD:-0}"
 
 if [[ ! -f "$LLAMA_SRC/CMakeLists.txt" ]]; then
@@ -42,16 +43,17 @@ cmake -S "$LLAMA_SRC" -B "$BUILD_DIR" -G Ninja \
     -DGGML_NATIVE=OFF \
     -DGGML_CPU_ARM_ARCH=armv8.2-a+fp16 \
     -DGGML_CUDA=ON \
+    -DGGML_CUDA_FORCE_CUBLAS="$FORCE_CUBLAS" \
     -DGGML_CUDA_FA=ON \
     -DGGML_CUDA_FA_ALL_QUANTS=OFF \
     -DGGML_CUDA_FA_QUANTS="q4_0-q4_0;q8_0-q8_0;f16-f16;bf16-bf16" \
     -DGGML_CUDA_GRAPHS=ON \
     -DGGML_CUDA_NCCL=OFF \
-    -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath-link,/opt/volta-forever/forward" \
+    -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath-link,/opt/cuda-13.0/lib64:/opt/volta-forever/forward" \
+    -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-rpath-link,/opt/cuda-13.0/lib64:/opt/volta-forever/forward" \
     -DLLAMA_BUILD_TESTS=OFF \
     -DLLAMA_BUILD_EXAMPLES=OFF
-LD_LIBRARY_PATH="/opt/volta-forever/forward:/opt/cuda-13.0/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-    cmake --build "$BUILD_DIR" --target llama-bench llama-cli -j"$(nproc)"
+cmake --build "$BUILD_DIR" --target llama-bench llama-cli -j"$(nproc)"
 
 echo "=== [2/4] Verifying CUDA 13 dynamic linkage on libggml-cuda.so ==="
 readelf -d "$BUILD_DIR/bin/libggml-cuda.so" | grep NEEDED
@@ -61,7 +63,8 @@ cma_before="$(cma_kb)"
 LD_LIBRARY_PATH="$BUILD_DIR/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
     /usr/local/bin/xavier-cuda-13-env "$BUILD_DIR/bin/llama-cli" \
     -m "$MODEL" -ngl 99 -n 64 --temp 0 --seed 42 --no-display-prompt \
-    -p "Explain how NVIDIA Volta Tensor Cores accelerate FP16 matrix multiplication in two sentences."
+    -p "Explain how NVIDIA Volta Tensor Cores accelerate FP16 matrix multiplication in two sentences." \
+    </dev/null
 
 echo "=== [4/4] Head-to-head llama-bench (CUDA 12.6 vs CUDA 13.0.2) ==="
 if [[ -x "$CUDA12_BENCH" ]]; then

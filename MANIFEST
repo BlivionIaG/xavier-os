@@ -1,13 +1,13 @@
 # xavier-os export MANIFEST. Deterministic: no wall-clock time; paths sorted (C locale); sha256 of every exported file.
 name	xavier-os-0.2.0
 version	0.2.0
-commit	af169cf801062f0a4f153315bd159685c1586158
-commit_time_utc	2026-11-29T13:04:02Z
+commit	6733a9a38a4b5188296f55affee8dc67aae002fc
+commit_time_utc	2026-11-29T14:31:52Z
 generator	xavier-os export 0.2.0
 exclusion_rules_sha256	04888c4541045076f050f608aeaebcb37ca20847c8a003601d55eb5c7108d78c
 generated_files	AGENTS.md (from xavier_os/ship/export/AGENTS-public.md)
 scrub	passed (scrub_check.sh sha256 56f577dcad2ed7da661647e0499419c3904aa717ae7ea7ff2c8f7df5f75baad5)
-excluded_path_count	1115
+excluded_path_count	1116
 [exclusions]	# count<TAB>source<TAB>rule (a count of 0 = the rule matched nothing at this commit)
 0	builtin	/AGENTS.md
 0	builtin	.omo/
@@ -54,7 +54,7 @@ excluded_path_count	1115
 0	manifest	.codegraph/
 0	manifest	.env
 0	manifest	.env.*
-856	manifest	docs/research/
+857	manifest	docs/research/
 25	manifest	docs/status/
 6	manifest	docs/projects/
 30	manifest	docs/upstream/
@@ -792,21 +792,21 @@ a33cf8d6f23dea843c2c82d17cc355dc1e6222feb4d09e2de386cb266fb94dcf	755	2486	xavier
 81f157be0d78e43798c0cd95e45f04fa5cdb082b95c543c3160083e28ca70ab7	644	8382	xavier_os/ports/nvdriver/README.md
 e8a9c538f0d9b37362157ea02156ef2e5fc02d0d68449fa3841b93b777d09bb9	755	14194	xavier_os/ports/nvdriver/build_check.sh
 46bb2869287bd0e56a1ea43b72873427abcfefd6a6fe0224c4436395ceaeebff	644	612	xavier_os/ports/nvdriver/gv11b_bridge/Cargo.toml
-db40d78553ec0e689f5de0bfddb5fe403498cbe04f218562ba0798e8c8efe0af	644	8210	xavier_os/ports/nvdriver/gv11b_bridge/README.md
-d9514d6c988d322345697cebc216f1c2620e1ad81a2f50280f965348d89681b0	755	14285	xavier_os/ports/nvdriver/gv11b_bridge/run_live_gv11b.sh
+58eefe032c2d75261a5bee31b2357b7c997c5b8037f617b3508c02d0df210547	644	8840	xavier_os/ports/nvdriver/gv11b_bridge/README.md
+d26642b76b54b19736e73e4e8bf94180dae2dffb7a36505ea406a5ea7dd720a8	755	20881	xavier_os/ports/nvdriver/gv11b_bridge/run_live_gv11b.sh
 74d806e50f94c2af65f0f290bff460773a595cfd03bdd8ce399599b4f61fd141	644	17659	xavier_os/ports/nvdriver/gv11b_bridge/src/cubin.rs
 93b23a1b5c8a0bdacb371df03815455593fea3c7abe364dc0d0144a0c66f4e9b	644	24715	xavier_os/ports/nvdriver/gv11b_bridge/src/gpu_ctx.rs
-83699aca3161bc37e4a00e6024cbc62de28d31c23685f541bc9010d5cc376b8b	644	99621	xavier_os/ports/nvdriver/gv11b_bridge/src/main.rs
+225dce7d0d9007d6a46cbf93c44e37fe6029c80134fdc6c68e9fa39f177c8bb6	644	108992	xavier_os/ports/nvdriver/gv11b_bridge/src/main.rs
 fc537e4ff052df70e1a8806f1e8bcd73a5df3e7361ecab45e58b63340e88915d	644	21544	xavier_os/ports/nvdriver/gv11b_bridge/src/nvgpu_abi.rs
 490d783a55630cece5d8959daa6d25db65eb528e4423c5793cc9772da94d449d	644	7798	xavier_os/ports/nvdriver/gv11b_bridge/src/qmd.rs
 eb2c77d8e22153f9fa8fb843033278fe7214df003e0c6e5c6876c8ddb90bcbf5	755	9553	xavier_os/ports/nvdriver/kbuild_736_check.sh
 b2e25e2e5d1b4ec1c5333ea4072f05eb35673cb359d5aecc1ac735fad541abb0	644	44841	xavier_os/ports/nvdriver/patches/0001-arm64-pcie-xavier-support.patch
-564b425438f7042e9442cf9f2b0377e04606ba47490a7ea303bde3ec2be05aee	644	78573	xavier_os/ports/nvdriver/patches/0002-tegra194-gv11b-igpu-platform.patch
+42b9b414f5346c6d4b31b5f00a17bfdaf2ecb7285e344fb01cabba448c3b912d	644	90465	xavier_os/ports/nvdriver/patches/0002-tegra194-gv11b-igpu-platform.patch
 98507537df7b66f51b84cdd910094b28b1bdd7248475d6da9fcacdf72c690d4d	644	8448	xavier_os/ports/volta-forever/NOTICE
-9775794c3c20e4487d3ebe9fc77d55c1f3b811726c0bca27aa3e182ef01a2092	644	7978	xavier_os/ports/volta-forever/README.md
-976f6c1dfc8db8c26efb5065d9e65162fec1489a64279444bdb483743c45fd08	644	3469	xavier_os/ports/volta-forever/bench_llama_cuda13.sh
+2c443f99659c36019d65a3c050bcf67671535669d909a1fdc29e1d5613afca14	644	8437	xavier_os/ports/volta-forever/README.md
+833d12671ed2934b5f3838ef17bd0993f61d357882398887b86f007ce8595c77	644	3580	xavier_os/ports/volta-forever/bench_llama_cuda13.sh
 fa4743f8520ab1261280d3388e3051dbc0d65c9f55e9a0cbf51fef4239645b5f	755	2681	xavier_os/ports/volta-forever/build_and_test.sh
-d9a78acf09b65032a5e87de33895fefa6bdc64d6d769c73c7b162816b294277d	755	12531	xavier_os/ports/volta-forever/install_cuda13_toolchain.sh
+2dd9b585fb69aa172e086e70fcb6504dfb81d6fc9a8c65826d6a963782abaceb	755	12974	xavier_os/ports/volta-forever/install_cuda13_toolchain.sh
 564e463ce223dd1e9ccddde7edff812a528224cb61dbff9e40acd77cfa217b4b	644	113223	xavier_os/ports/volta-forever/patches/0001-aarch64-xavier-sm72-cuda126.patch
 ac8d1e94df0efe4eb6048a57f776e9e5231a12fe7c8357d3451db6a3048c0e15	755	35743	xavier_os/ports/volta-forever/test_cuda13_full.sh
 64ad1f5ecb35d33a44f0f918c7b006d7b543f4addb9a0b25fdcf61790fb43fdd	755	8960	xavier_os/ports/volta-forever/test_xavier_sm72.sh
