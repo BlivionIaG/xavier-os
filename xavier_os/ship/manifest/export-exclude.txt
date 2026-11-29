@@ -1,0 +1,69 @@
+# export-exclude.txt - paths that MUST NOT be part of any export of this repository (privacy, secrets, NVIDIA-derived data).
+# Format : one git-style glob per line, '#' comments, blank lines ignored.
+#          'dir/'  = the whole subtree;  no slash in the pattern = matched against the BASENAME at any depth;  '*' also crosses '/'.
+#          Paths are relative to the repository root, as printed by `git ls-tree -r --name-only REV`.
+# Used by: xavier_os/ship (export) before staging; the staged tree is then checked with
+#          xavier_os/ship/scrub/scrub_check.sh (exit 1 = do not export). Policy and findings: docs/ship/SCRUB.md.
+# Rule   : this list only names what is private or NVIDIA-derived. Everything else that scrub_check.sh still reports in the staged
+#          tree is a file to REWRITE (docs/ship/SCRUB.md, "Files to rewrite"), never to allowlist.
+# Owner  : ShipLicense.
+
+# --- A. private: credentials references, host identity, operator notes -------------------------------------------------------------
+# agent / operator handbook: contains the board's console credential in clear text (SECURITY NOTE inside), hosts, addresses
+AGENTS.md
+.omo/
+.codegraph/
+.env
+.env.*
+# the research log: board probes, serial-console captures, UEFI variable dumps, screenshots of the TV, SMART serials, EDID serials
+docs/research/
+# live status board of THIS machine (hostnames, addresses, soak state)
+docs/status/
+# operator runbooks (contains a login-credential line)
+docs/projects/
+# private upstream-contact drafts and experiment logs: nothing may be sent or published without a new explicit user instruction (ADR 0015 D-4)
+docs/upstream/
+
+# --- B. board evidence and derived data inside xavier_os (host paths, hostnames, board dumps; not reproducible by a user) -----------
+xavier_os/packages/omarchy-desktop/test/evidence/
+xavier_os/packages/omarchy/test/evidence/
+xavier_os/gpu-open/nvk-nvgpu/test/results/
+xavier_os/gpu-composite/evidence/
+xavier_os/kernel-mainline/results/
+# board /proc/config dump, symbol lists derived from NVIDIA's stock Image binary
+xavier_os/kernel/reports/
+# third-party mail archives (LKML threads with personal e-mail headers); the patches that matter are in ../patches/
+xavier_os/gpu-open/nouveau-gv11b/reference/
+
+# --- C. safety net by NAME: anything like this is a secret or an NVIDIA / vendor binary and never ships --------------------------
+*.deb
+*.tbz2
+*.pkg.tar.*
+# Private PyTorch wheels can embed CUDA libraries; serialized GPU plans are not source.
+*.whl
+*.engine
+*.plan
+*.cubin
+*.fatbin
+*.gguf
+*.safetensors
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.kdbx
+known_hosts*
+authorized_keys*
+id_rsa*
+id_ed25519*
+id_ecdsa*
+*serial-password*
+signing_key*
+libcuda*
+libnvrm*
+libnvidia*
+*.ko
+*.so
+*.so.*
+.DS_Store

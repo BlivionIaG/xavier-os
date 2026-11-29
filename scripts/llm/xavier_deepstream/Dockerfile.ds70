@@ -1,0 +1,129 @@
+# DeepStream 7.0 container for Jetson AGX Xavier on Arch Mainline R36.5.2 (6.18 / 7.3)
+#
+# Status: DRAFT / OFF-BOARD ONLY — pending live board Gates DS-1 (TRT 8.6.2) & DS-2 (R36.5.2 multimedia).
+#
+# Architecture notes:
+# - Uses Ubuntu 22.04 arm64 (GStreamer 1.20 ABI matching NVIDIA DeepStream 7.0 binaries).
+# - Downloads and SHA-256 verifies exact pinned R36.5.2 multimedia DEBs (matching host L4T R36.5.2
+#   kernel ioctl ABI) and R36.3 DeepStream 7.0 / TensorRT 8.6.2 / cuDNN 8.9 DEBs.
+# - Host CDI mounts /usr/lib/aarch64-linux-gnu/nvidia (R36 libnvrm_*, libcuda.so.1, libnvdla_compiler.so)
+#   and /etc/nv_tegra_release at runtime; container removes overlapping NvRm/CUDA libs if any and sets ld.so.conf.
+
+FROM ubuntu:22.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl \
+      gnupg \
+      kmod \
+      libasound2 \
+      libbsd0 \
+      libcairo2 \
+      libdatrie1 \
+      libdrm2 \
+      libegl1 \
+      libexpat1 \
+      libfontconfig1 \
+      libgles2 \
+      libglib2.0-0 \
+      libglvnd0 \
+      libgstreamer1.0-0 \
+      libgstreamer-plugins-base1.0-0 \
+      libgstreamer-plugins-bad1.0-0 \
+      libgstrtspserver-1.0-0 \
+      libharfbuzz0b \
+      libhiredis0.14 \
+      libjansson4 \
+      libjson-glib-1.0-0 \
+      libjsoncpp25 \
+      libmosquitto1 \
+      libpango-1.0-0 \
+      libpangocairo-1.0-0 \
+      libpangoft2-1.0-0 \
+      libpixman-1-0 \
+      librdkafka1 \
+      libssl3 \
+      libv4l-0 \
+      libwayland-client0 \
+      libwayland-egl1 \
+      libx11-6 \
+      libxcb1 \
+      libxext6 \
+      libxrender1 \
+      libyaml-cpp0.7 \
+      gstreamer1.0-tools \
+      gstreamer1.0-plugins-base \
+      gstreamer1.0-plugins-good \
+      gstreamer1.0-plugins-bad \
+      gstreamer1.0-libav \
+    && rm -rf /var/lib/apt/lists/*
+
+# Fetch & SHA-256 verify R36.5.2 multimedia + R36.3 CUDA 12.2 / DLA / VPI / TensorRT 8.6.2 / DeepStream 7.0.
+COPY pins.tsv /tmp/nv-pins.tsv
+RUN bash -euo pipefail -c ' \
+    work=/tmp/nv-debs; \
+    mkdir -p "$work"; \
+    cd "$work"; \
+    while IFS=$'\''\t'\'' read -r sha url; do \
+      [[ -n ${sha:-} ]] || continue; \
+      f=${url##*/}; \
+      curl -fsSL --retry 2 -o "$f" "$url"; \
+      printf "%s  %s\n" "$sha" "$f" | sha256sum -c -; \
+      dpkg-deb -x "$f" /; \
+      rm -f "$f"; \
+    done < /tmp/nv-pins.tsv; \
+    rm -rf "$work" /tmp/nv-pins.tsv; \
+    cp -a /usr/lib/aarch64-linux-gnu/nvidia /usr/lib/aarch64-linux-gnu/nvidia-container; \
+    for s in /usr/lib/aarch64-linux-gnu/libv4l/plugins/nv/*.so; do \
+      [ -L "$s" ] && ln -sf "../../../nvidia-container/$(basename "$s")" "$s"; \
+    done; \
+    cudalib=/usr/local/cuda-12.2/targets/aarch64-linux/lib; \
+    for l in "$cudalib"/libcublas.so.12 "$cudalib"/libcufft.so.11 "$cudalib"/libnpp*.so.12; do \
+      [ -e "$l" ] && ln -sf "$(basename "$l")" "${l%.so.*}.so"; \
+    done'
+
+# Fetch & SHA-256 verify R36.5.2 GL/EGL/GBM/Wayland runtime (for nvbufsurface EGLImage) + symlinks
+RUN apt-get update && apt-get install -y --no-install-recommends libgbm1 libvulkan1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && bash -euo pipefail -c ' \
+      work=/tmp/nv-egl; \
+      mkdir -p "$work" /tmp/3droot; \
+      cd "$work"; \
+      printf "%s\n" \
+        "78944c0ca8a1f12f5bf890746f3920f7aed6d2e8fa883c996d7e4ebba6901996	https://repo.download.nvidia.com/jetson/t234/pool/main/n/nvidia-l4t-3d-core/nvidia-l4t-3d-core_36.5.2-20260716114719_arm64.deb" \
+        "1247056cd074855c46cec48f5f0734ba9c058bb7b4bd28b471ab0520114aa961	https://repo.download.nvidia.com/jetson/t234/pool/main/n/nvidia-l4t-gbm/nvidia-l4t-gbm_36.5.2-20260716114719_arm64.deb" \
+        "08157f1deb2400fc776dd87e8c81344848e83ddd769158bdd8a4972075a86ca4	https://repo.download.nvidia.com/jetson/t234/pool/main/n/nvidia-l4t-wayland/nvidia-l4t-wayland_36.5.2-20260716114719_arm64.deb" \
+        > egl-pins.tsv; \
+      while IFS=$'\''\t'\'' read -r sha url; do \
+        f=${url##*/}; \
+        curl -fsSL --retry 2 -o "$f" "$url"; \
+        printf "%s  %s\n" "$sha" "$f" | sha256sum -c -; \
+        dpkg-deb -x "$f" /tmp/3droot; \
+        rm -f "$f"; \
+      done < egl-pins.tsv; \
+      cp -a /tmp/3droot/usr/lib/aarch64-linux-gnu/nvidia/. /usr/lib/aarch64-linux-gnu/nvidia-container/; \
+      cp -a /tmp/3droot/usr/lib/aarch64-linux-gnu/nvidia/. /usr/lib/aarch64-linux-gnu/nvidia/; \
+      rm -rf /tmp/3droot/usr/lib/aarch64-linux-gnu/nvidia; \
+      cp -a /tmp/3droot/usr/. /usr/; \
+      rm -rf /tmp/3droot "$work"; \
+      ln -sf libcudart.so.12 /usr/local/cuda-12.2/targets/aarch64-linux/lib/libcudart.so'
+
+RUN printf '%s\n' \
+      '/usr/lib/aarch64-linux-gnu/nvidia' \
+      '/usr/lib/aarch64-linux-gnu/nvidia-container' \
+      '/usr/lib/aarch64-linux-gnu/tegra-egl' \
+      '/usr/local/cuda-12.2/targets/aarch64-linux/lib' \
+      '/opt/nvidia/vpi3/lib/aarch64-linux-gnu' \
+      '/opt/nvidia/deepstream/deepstream-7.0/lib' \
+      '/opt/nvidia/deepstream/deepstream-7.0/lib/gst-plugins' \
+      > /etc/ld.so.conf.d/nvidia-deepstream.conf \
+    && ldconfig
+
+ENV PATH=/opt/nvidia/deepstream/deepstream-7.0/bin:/usr/local/cuda-12.2/bin:${PATH} \
+    LD_LIBRARY_PATH=/usr/lib/aarch64-linux-gnu/nvidia:/usr/lib/aarch64-linux-gnu/nvidia-container:/usr/lib/aarch64-linux-gnu/tegra-egl:/opt/nvidia/deepstream/deepstream-7.0/lib:/opt/nvidia/deepstream/deepstream-7.0/lib/gst-plugins:/opt/nvidia/vpi3/lib/aarch64-linux-gnu:/usr/local/cuda-12.2/targets/aarch64-linux/lib \
+    GST_PLUGIN_PATH=/opt/nvidia/deepstream/deepstream-7.0/lib/gst-plugins
+
+WORKDIR /opt/nvidia/deepstream/deepstream-7.0
+CMD ["/bin/bash"]

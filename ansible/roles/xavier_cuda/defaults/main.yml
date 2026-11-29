@@ -1,0 +1,17 @@
+---
+# CUDA Upgrade Package route (docs/research/cuda-ceiling-and-volta-port.md §1).
+# 12.2 is the highest CUDA NVIDIA supports on JetPack 5; do not raise without evidence.
+xavier_cuda_version: "12.2"
+xavier_cuda_pkg_suffix: "{{ xavier_cuda_version | replace('.', '-') }}"
+xavier_cuda_repo_url: https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2004/arm64
+xavier_cuda_keyring_deb: cuda-keyring_1.1-1_all.deb
+xavier_cuda_hold_packages:
+  - nvidia-container-toolkit
+  - nvidia-container-toolkit-base
+  - libnvidia-container1
+  - libnvidia-container-tools
+xavier_cuda_packages:
+  - "cuda-toolkit-{{ xavier_cuda_pkg_suffix }}"
+  - "cuda-compat-{{ xavier_cuda_pkg_suffix }}"
+# Stock default toolkit; if present, /usr/local/cuda is forced back to it.
+xavier_cuda_default: /usr/local/cuda-11.4

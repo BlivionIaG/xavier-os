@@ -1,0 +1,9 @@
+# Services the headless Omarchy edition expects (upstream's
+# install/config/enable-services.sh minus the desktop ones). Applied by
+# `systemctl preset-all`; pacman does not run presets on install.
+enable NetworkManager.service
+enable systemd-resolved.service
+enable docker.socket
+enable sshd.service
+enable ufw.service
+enable systemd-timesyncd.service

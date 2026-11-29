@@ -1,0 +1,166 @@
+From c3e21afb406e7cb3121aeb1129811ee77e788035 Mon Sep 17 00:00:00 2001
+From: OmarchyDesktop <omarchydesktop@xavier.local>
+Date: Wed, 11 Nov 2026 17:29:46 +0100
+Subject: [PATCH] Let a platform name the base packages it cannot install
+
+The Jetson desktop set is the base list less three names that cannot exist
+there: nvim and vi (Arch Linux ARM's neovim does not provide nvim, Omarchy
+builds vi for x86_64 only) and omarchy-hyprland-titlebars (pinned to
+hyprland=0.56.2, while the Jetson needs 0.57 for hyprwm/Hyprland#16343).
+
+- omarchy-pkg-defaults drops the names in install/omarchy-<platform>-excluded.packages,
+  next to the x86_64-only list it already honours; no list, no change
+- install/omarchy-aarch64-jetson-excluded.packages, with the reason per name
+- install/omarchy-aarch64-jetson.packages adds neovim and wf-recorder
+  (omarchy-capture-screenrecording's fallback, as on Apple Silicon)
+- AGENTS.md documents the list; the platform-packages test covers it
+---
+ AGENTS.md                                     |  2 +-
+ bin/omarchy-pkg-defaults                      | 20 +++++++++----
+ .../omarchy-aarch64-jetson-excluded.packages  | 21 ++++++++++++++
+ install/omarchy-aarch64-jetson.packages       | 11 +++++++
+ test/shell.d/platform-packages-test.sh        | 29 +++++++++++++++++++
+ 5 files changed, 77 insertions(+), 6 deletions(-)
+ create mode 100644 install/omarchy-aarch64-jetson-excluded.packages
+
+diff --git a/AGENTS.md b/AGENTS.md
+index 54851ba..b6d8705 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -86,7 +86,7 @@ Ask a helper; don't read `uname -m` or the device tree in feature code:
+ 
+ Where platform code lives:
+ 
+-- Packages: `install/omarchy-base.packages` for everyone, `install/omarchy-aarch64.packages` for every ARM machine, `install/omarchy-<platform>.packages` for one family, and base packages with no aarch64 build in `install/omarchy-x86_64-only.packages`. `omarchy-pkg-defaults` composes them.
++- Packages: `install/omarchy-base.packages` for everyone, `install/omarchy-aarch64.packages` for every ARM machine, `install/omarchy-<platform>.packages` for one family, and base packages with no aarch64 build in `install/omarchy-x86_64-only.packages`. A platform that cannot install a base package names it, with the reason, in `install/omarchy-<platform>-excluded.packages`. `omarchy-pkg-defaults` composes them.
+ - Pacman templates: `default/pacman/` for x86, `default/pacman/<platform>/` for each ARM platform.
+ - Hardware setup: `install/hardware/<vendor-or-family>/`, gated by a predicate. `install/hardware/apple/` holds Intel Mac quirks; Apple Silicon's own setup ships in the omarchy-mac packages.
+ - Boot chains Omarchy can't drive generically: a platform package behind `omarchy-lifecycle-dispatch` ([`docs/lifecycle-dispatch.md`](docs/lifecycle-dispatch.md)). Platforms that boot Limine with UKIs like x86 keep the generic path.
+diff --git a/bin/omarchy-pkg-defaults b/bin/omarchy-pkg-defaults
+index d77f01f..59a8bfa 100755
+--- a/bin/omarchy-pkg-defaults
++++ b/bin/omarchy-pkg-defaults
+@@ -1,6 +1,6 @@
+ #!/bin/bash
+ 
+-# omarchy:summary=Print the default package set for this computer's platform, or for the named one: the base list plus its architecture's and platform's additions.
++# omarchy:summary=Print the default package set for this computer's platform, or for the named one: the base list plus its architecture's and platform's additions, less what the platform excludes.
+ # omarchy:args=[x86|aarch64|aarch64-apple|aarch64-qualcomm|aarch64-n1x|aarch64-gb10|aarch64-jetson]
+ # omarchy:hidden=true
+ 
+@@ -49,12 +49,22 @@ names() {
+   sed -e 's/[[:space:]]*#.*$//' -e '/^[[:space:]]*$/d' "$@"
+ }
+ 
+-# One name per line, first occurrence kept, in list order. An aarch64 platform
+-# leaves out the base packages that only x86_64 builds.
+-if [[ $platform == "x86" ]]; then
++# Names the set leaves out, one per line: base packages only x86_64 builds, on
++# an aarch64 platform, and the base packages the platform's own
++# install/omarchy-<platform>-excluded.packages names, with the reason beside each.
++skip_lists=()
++if [[ $platform != "x86" ]]; then
++  skip_lists+=("$OMARCHY_PATH/install/omarchy-x86_64-only.packages")
++fi
++if [[ -f "$OMARCHY_PATH/install/omarchy-$platform-excluded.packages" ]]; then
++  skip_lists+=("$OMARCHY_PATH/install/omarchy-$platform-excluded.packages")
++fi
++
++# One name per line, first occurrence kept, in list order.
++if (( ${#skip_lists[@]} == 0 )); then
+   names "${files[@]}" | awk '!seen[$0]++'
+ else
+-  names "${files[@]}" | awk -v skips=<(names "$OMARCHY_PATH/install/omarchy-x86_64-only.packages") '
++  names "${files[@]}" | awk -v skips=<(names "${skip_lists[@]}") '
+     BEGIN { while ((getline name < skips) > 0) skip[name] = 1 }
+     !skip[$0] && !seen[$0]++'
+ fi
+diff --git a/install/omarchy-aarch64-jetson-excluded.packages b/install/omarchy-aarch64-jetson-excluded.packages
+new file mode 100644
+index 0000000..ccbc5a3
+--- /dev/null
++++ b/install/omarchy-aarch64-jetson-excluded.packages
+@@ -0,0 +1,21 @@
++# Base packages the Jetson's default set leaves out (omarchy-pkg-defaults
++# aarch64-jetson), each with the reason it cannot be installed there. Not a
++# place for packages that merely work better elsewhere: AGENTS.md keeps those
++# in the set and the gap visible.
++
++# Arch's neovim package provides "nvim"; Arch Linux ARM's neovim does not, and
++# neither Arch Linux ARM nor Omarchy's aarch64 repository has a package of that
++# name. The Jetson list installs neovim itself.
++nvim
++
++# Omarchy's vi build is published for x86_64 only (pkgs.omarchy.org/stable/
++# x86_64 has vi 1:070224-9; the aarch64 database has none), and Arch Linux ARM
++# has no vi. Neovim and vim cover the name's role.
++vi
++
++# A Hyprland plugin: its package depends on exactly hyprland=0.56.2, the
++# version in Omarchy's repository. The Jetson needs Hyprland 0.57.x from Arch
++# Linux ARM, whose software-rendering fix (hyprwm/Hyprland#16343) 0.56.2 lacks,
++# and a plugin built for another Hyprland does not load. Drop this line when
++# Omarchy's repository builds the plugin against Hyprland 0.57 or newer.
++omarchy-hyprland-titlebars
+diff --git a/install/omarchy-aarch64-jetson.packages b/install/omarchy-aarch64-jetson.packages
+index dcac53d..092b931 100644
+--- a/install/omarchy-aarch64-jetson.packages
++++ b/install/omarchy-aarch64-jetson.packages
+@@ -10,3 +10,14 @@
+ omarchy-jetson-platform
+ # NVMe health (the root disk is an NVMe SSD).
+ nvme-cli
++
++# Neovim itself: the base list asks for "nvim", which Arch Linux ARM does not
++# provide (see omarchy-aarch64-jetson-excluded.packages).
++neovim
++
++# Screen recording: omarchy-capture-screenrecording documents that
++# gpu-screen-recorder knows only NVIDIA, AMD, Intel and Broadcom GPUs and exits
++# on others, and then records with wf-recorder, which encodes on the CPU. A
++# Jetson's GPU is none of the four, so wf-recorder is the recorder it uses, as on
++# Apple Silicon.
++wf-recorder
+diff --git a/test/shell.d/platform-packages-test.sh b/test/shell.d/platform-packages-test.sh
+index f67828c..53ede55 100644
+--- a/test/shell.d/platform-packages-test.sh
++++ b/test/shell.d/platform-packages-test.sh
+@@ -96,6 +96,35 @@ grep -Fxq linux-omarchy <<<"$(names_of aarch64-n1x)" || fail "the N1x list names
+ ! grep -Eq 'proart|asus|xps' <<<"$(names_of aarch64-n1x)" || fail "a single N1x model's packages stay with its hardware setup"
+ pass "Snapdragon, the N1x and the GB10 add their own lists, and only they do"
+ 
++# A platform that cannot install a base package names it in its own excluded
++# list, and only that platform's set loses it. The Jetson's set is the base,
++# aarch64 and Jetson lists in order, less the x86_64-only and excluded names.
++jetson=$(OMARCHY_PATH="$ROOT" omarchy-pkg-defaults aarch64-jetson)
++excluded=$(names "$ROOT/install/omarchy-aarch64-jetson-excluded.packages")
++[[ -n $excluded ]] || fail "the Jetson excludes at least one base package"
++while IFS= read -r package; do
++  grep -Fxq "$package" <<<"$base" || fail "the Jetson excludes $package, which the base list no longer has: drop it from its excluded list"
++  ! grep -Fxq "$package" <<<"$jetson" || fail "aarch64-jetson leaves out the excluded $package"
++  for other in aarch64 aarch64-apple aarch64-n1x x86; do
++    grep -Fxq "$package" <<<"$(OMARCHY_PATH="$ROOT" omarchy-pkg-defaults "$other")" || fail "$other keeps $package, which only the Jetson excludes"
++  done
++done <<<"$excluded"
++expected=$(names "$ROOT/install/omarchy-base.packages" "$ROOT/install/omarchy-aarch64.packages" "$ROOT/install/omarchy-aarch64-jetson.packages" |
++  awk '!seen[$0]++' | grep -vxF -f <(names "$ROOT/install/omarchy-x86_64-only.packages" "$ROOT/install/omarchy-aarch64-jetson-excluded.packages") || true)
++[[ $jetson == "$expected" ]] || fail "the Jetson's set is the base, aarch64 and Jetson lists less the excluded names" "$(diff <(echo "$expected") <(echo "$jetson"))"
++for package in neovim wf-recorder gliff hyprland quickshell; do
++  grep -Fxq "$package" <<<"$jetson" || fail "the Jetson's desktop set has $package"
++done
++for package in nvidia-utils nvidia-open-dkms cuda opencl-nvidia nvim vi; do
++  ! grep -Fxq "$package" <<<"$jetson" || fail "the Jetson's set leaves out $package"
++done
++tree="$work/excluded-tree"
++mkdir -p "$tree/install"
++cp "$ROOT"/install/omarchy-*.packages "$tree/install/"
++rm -f "$tree/install/omarchy-aarch64-jetson-excluded.packages"
++[[ $(OMARCHY_PATH="$tree" omarchy-pkg-defaults aarch64-jetson | grep -Fxc nvim) == 1 ]] || fail "without an excluded list a platform keeps the base list"
++pass "a platform's excluded list removes base packages from its set alone"
++
+ # Image builders written before the platform names settled pass the old names.
+ for legacy in apple-silicon:aarch64-apple generic-aarch64:aarch64 generic:x86 qualcomm:aarch64-qualcomm; do
+   [[ $(omarchy-pkg-defaults "${legacy%%:*}") == "$(omarchy-pkg-defaults "${legacy#*:}")" ]] ||
+-- 
+2.55.0
+

@@ -1,0 +1,98 @@
+# GV11B Direct Hardware Engine (`nv_rs_core` over `/dev/nvgpu/igpu0/*` + `/dev/nvmap`)
+
+Pure-Rust multi-engine hardware driver bridge driving the Jetson AGX Xavier's integrated
+`GV11B` (`17000000.gpu`, chip ID `0x15b`) directly through Linux `/dev/nvgpu/igpu0/*` and
+`/dev/nvmap` using `QuixiAI/nvdriver`'s `nv_rs_core` and `nv_rs_abi` crates — with **zero**
+`libcuda.so.1` or `libcudart.so` linkage or runtime usage.
+
+## Why This Exists
+
+`QuixiAI/nvdriver` targets discrete PCIe NVIDIA GPUs (`nv_rs_core` + `nvidia_rs.ko`). Xavier's
+on-die `GV11B` iGPU is wired on Tegra `host1x` / `nvmap` and driven by `nvgpu.ko` rather than
+PCIe. This bridge connects `nv_rs_core`'s Volta compute, channel, netlist, MMU, and RM API
+modules directly to the live `nvgpu` UAPI on Xavier without modifying `nv_rs_core`.
+
+## Verification Gates
+
+1. **Gate 1 — Live Characteristics (`NVGPU_GPU_IOCTL_GET_CHARACTERISTICS`):**
+   Opens `/dev/nvgpu/igpu0/ctrl`, handles both R36+ (`328 B` with `numa_domain_id` + tail) and
+   R35 (`312 B`) structs, verifies `chip_id == 0x15b` (`arch = 0x150`, `impl = 0xb`),
+   `compute_class == 0xc3c0`, `threed_class == 0xc397`, `gpfifo_class == 0xc36f`,
+   `dma_copy_class == 0xc3b5`, and cross-checks against `nv_rs_core::gpu::chip_arch`,
+   `nv_rs_core::gpu::gr_golden::method_class_kind`, `nv_rs_core::mmu` (`VoltaIntegrated`),
+   and `nv_rs_core::gpu::gv11b_fw::GV11B_POLICY` (`sm_72`).
+2. **Gate 2 — Live Firmware Netlist & Descriptor Parse:**
+   Reads `/usr/lib/firmware/gv11b/NET{A,B,C,D}_img.bin` (`[31, 31, 31, 34]` regions) plus
+   `acr_ucode_prod.bin`, `fecs.bin`, `gpccs.bin`, and `gpmu_ucode_desc.bin` via
+   `nv_rs_core::gpu::gv11b_fw`.
+3. **Gate 3 — Direct `GV11B` Compute Dispatch (`nv_rs_core::compute::gv100`):**
+   Allocates a unified GPU AS (`[0x4000000, 0x2000000000)`), maps write-combined coherent
+   buffers (`code`, `constants`, `output`, `qmd`, `completion`, `pushbuf`), binds a TSG +
+   channel with `USERMODE_SUBMIT` (`SETUP_BIND` + `mmap(ctrl_fd)` doorbell at `0x90`),
+   allocates `VOLTA_COMPUTE_A` (`0xc3c0`), and executes `gv100::CODE` (`native_hello_sm70.bin`)
+   across 3 distinct seeds (`0` mismatches).
+4. **Gate 4 — Live Hardware Copy Engine (`VOLTA_DMA_COPY_A` `0xc3b5`):**
+   Allocates `VOLTA_DMA_COPY_A` (`0xc3b5`), encodes Volta Copy Engine pushbuffer methods on
+   subchannel `4` (`SET_OBJECT`, `SET_SEMAPHORE_A/B/PAYLOAD`, `OFFSET_IN_UPPER/LOWER`,
+   `OFFSET_OUT_UPPER/LOWER`, `LINE_LENGTH_IN`, `LINE_COUNT=1`, `LAUNCH_DMA` pitch non-pipelined
+   with 1-word semaphore release + sysmem flush), transfers `4 MiB` (`1,048,576` u32 words)
+   verifying `4194304/4194304` exact bytes (`0` mismatches), and benchmarks 32x `4 MiB` copies
+   reporting measured Copy Engine `GB/s` and median latency.
+5. **Gate 5 — Pure-Rust ELF Cubin Loader & Parameterized QMD 2.2 (`--cubin`):**
+   `src/cubin.rs` parses 64-bit `EM_CUDA` ELF cubins with zero external crates (extracting
+   `.text.<kernel>`, register count via `sh_info >> 24` / `EIATTR_REGCOUNT`, `.nv.shared.<kernel>`,
+   `.nv.constant0.<kernel>`, and `.nv.info.<kernel>` `EIATTR_PARAM_CBANK` / `EIATTR_KPARAM_INFO`),
+   and `src/qmd.rs` encodes parameterized QMD 2.2 descriptors (`NVC3C0_QMDV02_02`).
+   `run_live_gv11b.sh` compiles two `sm_72` fixtures offline via `/usr/local/cuda-12.6/bin/nvcc -arch=sm_72 -cubin`:
+   - **Kernel A (`axpy_kernel`):** Multi-block FP32 AXPY (`64 blocks x 256 threads = 16,384`
+     elements, `0` mismatches).
+   - **Kernel B (`wmma_matmul_16x16x16`):** Volta FP16 WMMA Tensor Core `16x16x16` HMMA
+     (`wmma::mma_sync`), verified against CPU FP32 reference (`max_abs_diff < 1e-2` across `256`
+     output elements).
+6. **Gate 6 — Zero-Syscall Batched `USERMODE_SUBMIT` Stress Benchmark:**
+   Pre-binds one `USERMODE_SUBMIT` channel + `VOLTA_COMPUTE_A` with 100 pre-populated
+   CB0/QMD/pushbuffer/GPFIFO slots, executes 100 consecutive hardware launches with **zero**
+   `ioctl` syscalls inside the hot loop, reports median / p95 / min / max latency (`us`) and
+   launches/sec, and verifies `0/100` output mismatches, `fd_delta=0`, and `CmaFree` drift.
+7. **Gate 7 — `nv_rs_core::rmapi` Protocol Self-Test:**
+   Instantiates `ControlNode<8, 64, StdRmAlloc>` populated with live `GV11B` (`0x15b`, `sm_72`)
+   characteristics and floorsweeping metadata, verifying `NV_ESC_CARD_INFO`, `gpu_open`,
+   `RM_ALLOC` (`0x41` / `0x80` / `0x2080` / `0x2081`), client controls (`CMD_PROBED_IDS`,
+   `CMD_ATTACHED_IDS`, `CMD_ID_INFO_V2`), and `rmapi::gpu::{arch_info, grmgr_fs_info}` all
+   return `NvStatus::OK`.
+
+## Files
+
+- `Cargo.toml`: Standalone pure-Rust crate depending only on `nv-rs-core` and `nv-rs-abi`
+  (pinned commit `4e77c1b9a13a581e73143428e0cca0369beca0b1`, zero crates.io dependencies).
+- `src/nvgpu_abi.rs`: Hand-written MIT ABI structs, ioctl encodings, Volta CE/compute method
+  constants, compile-time size/request assertions, and minimal libc FFI bindings.
+- `src/gpu_ctx.rs`: Shared RAII `/dev/nvgpu/igpu0/ctrl` + `/dev/nvmap` session, buffer mapping,
+  channel setup, and zero-syscall usermode doorbell submission helpers.
+- `src/qmd.rs`: Parameterized Volta QMD 2.2 (`NVC3C0_QMDV02_02`) and pushbuffer encoder + unit tests.
+- `src/cubin.rs`: Zero-dependency 64-bit CUDA ELF cubin parser and CB0 packer + unit tests.
+- `src/main.rs`: Gate 1–7 runner (`nvdriver-gv11b-runner`).
+- `run_live_gv11b.sh`: Board verification script (`ldd`, live gates 1–7, offline `nvcc -arch=sm_72 -cubin`
+  fixture builds, `dmesg` check, `--rebuild`).
+
+## Usage
+
+Run all 7 live gates on Xavier from a host with SSH configured:
+
+```bash
+ssh xavier 'bash -s' < xavier_os/ports/nvdriver/gv11b_bridge/run_live_gv11b.sh
+```
+
+Rebuild from source on Xavier, run unit tests, reinstall `/opt/nvdriver-gv11b/bin/nvdriver-gv11b-runner`,
+and run all gates:
+
+```bash
+ssh xavier 'bash -s -- --rebuild' < xavier_os/ports/nvdriver/gv11b_bridge/run_live_gv11b.sh
+```
+
+Select a specific gate, submission path, or cubin directly on Xavier:
+
+```bash
+/opt/nvdriver-gv11b/bin/nvdriver-gv11b-runner [--gate1..--gate7] [--usermode|--submit-ioctl]
+/opt/nvdriver-gv11b/bin/nvdriver-gv11b-runner --cubin <file.cubin> [--kernel <name>] [--grid XxYxZ] [--block XxYxZ]
+```

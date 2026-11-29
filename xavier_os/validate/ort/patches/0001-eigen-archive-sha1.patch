@@ -1,0 +1,24 @@
+ONNX Runtime 1.22.0: accept the current Eigen archive hash
+
+Why: `cmake/deps.txt` pins Eigen to commit 1d8b82b0 from gitlab.com/libeigen/eigen with SHA1
+`5ea4d05e62d7f954a46b3213f9b2535bdd866803`. In 2026 gitlab.com serves that commit as a different zip
+envelope: the download now hashes to `51982be81bbe52572b54180454df11a3ece9a934`, so FetchContent
+rejects it ("Each download failed!") and the configure step stops.
+
+The content is unchanged. The gitlab zip and the github mirror zip (eigen-mirror/eigen, same commit)
+extract to identical trees (`diff -r` clean, 1891 files, Eigen 3.4.x). Only the archive bytes differ, so
+the pinned hash is what has to move; the commit id in the URL still identifies the source.
+
+Apply in an onnxruntime-1.22.0 tree (from its root):
+
+    patch -p1 < 0001-eigen-archive-sha1.patch
+
+Re-run the configure step afterwards; the rest of deps.txt (github archive URLs) still matches.
+
+--- a/cmake/deps.txt
++++ b/cmake/deps.txt
+@@ -24,3 +24,3 @@
+ # Issue link: https://gitlab.com/libeigen/eigen/-/issues/2744
+-eigen;https://gitlab.com/libeigen/eigen/-/archive/1d8b82b0740839c0de7f1242a3585e3390ff5f33/eigen-1d8b82b0740839c0de7f1242a3585e3390ff5f33.zip;5ea4d05e62d7f954a46b3213f9b2535bdd866803
++eigen;https://gitlab.com/libeigen/eigen/-/archive/1d8b82b0740839c0de7f1242a3585e3390ff5f33/eigen-1d8b82b0740839c0de7f1242a3585e3390ff5f33.zip;51982be81bbe52572b54180454df11a3ece9a934
+ # mimalloc;https://github.com/microsoft/mimalloc/archive/refs/tags/v2.0.6.zip;2dd0ec5232523b055b34d4554b179612d957e1a3

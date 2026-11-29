@@ -1,0 +1,623 @@
+#!/bin/bash
+# omarchy-jetson-boot: boot entries for Arch on a Jetson AGX Xavier.
+#
+# NVIDIA's UEFI starts L4TLauncher, which reads /boot/extlinux/extlinux.conf
+# from the rootfs partition, loads the kernel with LoadImage() (so it must be a
+# raw arm64 EFI-stub Image), reads the initrd and the FDT file into memory and
+# starts the kernel. This tool maintains that file and the kernel, initrd and
+# device tree it points to. It never writes the ESP, UEFI variables, partitions
+# or anything outside the payload directory and extlinux.conf's directory.
+#
+# Usage:
+#   omarchy-jetson-boot update [--dry-run] [--hook]  stage the newest kernel, add/refresh our entries
+#   omarchy-jetson-boot verify                       check what a reboot would use (exit 1 on a failure)
+#   omarchy-jetson-boot status                       settings, then verify; always exit 0
+#   omarchy-jetson-boot render                       print our entries; writes nothing
+#   omarchy-jetson-boot remove                       take our entries out of extlinux.conf again
+# Options:
+#   --root DIR   operate on a tree mounted at DIR (also OMARCHY_JETSON_ROOT): tests, image builds
+#   --conf FILE  read FILE instead of /etc/omarchy-jetson/boot.conf
+#
+# What this relies on in L4TLauncher is read from NVIDIA's source:
+# https://github.com/NVIDIA/edk2-nvidia/blob/main/Silicon/NVIDIA/Application/L4TLauncher/L4TLauncher.c
+# (ProcessExtLinuxConfig, ExtLinuxBoot, CleanExtLinuxLine) and L4TLauncher.h:
+# everything after a '#' on a line is a comment; keys match case-sensitively as
+# line prefixes; at most 10 LABEL entries count; the FDT line is applied only
+# when the firmware did not hand over ACPI tables; ${cbootargs} in APPEND is
+# replaced by the firmware's arguments; the kernel goes through LoadImage().
+
+set -euo pipefail
+shopt -s nullglob
+
+PROG=omarchy-jetson-boot
+BEGIN='# BEGIN omarchy-jetson (managed by omarchy-jetson-boot; edit /etc/omarchy-jetson/boot.conf instead)'
+END='# END omarchy-jetson'
+BEGIN_PREFIX='# BEGIN omarchy-jetson'
+END_PREFIX='# END omarchy-jetson'
+WAS_PREFIX='# DEFAULT-WAS '
+MAX_OPTIONS=10
+
+R=${OMARCHY_JETSON_ROOT:-}
+CONF_OVERRIDE=
+cmd=
+DRY=0
+HOOK=0
+
+# Settings (/etc/omarchy-jetson/boot.conf may override each).
+EXTLINUX=/boot/extlinux/extlinux.conf
+PAYLOAD_DIR=/boot/omarchy
+PAYLOAD_UEFI_PATH=
+DTB_NAME=tegra194-p2888-0001-p2822-0000.dtb
+DTB_SRC=
+KERNEL_SRC=
+KERNEL_VERSION=
+ROOT=auto
+CMDLINE_FILE=/etc/omarchy-jetson/cmdline
+INITRD=auto
+INITRAMFS_DIR=/boot
+SET_DEFAULT=no
+MENU_LABEL='Arch Linux ARM (Omarchy)'
+MENU_LABEL_PREV='Arch Linux ARM (Omarchy, previous kernel)'
+
+# Discovery results (set by the pick_* functions, never read from a subshell).
+K_VER= K_FILE= I_FILE= D_FILE= APPEND=
+# Parse results.
+base_lines=() was_line=
+
+die() { echo "$PROG: $*" >&2; exit 1; }
+
+# A problem a package hook cannot fix (no root device in a chroot, kernel not
+# installed yet): report loudly but do not fail the pacman transaction. Run by
+# hand, the same problem is an error.
+soft() {
+  if (( HOOK )); then
+    echo "$PROG: warning: $* -- boot entries NOT updated; run 'omarchy-jetson-boot update' once resolved" >&2
+    exit 0
+  fi
+  die "$*"
+}
+
+usage() {
+  sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
+  exit "${1:-2}"
+}
+
+parse_args() {
+  (( $# )) || usage
+  cmd=$1
+  shift
+  while (( $# )); do
+    case $1 in
+      --root) (( $# >= 2 )) || die "--root needs a directory"; R=$2; shift 2 ;;
+      --conf) (( $# >= 2 )) || die "--conf needs a file"; CONF_OVERRIDE=$2; shift 2 ;;
+      --dry-run) DRY=1; shift ;;
+      --hook) HOOK=1; shift ;;
+      -h | --help) usage 0 ;;
+      *) die "unknown argument: $1" ;;
+    esac
+  done
+  R=${R%/}
+  case $cmd in update | verify | status | render | remove) ;; -h | --help) usage 0 ;; *) usage ;; esac
+}
+
+load_conf() {
+  local file=${CONF_OVERRIDE:-$R/etc/omarchy-jetson/boot.conf} line key val p
+  if [[ -f $file ]]; then
+    while IFS= read -r line || [[ -n $line ]]; do
+      [[ $line =~ ^[[:space:]]*([A-Z_]+)=(.*)$ ]] || continue
+      key=${BASH_REMATCH[1]} val=${BASH_REMATCH[2]}
+      val=${val%"${val##*[![:space:]]}"}
+      if [[ $val =~ ^\"(.*)\"$ || $val =~ ^\'(.*)\'$ ]]; then val=${BASH_REMATCH[1]}; fi
+      case $key in
+        EXTLINUX | PAYLOAD_DIR | PAYLOAD_UEFI_PATH | DTB_NAME | DTB_SRC | KERNEL_SRC | KERNEL_VERSION | ROOT | CMDLINE_FILE | \
+          INITRD | INITRAMFS_DIR | SET_DEFAULT | MENU_LABEL | MENU_LABEL_PREV)
+          printf -v "$key" '%s' "$val"
+          ;;
+        *) die "unknown setting $key in $file" ;;
+      esac
+    done <"$file"
+  fi
+  [[ -n $PAYLOAD_UEFI_PATH ]] || PAYLOAD_UEFI_PATH=$PAYLOAD_DIR
+  PAYLOAD_DIR=${PAYLOAD_DIR%/}
+  PAYLOAD_UEFI_PATH=${PAYLOAD_UEFI_PATH%/}
+  case $SET_DEFAULT in yes | no) ;; *) die "SET_DEFAULT must be yes or no (is '$SET_DEFAULT')" ;; esac
+  for p in "$EXTLINUX" "$PAYLOAD_DIR" "$PAYLOAD_UEFI_PATH"; do
+    [[ $p == /* ]] || die "$p: paths in boot.conf must be absolute"
+    # Never write where NVIDIA's firmware or an ESP lives.
+    case $p in /boot/efi | /boot/efi/* | /efi | /efi/*) die "$p: refusing to write under an EFI system partition" ;; esac
+  done
+}
+
+lock() {
+  local dir=$R/run
+  [[ -d $dir ]] || mkdir -p "$dir" 2>/dev/null || return 0
+  # The braces keep the 2>/dev/null from applying to the shell itself.
+  { exec 9>"$dir/omarchy-jetson-boot.lock"; } 2>/dev/null || return 0
+  flock -w 60 9 || die "another omarchy-jetson-boot is running"
+}
+
+# hex FILE OFFSET COUNT: the bytes as one lowercase hex string.
+hex() { LC_ALL=C od -An -v -tx1 -j"$2" -N"$3" "$1" 2>/dev/null | tr -d ' \n' || true; }
+
+# The file as this system sees it, for a path as L4TLauncher sees it.
+system_path() {
+  local p=$1
+  if [[ $p == "$PAYLOAD_UEFI_PATH"/* ]]; then
+    p=$PAYLOAD_DIR/${p#"$PAYLOAD_UEFI_PATH"/}
+  fi
+  printf '%s' "$R$p"
+}
+
+# --- kernel, initrd, device tree discovery ------------------------------------
+
+# Sets K_VER and K_FILE; returns 1 when there is no kernel.
+pick_kernel() {
+  local d versions=()
+  K_VER= K_FILE=
+  if [[ -n $KERNEL_VERSION ]]; then
+    K_VER=$KERNEL_VERSION
+  else
+    for d in "$R"/usr/lib/modules/*/; do
+      d=${d%/}
+      [[ -f $d/vmlinuz ]] && versions+=("${d##*/}")
+    done
+    (( ${#versions[@]} )) || return 1
+    K_VER=$(printf '%s\n' "${versions[@]}" | sort -V | tail -n 1)
+  fi
+  if [[ -n $KERNEL_SRC ]]; then K_FILE=$R$KERNEL_SRC; else K_FILE=$R/usr/lib/modules/$K_VER/vmlinuz; fi
+  [[ -f $K_FILE ]]
+}
+
+# Sets I_FILE (empty for INITRD=none).
+pick_initrd() {
+  local pkgbase=
+  I_FILE=
+  case $INITRD in
+    none) ;;
+    auto)
+      [[ ! -f $R/usr/lib/modules/$K_VER/pkgbase ]] || pkgbase=$(<"$R/usr/lib/modules/$K_VER/pkgbase")
+      [[ -n $pkgbase ]] || soft "no /usr/lib/modules/$K_VER/pkgbase: cannot tell which initramfs belongs to the kernel (set INITRD= in boot.conf)"
+      I_FILE=$R$INITRAMFS_DIR/initramfs-$pkgbase.img
+      [[ -s $I_FILE ]] || soft "$I_FILE is missing or empty (mkinitcpio has not run for $pkgbase)"
+      ;;
+    /*)
+      I_FILE=$R$INITRD
+      [[ -s $I_FILE ]] || soft "INITRD=$INITRD is missing or empty"
+      ;;
+    *) die "INITRD must be auto, none or an absolute path (is '$INITRD')" ;;
+  esac
+}
+
+# Sets D_FILE.
+pick_dtb() {
+  local c
+  D_FILE=
+  if [[ -n $DTB_SRC ]]; then
+    D_FILE=$R$DTB_SRC
+    [[ -s $D_FILE ]] || soft "DTB_SRC=$DTB_SRC is missing or empty"
+    return
+  fi
+  for c in \
+    "$R/usr/lib/modules/$K_VER/dtb/$DTB_NAME" \
+    "$R/usr/share/dtbs/$K_VER/$DTB_NAME" \
+    "$R/usr/share/dtbs/$DTB_NAME" \
+    "$R/boot/dtbs/$K_VER/$DTB_NAME" \
+    "$R/boot/dtbs/$DTB_NAME" \
+    "$R/boot/$DTB_NAME"; do
+    if [[ -s $c ]]; then D_FILE=$c; return; fi
+  done
+  soft "no $DTB_NAME found for kernel $K_VER (looked in /usr/lib/modules/$K_VER/dtb, /usr/share/dtbs, /boot/dtbs, /boot); L4TLauncher needs an FDT line"
+}
+
+# Prints the root= value, or fails.
+resolve_root() {
+  local uuid src
+  if [[ $ROOT != auto ]]; then printf '%s' "$ROOT"; return; fi
+  [[ -z $R ]] || return 1 # a mounted tree has no running root to ask: set ROOT=
+  if [[ $INITRD != none ]]; then
+    uuid=$(findmnt -no UUID / 2>/dev/null || true)
+    if [[ -n $uuid ]]; then printf 'UUID=%s' "$uuid"; return; fi
+  fi
+  src=$(findmnt -no SOURCE / 2>/dev/null || true)
+  [[ $src == /dev/* ]] || return 1
+  printf '%s' "$src"
+}
+
+# Sets APPEND.
+pick_cmdline() {
+  local file=$R$CMDLINE_FILE line root out=
+  [[ -f $file ]] || soft "$CMDLINE_FILE is missing"
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%%#*}
+    [[ $line =~ [^[:space:]] ]] || continue
+    out+="${out:+ }$line"
+  done <"$file"
+  [[ -n $out ]] || soft "$CMDLINE_FILE is empty"
+  if [[ $out == *@ROOT@* ]]; then
+    root=$(resolve_root) || soft "cannot tell the root device (a mounted tree or a container): set ROOT= in /etc/omarchy-jetson/boot.conf"
+    out=${out//@ROOT@/$root}
+  fi
+  # Everything after '#' is a comment to L4TLauncher.
+  [[ $out != *'#'* ]] || die "the kernel command line contains '#', which L4TLauncher reads as a comment"
+  [[ $out == *'${cbootargs}'* ]] || die "$CMDLINE_FILE must contain \${cbootargs}: NVIDIA's firmware passes its device arguments there"
+  [[ $out == *root=* ]] || die "the kernel command line has no root="
+  APPEND=$out
+}
+
+# --- payload ------------------------------------------------------------------
+
+# Copy $1 to $2; a gzip-compressed kernel is unpacked (LoadImage() needs the raw PE Image).
+stage_copy() {
+  if [[ $(hex "$1" 0 2) == 1f8b ]]; then
+    gzip -dc -- "$1" >"$2"
+  else
+    cp -- "$1" "$2"
+  fi
+}
+
+# Prints the problem with an arm64 Image, or nothing.
+check_image() {
+  [[ -s $1 ]] || { echo "kernel is missing or empty"; return 0; }
+  [[ $(hex "$1" 56 4) == 41524d64 ]] || { echo "not an arm64 Image (no ARM\\x64 magic at offset 56)"; return 0; }
+  [[ $(hex "$1" 0 2) == 4d5a ]] || echo "no EFI stub (no MZ header): L4TLauncher loads kernels with LoadImage() and cannot start it (CONFIG_EFI_STUB=y needed)"
+}
+
+check_dtb() {
+  [[ -s $1 ]] || { echo "device tree is missing or empty"; return 0; }
+  [[ $(hex "$1" 0 4) == d00dfeed ]] || echo "not a flattened device tree (no d00dfeed magic)"
+}
+
+# --- extlinux.conf ------------------------------------------------------------
+
+# render_block APPEND DEFAULT-WAS-LINE HAS_INITRD HAS_PREV PREV_HAS_INITRD
+render_block() {
+  local append=$1 was=$2 initrd=$3 prev=$4 prev_initrd=$5 u=$PAYLOAD_UEFI_PATH
+  printf '%s\n' "$BEGIN"
+  [[ -z $was ]] || printf '%s%s\n' "$WAS_PREFIX" "$was"
+  printf 'LABEL omarchy\n'
+  printf '      MENU LABEL %s\n' "$MENU_LABEL"
+  printf '      LINUX %s/Image\n' "$u"
+  printf '      FDT %s/kernel.dtb\n' "$u"
+  (( ! initrd )) || printf '      INITRD %s/initramfs.img\n' "$u"
+  printf '      APPEND %s\n' "$append"
+  if (( prev )); then
+    printf 'LABEL omarchy-prev\n'
+    printf '      MENU LABEL %s\n' "$MENU_LABEL_PREV"
+    printf '      LINUX %s/Image.prev\n' "$u"
+    printf '      FDT %s/kernel.dtb.prev\n' "$u"
+    (( ! prev_initrd )) || printf '      INITRD %s/initramfs.img.prev\n' "$u"
+    printf '      APPEND %s\n' "$append"
+  fi
+  printf '%s\n' "$END"
+}
+
+# split_extlinux FILE: sets base_lines (the file without our block, with the
+# DEFAULT line our block replaced restored) and was_line (that line, if any).
+split_extlinux() {
+  local -a lines=()
+  local line in_block=0 begins=0 i
+  base_lines=()
+  was_line=
+  [[ -f $1 ]] || return 0
+  mapfile -t lines <"$1"
+  for line in "${lines[@]}"; do
+    if [[ $line == "$BEGIN_PREFIX"* ]]; then
+      (( ! in_block )) || die "$1: nested '$BEGIN_PREFIX' markers"
+      in_block=1; begins=$((begins + 1)); continue
+    fi
+    if [[ $line == "$END_PREFIX"* ]]; then
+      (( in_block )) || die "$1: '$END_PREFIX' without a begin marker"
+      in_block=0; continue
+    fi
+    if (( in_block )); then
+      [[ $line != "$WAS_PREFIX"* ]] || was_line=${line#"$WAS_PREFIX"}
+      continue
+    fi
+    base_lines+=("$line")
+  done
+  (( ! in_block )) || die "$1: '$BEGIN_PREFIX' has no matching end marker (hand-edited?); fix or remove the block by hand"
+  (( begins <= 1 )) || die "$1: more than one omarchy-jetson block"
+  if [[ -n $was_line ]]; then
+    for i in "${!base_lines[@]}"; do
+      if [[ ${base_lines[i]} == DEFAULT* ]]; then base_lines[i]=$was_line; break; fi
+    done
+  fi
+}
+
+# compose_extlinux BLOCK: the new file on stdout. A missing file gets the
+# header L4TLauncher needs (MENU TITLE must be present).
+compose_extlinux() {
+  if (( ${#base_lines[@]} )); then
+    printf '%s\n' "${base_lines[@]}"
+  else
+    printf 'TIMEOUT 30\nDEFAULT omarchy\n\nMENU TITLE L4T boot options\n\n'
+  fi
+  [[ -z $1 ]] || printf '%s\n' "$1"
+}
+
+write_atomic() { # DEST; content on stdin
+  local dest=$1 tmp
+  tmp=$(mktemp "$dest.tmp.XXXXXX")
+  cat >"$tmp"
+  chmod 644 "$tmp"
+  sync "$tmp" 2>/dev/null || true
+  mv -f "$tmp" "$dest"
+}
+
+# --- update ---------------------------------------------------------------------
+
+cmd_update() {
+  local payload=$R$PAYLOAD_DIR extlinux=$R$EXTLINUX problem stage n changed=0
+  pick_kernel || soft "no kernel found (${KERNEL_VERSION:+KERNEL_VERSION=$KERNEL_VERSION, }/usr/lib/modules/*/vmlinuz)"
+  pick_initrd
+  pick_dtb
+  pick_cmdline
+
+  (( ! DRY )) || echo "dry run: nothing is written"
+  echo "kernel $K_VER: ${K_FILE#"$R"}"
+  if [[ -n $I_FILE ]]; then echo "initrd: ${I_FILE#"$R"}"; else echo "initrd: none"; fi
+  echo "fdt: ${D_FILE#"$R"}"
+
+  if (( DRY )); then
+    stage=$(mktemp -d)
+  else
+    mkdir -p "$payload"
+    stage=$(mktemp -d "$payload/.stage.XXXXXX")
+  fi
+  # shellcheck disable=SC2064
+  trap "rm -rf '$stage'" EXIT
+
+  stage_copy "$K_FILE" "$stage/Image"
+  problem=$(check_image "$stage/Image")
+  [[ -z $problem ]] || soft "${K_FILE#"$R"}: $problem"
+  cp -- "$D_FILE" "$stage/kernel.dtb"
+  problem=$(check_dtb "$stage/kernel.dtb")
+  [[ -z $problem ]] || soft "${D_FILE#"$R"}: $problem"
+  [[ -z $I_FILE ]] || cp -- "$I_FILE" "$stage/initramfs.img"
+
+  for n in Image kernel.dtb initramfs.img; do
+    if [[ -e $stage/$n ]]; then
+      cmp -s "$stage/$n" "$payload/$n" 2>/dev/null || changed=1
+    else
+      [[ ! -e $payload/$n ]] || changed=1
+    fi
+  done
+
+  local had_current=0
+  [[ -s $payload/Image && -s $payload/kernel.dtb ]] && had_current=1
+  if (( changed && ! DRY )); then
+    # The generation that boots now becomes "previous", then the new one is
+    # installed. Renames inside one directory; the extlinux entries change last.
+    if (( had_current )); then
+      for n in Image kernel.dtb initramfs.img; do
+        if [[ -e $payload/$n ]]; then mv -f "$payload/$n" "$payload/$n.prev"; else rm -f "$payload/$n.prev"; fi
+      done
+    fi
+    sync -f "$stage" 2>/dev/null || true
+    for n in Image kernel.dtb initramfs.img; do
+      [[ ! -e $stage/$n ]] || mv -f "$stage/$n" "$payload/$n"
+    done
+    [[ -n $I_FILE ]] || rm -f "$payload/initramfs.img"
+    sync -f "$payload" 2>/dev/null || true
+    echo "payload: kernel $K_VER installed in $PAYLOAD_DIR (previous generation kept as *.prev)"
+  elif (( changed )); then
+    echo "payload: would install kernel $K_VER in $PAYLOAD_DIR"
+  else
+    echo "payload: $PAYLOAD_DIR already holds kernel $K_VER"
+  fi
+
+  # extlinux.conf: our block replaces the old one; everything else is kept.
+  local old= new block was= i found=0
+  if [[ -f $extlinux ]]; then old=$(cat "$extlinux"; echo x); old=${old%x}; fi
+  split_extlinux "$extlinux"
+  if [[ $SET_DEFAULT == yes ]]; then
+    for i in "${!base_lines[@]}"; do
+      if [[ ${base_lines[i]} == DEFAULT* ]]; then
+        was=${base_lines[i]}
+        base_lines[i]='DEFAULT omarchy'
+        found=1
+        break
+      fi
+    done
+    (( found || ${#base_lines[@]} == 0 )) || die "$EXTLINUX has no DEFAULT line to take over; set SET_DEFAULT=no or add one by hand"
+  fi
+  local has_initrd=0 has_prev=0 prev_initrd=0
+  [[ -z $I_FILE ]] || has_initrd=1
+  if (( DRY && changed )); then
+    # Describe the state after the update: the current generation becomes previous.
+    if (( had_current )); then has_prev=1; [[ -s $payload/initramfs.img ]] && prev_initrd=1; fi
+  else
+    if [[ -s $payload/Image.prev && -s $payload/kernel.dtb.prev ]]; then has_prev=1; fi
+    [[ ! -s $payload/initramfs.img.prev ]] || prev_initrd=1
+  fi
+  block=$(render_block "$APPEND" "$was" "$has_initrd" "$has_prev" "$prev_initrd")
+  new=$(compose_extlinux "$block"; echo x)
+  new=${new%x}
+  if [[ -f $extlinux && $old == "$new" ]]; then
+    echo "extlinux: $EXTLINUX already up to date"
+  elif (( DRY )); then
+    echo "extlinux: would write $EXTLINUX:"
+    printf '%s' "$new"
+  else
+    mkdir -p "$(dirname "$extlinux")"
+    if [[ -f $extlinux ]]; then
+      [[ -e $extlinux.omarchy-orig ]] || cp -p -- "$extlinux" "$extlinux.omarchy-orig"
+      cp -p -- "$extlinux" "$extlinux.omarchy-last"
+    fi
+    printf '%s' "$new" | write_atomic "$extlinux"
+    echo "extlinux: wrote $EXTLINUX (backups: $EXTLINUX.omarchy-orig = first seen, $EXTLINUX.omarchy-last = before this change)"
+  fi
+  if (( ! DRY )) && ! cmd_verify; then
+    (( HOOK )) || exit 1
+    echo "$PROG: warning: the boot entries written above FAILED verification; do not reboot before fixing" >&2
+  fi
+}
+
+cmd_render() {
+  local has_initrd=1 prev=0 prev_initrd=0 payload=$R$PAYLOAD_DIR
+  pick_cmdline
+  [[ $INITRD != none ]] || has_initrd=0
+  [[ -s $payload/Image.prev && -s $payload/kernel.dtb.prev ]] && prev=1
+  [[ ! -s $payload/initramfs.img.prev ]] || prev_initrd=1
+  render_block "$APPEND" "" "$has_initrd" "$prev" "$prev_initrd"
+}
+
+cmd_remove() {
+  local extlinux=$R$EXTLINUX n=0 l
+  [[ -f $extlinux ]] || die "$EXTLINUX does not exist"
+  split_extlinux "$extlinux"
+  for l in "${base_lines[@]}"; do
+    [[ $l != LABEL\ * ]] || n=$((n + 1))
+  done
+  (( n )) || die "removing the omarchy-jetson block would leave $EXTLINUX without any boot entry; refusing"
+  cp -p -- "$extlinux" "$extlinux.omarchy-last"
+  compose_extlinux "" | write_atomic "$extlinux"
+  echo "removed the omarchy-jetson block from $EXTLINUX (payload files in $PAYLOAD_DIR left in place)"
+}
+
+# --- verify -----------------------------------------------------------------------
+
+V_FAIL=0
+ok() { echo "ok    $*"; }
+bad() { echo "FAIL  $*"; V_FAIL=1; }
+note() { echo "warn  $*"; }
+
+# parse_extlinux FILE: read it the way L4TLauncher does. Sets opt_* arrays and ex_*.
+parse_extlinux() {
+  local line rest i=-1
+  opt_label=() opt_linux=() opt_initrd=() opt_fdt=() opt_append=()
+  ex_default= ex_defaults=0 ex_title=0
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%%#*}
+    line=${line#"${line%%[![:space:]]*}"}
+    line=${line%"${line##*[![:space:]]}"}
+    [[ -n $line ]] || continue
+    case $line in
+      TIMEOUT*) ;;
+      DEFAULT*) rest=${line#DEFAULT}; ex_default=${rest#"${rest%%[![:space:]]*}"}; ex_defaults=$((ex_defaults + 1)) ;;
+      "MENU TITLE"*) ex_title=1 ;;
+      LABEL*)
+        rest=${line#LABEL}; i=$((i + 1))
+        opt_label[i]=${rest#"${rest%%[![:space:]]*}"}
+        opt_linux[i]= opt_initrd[i]= opt_fdt[i]= opt_append[i]=
+        ;;
+      "MENU LABEL"*) ;;
+      LINUX*) if (( i >= 0 )); then rest=${line#LINUX}; opt_linux[i]=${rest#"${rest%%[![:space:]]*}"}; fi ;;
+      INITRD*) if (( i >= 0 )); then rest=${line#INITRD}; opt_initrd[i]=${rest#"${rest%%[![:space:]]*}"}; fi ;;
+      FDT*) if (( i >= 0 )); then rest=${line#FDT}; opt_fdt[i]=${rest#"${rest%%[![:space:]]*}"}; fi ;;
+      APPEND*) if (( i >= 0 )); then rest=${line#APPEND}; opt_append[i]=${rest#"${rest%%[![:space:]]*}"}; fi ;;
+    esac
+  done <"$1"
+}
+
+verify_entry() { # INDEX
+  local i=$1 f p label=${opt_label[$1]}
+  f=$(system_path "${opt_linux[i]}")
+  p=$(check_image "$f")
+  if [[ -n $p ]]; then bad "$label: ${f#"$R"}: $p"; else ok "$label: kernel ${opt_linux[i]} is an arm64 EFI-stub Image"; fi
+  if [[ -z ${opt_fdt[i]} ]]; then
+    bad "$label: no FDT line: the device tree would come from the kernel-dtb partition (NVIDIA's own, for NVIDIA's kernel)"
+  else
+    f=$(system_path "${opt_fdt[i]}")
+    p=$(check_dtb "$f")
+    if [[ -n $p ]]; then bad "$label: ${f#"$R"}: $p"; else ok "$label: FDT ${opt_fdt[i]} is a device tree"; fi
+  fi
+  if [[ -n ${opt_initrd[i]} ]]; then
+    f=$(system_path "${opt_initrd[i]}")
+    if [[ -s $f ]]; then ok "$label: initrd ${opt_initrd[i]} present"; else bad "$label: ${f#"$R"} missing or empty"; fi
+  else
+    note "$label: no INITRD line (fine only for a kernel with its root filesystem driver built in)"
+  fi
+  # the xavier mainline entries (apply_extlinux_label.sh: L1-L4, LINUX under /boot/omarchy/mainline-*/) deliberately omit ${cbootargs}: the NVIDIA
+  # firmware arguments (kernel-dtb based, tegra-bpmp/ACPI hints for NVIDIA's 5.10 kernel) are not wanted by the mainline kernel; they carry their own root=
+  if [[ ${opt_append[i]} == *'${cbootargs}'* ]]; then ok "$label: APPEND carries \${cbootargs}"
+  elif [[ ${opt_linux[i]} == /boot/omarchy/mainline-*/* ]]; then note "$label: mainline entry (${opt_linux[i]}): no \${cbootargs} by design"
+  else bad "$label: APPEND lacks \${cbootargs}"; fi
+  if [[ ${opt_append[i]} == *root=* ]]; then ok "$label: APPEND has root="; else bad "$label: APPEND has no root="; fi
+}
+
+# Prints a report; returns 1 when anything FAILed.
+cmd_verify() {
+  local extlinux=$R$EXTLINUX i ours=0 matched=0 u tmp ev found b
+  V_FAIL=0
+  if [[ ! -f $extlinux ]]; then
+    bad "$EXTLINUX does not exist: L4TLauncher has nothing to boot"
+  else
+    split_extlinux "$extlinux" # dies on broken markers
+    parse_extlinux "$extlinux"
+    if (( ex_defaults == 1 )); then ok "one DEFAULT line ($ex_default)"; else bad "$ex_defaults DEFAULT lines (need exactly one)"; fi
+    if (( ex_title )); then ok "MENU TITLE present"; else bad "no MENU TITLE line (L4TLauncher's menu needs it)"; fi
+    if (( ${#opt_label[@]} )); then ok "${#opt_label[@]} boot entries"; else bad "no LABEL entries"; fi
+    (( ${#opt_label[@]} <= MAX_OPTIONS )) || bad "more than $MAX_OPTIONS entries: L4TLauncher ignores the rest"
+    for i in "${!opt_label[@]}"; do
+      [[ ${opt_label[i]} != "$ex_default" ]] || matched=1
+    done
+    if (( matched )); then ok "DEFAULT names an existing entry"; else bad "DEFAULT '$ex_default' matches no LABEL"; fi
+    for i in "${!opt_label[@]}"; do
+      case ${opt_linux[i]} in
+        "$PAYLOAD_UEFI_PATH"/*) ours=1; verify_entry "$i" ;;
+      esac
+    done
+    if (( ! ours )); then
+      note "no entry points into $PAYLOAD_UEFI_PATH: omarchy-jetson-boot update has not run (or the block was removed)"
+    elif pick_kernel 2>/dev/null; then
+      tmp=$(mktemp)
+      stage_copy "$K_FILE" "$tmp" 2>/dev/null || true
+      if cmp -s "$tmp" "$R$PAYLOAD_DIR/Image" 2>/dev/null; then
+        ok "payload kernel is the newest installed ($K_VER)"
+      else
+        note "payload kernel differs from the newest installed ($K_VER): run omarchy-jetson-boot update"
+      fi
+      rm -f "$tmp"
+      if [[ -s $R$PAYLOAD_DIR/initramfs.img && $K_FILE -nt $R$PAYLOAD_DIR/initramfs.img ]]; then
+        note "installed kernel $K_VER is newer than the staged initramfs: run omarchy-jetson-boot update"
+      fi
+    fi
+  fi
+
+  if [[ -s $R/etc/nv_boot_control.conf ]]; then ok "/etc/nv_boot_control.conf present"; else bad "/etc/nv_boot_control.conf missing (l4t-tools ships it): nvbootctrl cannot work"; fi
+  found=0
+  for u in "$R/etc/systemd/system/multi-user.target.wants/nv-update-verifier.service" \
+    "$R/usr/lib/systemd/system/multi-user.target.wants/nv-update-verifier.service"; do
+    if [[ -e $u || -L $u ]]; then found=1; break; fi
+  done
+  if (( found )); then ok "nv-update-verifier.service is enabled"; else bad "nv-update-verifier.service is not enabled (l4t-init ships and enables it): the firmware's boot-attempt counter would run down and fall back to the other slot"; fi
+  found=0
+  for ev in "$R"/sys/firmware/efi/efivars/RootfsStatusSlot*; do
+    found=1
+    b=$(hex "$ev" 4 1)
+    # [INFERENCE: status 0x00 normal / 0xff unbootable is from memory of NVIDIA's docs, not checked against source]
+    if [[ $b == ff ]]; then note "${ev##*/}: status 0xff (unbootable?)"; else ok "${ev##*/}: status 0x${b:-??} (read only)"; fi
+  done
+  (( found )) || note "no RootfsStatusSlot* UEFI variables visible (not on the board, or efivarfs not mounted)"
+  (( V_FAIL == 0 ))
+}
+
+cmd_status() {
+  local v=none
+  pick_kernel 2>/dev/null && v=$K_VER
+  echo "settings:"
+  echo "  root:           ${R:-/}"
+  echo "  extlinux:       $EXTLINUX"
+  echo "  payload:        $PAYLOAD_DIR (as L4TLauncher sees it: $PAYLOAD_UEFI_PATH)"
+  echo "  dtb:            $DTB_NAME"
+  echo "  initrd:         $INITRD"
+  echo "  set default:    $SET_DEFAULT"
+  echo "  newest kernel:  $v"
+  echo "checks:"
+  cmd_verify || true
+}
+
+main() {
+  parse_args "$@"
+  load_conf
+  case $cmd in
+    update) (( DRY )) || lock; cmd_update ;;
+    remove) lock; cmd_remove ;;
+    render) cmd_render ;;
+    verify) cmd_verify ;;
+    status) cmd_status ;;
+  esac
+}
+
+main "$@"

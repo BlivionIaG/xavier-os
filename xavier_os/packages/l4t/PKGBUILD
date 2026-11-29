@@ -1,0 +1,236 @@
+# Maintainer: xavier_os <local>
+#
+# Repack of NVIDIA's L4T R35.6.5 (JetPack 5.1.7) userland debs for an Arch Linux ARM rootfs on the
+# Jetson AGX Xavier (Tegra194). Pure repack: no network at build time (sources are fetched into
+# SRCDEST first, sha256 pinned from NVIDIA's apt Packages index, feed t194/r35.6), no maintainer
+# scripts run, Ubuntu/Debian-only glue dropped.
+#
+#   l4t-core            libnvrm_*, libnvos, libnvsocsys, libnvsciipc, DLA/PVA/nvphs libs, ld.so.conf.d,
+#                       /etc/nv_tegra_release   (NVIDIA's own tegra/libdrm.so.2 is parked, see below)
+#   l4t-cuda            libcuda.so.1.1 + libnvcucompat.so (stock CUDA 11.4 driver half)
+#   l4t-3d-core         CUDA-relevant part of nvidia-l4t-3d-core: ptxjitcompiler, nvvm, rmapi-tegra, rtcore
+#   l4t-3d-core-gl      the GL/EGL/GLX/Vulkan/Xorg remainder of 3d-core (display work; not in the runtime meta)
+#   l4t-firmware        /usr/lib/firmware: gv11b + tegra19x + nvhost/nvdla/pva + wifi/bt + xusb (Orin blobs dropped)
+#   l4t-init            udev rules, modprobe/sysctl/modules-load, sysusers, nvpower.sh and units
+#                       nvpower.service + nv-update-verifier.service (= `nvbootctrl verify`, replaces
+#                       nv-l4t-bootloader-config.service which needs dpkg/lsblk/partx)
+#   l4t-nvpmodel        nvpmodel + t194 configs + nvpmodel.service
+#   l4t-nvfancontrol    nvfancontrol + t194 configs + nvfancontrol.service (not started on mainline *xavier* kernels, pkgrel 2: report 25 F9)
+#   l4t-tools           tegrastats, jetson_clocks, nvbootctrl, helpers, /etc/nv_boot_control.conf
+#                       (nvidia-l4t-tools' OTA/bootloader updaters are NOT shipped on purpose)
+#   l4t-jetson-cuda-runtime   meta: everything needed to run CUDA + the ops tooling
+#
+# NEVER repack nvidia-l4t-bootloader / -kernel postinst here (they reflash boot firmware).
+# NVIDIA's licence forbids redistributing these binaries: keep the resulting repo private.
+
+pkgbase=l4t
+pkgname=(l4t-core l4t-cuda l4t-3d-core l4t-3d-core-gl l4t-firmware l4t-init l4t-nvpmodel
+         l4t-nvfancontrol l4t-tools l4t-jetson-cuda-runtime)
+pkgver=35.6.5
+_build=20260701022834
+pkgrel=2
+arch=(aarch64)
+url='https://developer.nvidia.com/embedded/jetson-linux-r3565'
+license=(LicenseRef-NVIDIA-L4T)
+makedepends=(libarchive zstd xz)
+options=(!strip !debug !lto !emptydirs staticlibs)
+
+_feed=https://repo.download.nvidia.com/jetson/t194/pool/main/n
+_deb() { echo "$_feed/nvidia-l4t-$1/nvidia-l4t-$1_${pkgver}-${_build}_arm64.deb"; }
+_debs=(core cuda 3d-core firmware init nvpmodel nvfancontrol tools configs xusb-firmware)
+
+source=("$(_deb core)" "$(_deb cuda)" "$(_deb 3d-core)" "$(_deb firmware)" "$(_deb init)"
+        "$(_deb nvpmodel)" "$(_deb nvfancontrol)" "$(_deb tools)" "$(_deb configs)" "$(_deb xusb-firmware)"
+        nvpower.service nv-update-verifier.service nvpmodel.service nvfancontrol.service
+        l4t.sysusers l4t-nvpmodel.tmpfiles l4t-nvfancontrol.tmpfiles nv_boot_control.conf)
+noextract=()
+for _n in "${_debs[@]}"; do noextract+=("nvidia-l4t-${_n}_${pkgver}-${_build}_arm64.deb"); done
+sha256sums=('da40db27fa65d0b2820e84294219ceecb5bd6da04d9d5336fde665cbfe488c36'  # core
+            '4a4ec338db49224f1dc8c4256a11118d2de3a73c0d5242846bc34ac94fab72d4'  # cuda
+            '6363a6e3df0b6efed9450d262c358198311905b7b1c2293b2f62ff3982a956bd'  # 3d-core
+            '21e3dabb642bd91b97b96dc0d03a1efc9fdd3f634e011a145ed33128aa815e5b'  # firmware
+            'ad9a19e951eef6daf41bb84c9acd45f2c17078953ba56d9c574061f29a0ef4b4'  # init
+            'af59ba91dbddd8b431b071f9f7431ffdaa9716e6317a774cea56d9b919a4069e'  # nvpmodel
+            '7c6f58a9803bac3ff23049b3d6b8b7d650a850af8bf552d5e5b39a5715f7beb3'  # nvfancontrol
+            '53ff93df6ec578aed0c1c1c3041e9bd0fb7805106a1acc96652aff89896aa44e'  # tools
+            '9dff75675d445a3509eda949d00ec7cce43f0f2fcc45508b2f6171329188d5e0'  # configs
+            '78e2f3a1e1c4ce1db9a063180511eceb117e9a3f2ed740ef2bdc5e3588676970'  # xusb-firmware
+            'd26f78d247404ff4c1bda613edc1f6cc6897e2f9fc7e26a2b36b442a109028e1'  # nvpower.service
+            'a9393421b098a79c728e7baa46d5e693f131339c6cb04ff7e2353c439e84f8cd'  # nv-update-verifier.service
+            '1ca4d013e6c0722b339409e9d3273c372e3cb578ee99095e4b09bc9e80d9c49b'  # nvpmodel.service
+            'e99b1b471d524de09a9a5e850ed9e5fbe8cbb945fb1d53344d5d5c8d0ebad028'  # nvfancontrol.service
+            'c95a47284e6790222b5b2d73af588964ea012bc632dae08fb01acda485806984'  # l4t.sysusers
+            'cd0c067567fcacdff8af7aedb5d8ffda330ea43e102859531fb3a15a64ffef59'  # l4t-nvpmodel.tmpfiles
+            '68d1cf33916e9f6d900c48561c5cf167f19d1c49d9da67422a1d692c99f37084'  # l4t-nvfancontrol.tmpfiles
+            '8f79b4e787ea1d3fa82d790b3ecd37b01c7e3b01e5a1e8d8c55c74ad1bcf8b74') # nv_boot_control.conf
+
+_T=usr/lib/aarch64-linux-gnu/tegra
+
+prepare() {
+  local n
+  for n in "${_debs[@]}"; do
+    mkdir -p "$srcdir/x/$n"
+    bsdtar -xOf "$srcdir/nvidia-l4t-${n}_${pkgver}-${_build}_arm64.deb" 'data.tar.*' |
+      bsdtar -xpf - --no-same-owner -C "$srcdir/x/$n"
+  done
+}
+
+# copy PATH(s) (relative to the extracted deb $1) into $pkgdir, keeping the layout
+_cp() {
+  local d=$1 p; shift
+  for p in "$@"; do
+    install -d "$pkgdir/$(dirname "$p")"
+    cp -a --no-preserve=ownership "$srcdir/x/$d/$p" "$pkgdir/$p"
+  done
+}
+# usr/sbin is a symlink to usr/bin on Arch (merged /usr): install NVIDIA's /usr/sbin/* under usr/bin
+_sbin() {
+  local d=$1 p; shift
+  for p in "$@"; do install -Dm755 "$srcdir/x/$d/usr/sbin/$p" "$pkgdir/usr/bin/$p"; done
+}
+_license() { install -Dm644 "$srcdir/x/$1/usr/share/doc/nvidia-l4t-$1/copyright" "$pkgdir/usr/share/licenses/$pkgname/copyright"; }
+
+package_l4t-core() {
+  pkgdesc='NVIDIA L4T core libraries (nvrm/nvos/nvsocsys/nvsciipc, DLA/PVA, nvphs) and /etc/nv_tegra_release'
+  depends=(glibc gcc-libs libglvnd)   # libEGL.so.1: NEEDED by the camera/fnet libs in tegra/
+  local x="$srcdir/x/core" f
+  install -d "$pkgdir/$_T"
+  for f in "$x/$_T"/*; do
+    case ${f##*/} in
+      ld.so.conf) continue ;;                 # redundant copy of the ld.so.conf.d entry
+      libdrm.so.2)                            # NVIDIA's libdrm must not shadow Arch's libdrm.so.2
+        install -Dm755 "$f" "$pkgdir/$_T/nvidia-libdrm/libdrm.so.2" ;;
+      *) cp -a "$f" "$pkgdir/$_T/" ;;
+    esac
+  done
+  install -Dm644 "$x/etc/ld.so.conf.d/nvidia-tegra.conf" "$pkgdir/etc/ld.so.conf.d/nvidia-tegra.conf"
+  install -Dm644 "$x/etc/nv_tegra_release" "$pkgdir/etc/nv_tegra_release"
+  _sbin core nvphsd
+  # usr/lib/python3/dist-packages/pylibjetsonpower is a Debian-layout path: not shipped.
+  _license core
+}
+
+package_l4t-cuda() {
+  pkgdesc='NVIDIA L4T libcuda.so.1 (CUDA 11.4 driver half for Tegra194) + libnvcucompat'
+  depends=(l4t-core l4t-3d-core glibc)
+  _cp cuda $_T/libcuda.so.1.1 $_T/libnvcucompat.so $_T/libcuda.so $_T/libcuda.so.1 \
+      usr/lib/aarch64-linux-gnu/libcuda.so usr/lib/aarch64-linux-gnu/libnvcucompat.so
+  _license cuda
+}
+
+package_l4t-3d-core() {
+  pkgdesc='NVIDIA L4T 3d-core, CUDA subset: ptxjitcompiler, nvvm, rmapi-tegra, rtcore'
+  depends=(l4t-core l4t-firmware glibc gcc-libs)
+  local f
+  for f in libnvidia-ptxjitcompiler.so.35.6.5 libnvidia-ptxjitcompiler.so.1 \
+           libnvidia-nvvm.so.35.6.5 libnvidia-nvvm.so.4 \
+           libnvidia-rmapi-tegra.so.35.6.5 libnvidia-rtcore.so.35.6.5; do
+    _cp 3d-core "$_T/$f"
+  done
+  _license 3d-core
+}
+
+package_l4t-3d-core-gl() {
+  pkgdesc='NVIDIA L4T 3d-core, GL/EGL/GLX/Vulkan/Xorg part (display work, not needed for CUDA)'
+  depends=(l4t-3d-core)
+  local x="$srcdir/x/3d-core" f
+  for f in libGLX_nvidia.so.0 libnvidia-eglcore.so.35.6.5 libnvidia-glcore.so.35.6.5 \
+           libnvidia-glsi.so.35.6.5 libnvidia-glvkspirv.so.35.6.5 libnvidia-vulkan-producer.so \
+           nvidia_icd.json; do
+    _cp 3d-core "$_T/$f"
+  done
+  # tegra-egl is deliberately NOT on the global ld path (names collide with Mesa/libglvnd).
+  _cp 3d-core usr/lib/aarch64-linux-gnu/tegra-egl usr/lib/xorg etc/vulkan usr/share/glvnd
+  _license 3d-core
+}
+
+package_l4t-firmware() {
+  pkgdesc='NVIDIA L4T firmware for Tegra194 (gv11b GPU, nvdec/nvenc/nvjpg/vic/nvdla/pva, wifi/bt, xusb)'
+  # same file names as Arch's split linux-firmware (NVIDIA's blobs are the ones matching the 35.x driver)
+  conflicts=(linux-firmware-nvidia linux-firmware-broadcom)
+  local x="$srcdir/x/firmware" f
+  install -d "$pkgdir/usr/lib/firmware"
+  # /lib is a symlink to /usr/lib on Arch: install under usr/lib. Orin (ga10b/tegra23x/t234) blobs dropped.
+  for f in gv11b tegra19x nvidia brcm cypress bcm4354.hcd bcm4359.hcd nv-BT-Version nv-WIFI-Version \
+           nvhost_nvdla010.fw nvhost_vic042.fw nvpva_010.fw rtl8822_setting.bin rtl8822cu_config rtl8822cu_fw; do
+    cp -a "$x/lib/firmware/$f" "$pkgdir/usr/lib/firmware/"
+  done
+  _sbin firmware brcm_patchram_plus
+  # xusb firmware (nvidia-l4t-xusb-firmware): Tegra194 USB host
+  install -Dm755 "$srcdir/x/xusb-firmware/lib/firmware/nvidia/tegra194/xusb.bin" \
+    "$pkgdir/usr/lib/firmware/nvidia/tegra194/xusb.bin"
+  ln -s nvidia/tegra194/xusb.bin "$pkgdir/usr/lib/firmware/tegra19x_xusb_firmware"
+  _license firmware
+}
+
+package_l4t-init() {
+  pkgdesc='NVIDIA L4T init bits for Arch: udev rules, modprobe/sysctl/modules-load, sysusers, nvpower + nv-update-verifier units'
+  depends=(bash bc l4t-tools l4t-core)
+  local i="$srcdir/x/init" c="$srcdir/x/configs" u
+  install -Dm644 "$i/etc/udev/rules.d/99-tegra-devices.rules" "$pkgdir/usr/lib/udev/rules.d/99-tegra-devices.rules"
+  for f in denylist-mttcan denylist-ramoops denylist-tegra-safety denylist-tpm-ftpm-tee; do
+    install -Dm644 "$i/etc/modprobe.d/$f.conf" "$pkgdir/usr/lib/modprobe.d/$f.conf"
+  done
+  install -Dm644 "$i/etc/sysctl.d/60-nvsciipc.conf"       "$pkgdir/usr/lib/sysctl.d/60-nvsciipc.conf"
+  install -Dm644 "$i/etc/sysctl.d/90-tegra-settings.conf" "$pkgdir/usr/lib/sysctl.d/90-tegra-settings.conf"
+  install -Dm644 "$c/etc/modules-load.d/nv.conf"          "$pkgdir/usr/lib/modules-load.d/nv.conf"
+  install -Dm644 "$srcdir/l4t.sysusers" "$pkgdir/usr/lib/sysusers.d/l4t.conf"
+  install -Dm755 "$i/etc/systemd/nvpower.sh" "$pkgdir/usr/lib/l4t-init/nvpower.sh"
+  install -Dm644 "$i/etc/nvsciipc.cfg" "$pkgdir/etc/nvsciipc.cfg"
+  for u in nvpower nv-update-verifier; do
+    install -Dm644 "$srcdir/$u.service" "$pkgdir/usr/lib/systemd/system/$u.service"
+    install -d "$pkgdir/usr/lib/systemd/system/multi-user.target.wants"
+    ln -s "../$u.service" "$pkgdir/usr/lib/systemd/system/multi-user.target.wants/$u.service"
+  done
+  # NOT shipped on purpose: nv.service/nv.sh (dpkg probing), nvfb*, nvgetty, nvzramconfig (use
+  # zram-generator), nv-l4t-bootloader-config (dpkg/lsblk/partx; replaced by nv-update-verifier),
+  # l4t-rootfs-validation-config, usb-device-mode, nvphs/nvs-service, alsa/xorg/lightdm/wpa glue.
+  _license init
+}
+
+package_l4t-nvpmodel() {
+  pkgdesc='NVIDIA nvpmodel + Tegra194 power-model configs + nvpmodel.service'
+  depends=(l4t-core l4t-init)
+  local f
+  _sbin nvpmodel nvpmodel
+  for f in "$srcdir"/x/nvpmodel/etc/nvpmodel/nvpmodel_t194*.conf; do
+    _cp nvpmodel "etc/nvpmodel/${f##*/}"
+  done
+  install -Dm644 "$srcdir/nvpmodel.service" "$pkgdir/usr/lib/systemd/system/nvpmodel.service"
+  install -d "$pkgdir/usr/lib/systemd/system/multi-user.target.wants"
+  ln -s ../nvpmodel.service "$pkgdir/usr/lib/systemd/system/multi-user.target.wants/nvpmodel.service"
+  install -Dm644 "$srcdir/l4t-nvpmodel.tmpfiles" "$pkgdir/usr/lib/tmpfiles.d/l4t-nvpmodel.conf"
+  _license nvpmodel
+}
+
+package_l4t-nvfancontrol() {
+  pkgdesc='NVIDIA nvfancontrol + Tegra194 fan configs + nvfancontrol.service'
+  depends=(l4t-core l4t-init gcc-libs)
+  _sbin nvfancontrol nvfancontrol
+  _cp nvfancontrol etc/nvpower/nvfancontrol/nvfancontrol_p2888.conf etc/nvpower/nvfancontrol/nvfancontrol_p3668.conf \
+      etc/nvpower/nvfancontrol/nvfancontrol_e3900.conf
+  install -Dm644 "$srcdir/nvfancontrol.service" "$pkgdir/usr/lib/systemd/system/nvfancontrol.service"
+  install -d "$pkgdir/usr/lib/systemd/system/multi-user.target.wants"
+  ln -s ../nvfancontrol.service "$pkgdir/usr/lib/systemd/system/multi-user.target.wants/nvfancontrol.service"
+  install -Dm644 "$srcdir/l4t-nvfancontrol.tmpfiles" "$pkgdir/usr/lib/tmpfiles.d/l4t-nvfancontrol.conf"
+  _license nvfancontrol
+}
+
+package_l4t-tools() {
+  pkgdesc='NVIDIA L4T tools: tegrastats, jetson_clocks, nvbootctrl (+ AGX Xavier /etc/nv_boot_control.conf)'
+  depends=(l4t-core bash glibc)
+  backup=(etc/nv_boot_control.conf)
+  _cp tools usr/bin/tegrastats usr/bin/jetson_clocks usr/bin/nvsciipc_init \
+      etc/nvpower/libjetsonpower/jetsonpower_t194.conf
+  _sbin tools nvbootctrl nv_get_dram_info nv_fuse_read.sh nvimp_util
+  # Deliberately absent: nv_update_engine, nv_bootloader_payload_updater, nv-update-extlinux,
+  # nv_part_update, gen_luks.sh, nv_macsec_wpa_supplicant, tipc_test, private libnl (boot-chain safety).
+  install -Dm644 "$srcdir/nv_boot_control.conf" "$pkgdir/etc/nv_boot_control.conf"
+  _license tools
+}
+
+package_l4t-jetson-cuda-runtime() {
+  pkgdesc='Meta: L4T 35.6.5 userland needed to run CUDA on a Jetson AGX Xavier (+ nvpmodel/fan/tools)'
+  depends=(l4t-core l4t-cuda l4t-3d-core l4t-firmware l4t-init l4t-tools l4t-nvpmodel l4t-nvfancontrol)
+  install -d "$pkgdir/usr/share/licenses/$pkgname"
+}

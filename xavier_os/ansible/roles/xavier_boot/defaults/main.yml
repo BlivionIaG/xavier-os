@@ -1,0 +1,32 @@
+---
+# xavier_boot - extlinux labels for the mainline kernels, the UEFI retry-counter service, and (optionally) kernel artifact staging.
+# The DEFAULT label (`primary`, stock 5.10.216 + stock initrd) is NEVER touched. No UEFI variable, partition or bootloader is written.
+
+xavier_lib_dir: /usr/local/libexec/xavier-os
+xavier_os_dir: "{{ playbook_dir }}/.."
+xavier_in_container: false
+
+# labels managed through scripts/usb/apply_extlinux_label.sh (idempotent, marker-delimited, backups next to the file).
+# item keys: target (mainline-l1|mainline-l2), partuuid (root of the label), optional kdir, krel, extra_args
+xavier_boot_labels: []
+xavier_boot_extlinux: /boot/extlinux/extlinux.conf
+xavier_boot_kdir: /boot/omarchy/mainline-6.18.63
+xavier_boot_krel: 6.18.63-xavier1
+
+# the labels need the kernel files on the extlinux filesystem; when true the role refuses to add a label whose files are missing
+xavier_boot_require_kernel_files: true
+
+# services that must be enabled on the NVMe system (verify_nvme_arch.sh: nv-update-verifier resets the UEFI slot retry counter)
+xavier_boot_services_enabled:
+  - nv-update-verifier.service
+
+# kernel artifacts to stage on the board (from `make kernel-mainline`; copied from xavier_artifacts_dir on the machine running ansible):
+#   - krel: 6.18.63-xavier1
+#     out_dir: 6.18.63-boot
+#     kdir: /boot/omarchy/mainline-6.18.63
+#     boot_tar: xavier-mainline-boot-boot-6.18.63-xavier1.tar.zst         boot_sha256: <64 hex>
+#     modules_tar: xavier-mainline-boot-modules-6.18.63-xavier1.tar.zst   modules_sha256: <64 hex>
+# the sha256 values are those of xavier_os/lock/artifacts.lock; a mismatch aborts before anything is extracted.
+xavier_boot_kernels: []
+xavier_artifacts_dir: "{{ lookup('ansible.builtin.env', 'HOME') }}/xavier-build/mainline/out"
+xavier_boot_stage_dir: /var/lib/xavier-os/artifacts

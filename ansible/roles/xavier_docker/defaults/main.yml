@@ -1,0 +1,5 @@
+---
+# Defaults for xavier_docker — only the bits we override.
+docker_install_compose: true
+docker_compose_version: "v2.32.4"
+docker_users: []

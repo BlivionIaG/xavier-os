@@ -1,0 +1,159 @@
+diff -r a/src/allocator/GBM.cpp b/src/allocator/GBM.cpp
+--- a/src/allocator/GBM.cpp	2026-11-13 14:46:59.278092938 +0100
++++ b/src/allocator/GBM.cpp	2026-11-13 14:46:24.289778967 +0100
+@@ -6,6 +6,7 @@
+ #include "FormatUtils.hpp"
+ #include "Shared.hpp"
+ #include "ScanoutCopy.hpp"
++#include "ScopedEnv.hpp"
+ #include <xf86drm.h>
+ #include <gbm.h>
+ #include <unistd.h>
+@@ -367,7 +368,12 @@
+     return allocator;
+ }
+ 
+-Aquamarine::CGBMAllocator::CGBMAllocator(int fd_, Hyprutils::Memory::CWeakPointer<CBackend> backend_) : fd(fd_), backend(backend_), gbmDevice(gbm_create_device(fd_)) {
++static struct gbm_device* createGbmDeviceScoped(int fd) {
++    CScopedEnv scopedEnv; // AQ_SCOPE_GBM_BACKENDS_PATH: the vendor GBM backend is loaded here, children never see the variable
++    return gbm_create_device(fd);
++}
++
++Aquamarine::CGBMAllocator::CGBMAllocator(int fd_, Hyprutils::Memory::CWeakPointer<CBackend> backend_) : fd(fd_), backend(backend_), gbmDevice(createGbmDeviceScoped(fd_)) {
+     if (!gbmDevice) {
+         backend->log(AQ_LOG_ERROR, std::format("Couldn't open a GBM device at fd {}", fd_));
+         return;
+diff -r a/src/backend/drm/Renderer.cpp b/src/backend/drm/Renderer.cpp
+--- a/src/backend/drm/Renderer.cpp	2026-11-13 14:30:37.096728000 +0100
++++ b/src/backend/drm/Renderer.cpp	2026-11-13 14:44:10.382661232 +0100
+@@ -11,6 +11,7 @@
+ #include <aquamarine/allocator/GBM.hpp>
+ #include <hyprutils/os/FileDescriptor.hpp>
+ #include "ScanoutCopy.hpp"
++#include "ScopedEnv.hpp"
+ 
+ using namespace Aquamarine;
+ using namespace Hyprutils::Memory;
+@@ -572,6 +573,7 @@
+ }
+ 
+ SP<CDRMRenderer> CDRMRenderer::attempt(SP<CBackend> backend_, int drmFD) {
++    CScopedEnv scopedEnv; // AQ_SCOPE_*: vendor EGL/GBM environment only while we initialise EGL
+     SP<CDRMRenderer> renderer = SP<CDRMRenderer>(new CDRMRenderer());
+     renderer->drmFD           = drmFD;
+     renderer->backend         = backend_;
+@@ -614,6 +616,7 @@
+ }
+ 
+ SP<CDRMRenderer> CDRMRenderer::attempt(SP<CBackend> backend_, Hyprutils::Memory::CSharedPointer<CGBMAllocator> allocator_) {
++    CScopedEnv scopedEnv;
+     SP<CDRMRenderer> renderer = SP<CDRMRenderer>(new CDRMRenderer());
+     renderer->drmFD           = allocator_->drmFD();
+     renderer->backend         = backend_;
+diff -r a/src/include/ScopedEnv.hpp b/src/include/ScopedEnv.hpp
+--- a/src/include/ScopedEnv.hpp	1970-01-01 01:00:00.000000000 +0100
++++ b/src/include/ScopedEnv.hpp	2026-11-13 14:43:58.286041259 +0100
+@@ -0,0 +1,59 @@
++#pragma once
++
++#include <cstdlib>
++#include <string>
++#include <vector>
++
++namespace Aquamarine {
++    /*
++        xavier-gpu: libEGL (glvnd) and libgbm read their configuration from the environment when the
++        compositor first touches EGL/GBM. On Jetson that configuration points at NVIDIA's private EGL
++        vendor and GBM backend, which must NOT leak into the clients the compositor spawns (Xwayland's
++        glamor, Chromium, Mesa-EGL clients). AQ_SCOPE_<VAR>=<value> is applied with setenv() only while a
++        CScopedEnv lives around the EGL/GBM entry points and the previous value is restored afterwards.
++        With none of the AQ_SCOPE_* variables set this does nothing.
++
++            AQ_SCOPE_EGL_VENDOR_DIRS          -> __EGL_VENDOR_LIBRARY_DIRS
++            AQ_SCOPE_EGL_PLATFORM_DIRS        -> __EGL_EXTERNAL_PLATFORM_CONFIG_DIRS
++            AQ_SCOPE_GBM_BACKENDS_PATH        -> GBM_BACKENDS_PATH
++
++        (LD_LIBRARY_PATH cannot be scoped this way: the dynamic loader reads it once at process start.)
++    */
++    class CScopedEnv {
++      public:
++        CScopedEnv() {
++            apply("AQ_SCOPE_EGL_VENDOR_DIRS", "__EGL_VENDOR_LIBRARY_DIRS");
++            apply("AQ_SCOPE_EGL_PLATFORM_DIRS", "__EGL_EXTERNAL_PLATFORM_CONFIG_DIRS");
++            apply("AQ_SCOPE_GBM_BACKENDS_PATH", "GBM_BACKENDS_PATH");
++        }
++
++        ~CScopedEnv() {
++            for (auto it = saved.rbegin(); it != saved.rend(); ++it) {
++                if (it->had)
++                    setenv(it->name.c_str(), it->value.c_str(), 1);
++                else
++                    unsetenv(it->name.c_str());
++            }
++        }
++
++        CScopedEnv(const CScopedEnv&)            = delete;
++        CScopedEnv& operator=(const CScopedEnv&) = delete;
++
++      private:
++        struct SSaved {
++            std::string name, value;
++            bool        had = false;
++        };
++
++        void apply(const char* scopeVar, const char* target) {
++            const auto WANT = getenv(scopeVar);
++            if (!WANT || !*WANT)
++                return;
++            const auto OLD = getenv(target);
++            saved.push_back({.name = target, .value = OLD ? OLD : "", .had = !!OLD});
++            setenv(target, WANT, 1);
++        }
++
++        std::vector<SSaved> saved;
++    };
++};
+diff -r a/tests/ScanoutCopy.cpp b/tests/ScanoutCopy.cpp
+--- a/tests/ScanoutCopy.cpp	2026-11-13 14:30:37.094775000 +0100
++++ b/tests/ScanoutCopy.cpp	2026-11-13 14:44:21.462565390 +0100
+@@ -1,6 +1,7 @@
+ #include <drm_fourcc.h>
+ #include <string>
+ #include "ScanoutCopy.hpp"
++#include "ScopedEnv.hpp"
+ #include "shared.hpp"
+ 
+ using namespace Aquamarine;
+@@ -63,5 +64,32 @@
+     const std::vector<SDRMFormat> MESA = {{.drmFormat = DRM_FORMAT_XRGB8888, .modifiers = {DRM_FORMAT_MOD_LINEAR, I915_FORMAT_MOD_X_TILED, DRM_FORMAT_MOD_INVALID}}};
+     EXPECT(renderOnlyModifiers(MESA, DRM_FORMAT_XRGB8888).size(), 2U);
+ 
++    // scoped vendor environment: set inside the scope, restored (set or unset) afterwards, untouched without AQ_SCOPE_*
++    unsetenv("AQ_SCOPE_GBM_BACKENDS_PATH");
++    unsetenv("AQ_SCOPE_EGL_VENDOR_DIRS");
++    unsetenv("AQ_SCOPE_EGL_PLATFORM_DIRS");
++    unsetenv("GBM_BACKENDS_PATH");
++    setenv("__EGL_VENDOR_LIBRARY_DIRS", "/system/glvnd", 1);
++    {
++        CScopedEnv none;
++        EXPECT(getenv("GBM_BACKENDS_PATH") == nullptr, true);
++        EXPECT(std::string{getenv("__EGL_VENDOR_LIBRARY_DIRS")}, std::string{"/system/glvnd"});
++    }
++    setenv("AQ_SCOPE_GBM_BACKENDS_PATH", "/private/gbm", 1);
++    setenv("AQ_SCOPE_EGL_VENDOR_DIRS", "/private/egl_vendor.d", 1);
++    {
++        CScopedEnv scoped;
++        EXPECT(std::string{getenv("GBM_BACKENDS_PATH")}, std::string{"/private/gbm"});
++        EXPECT(std::string{getenv("__EGL_VENDOR_LIBRARY_DIRS")}, std::string{"/private/egl_vendor.d"});
++        EXPECT(getenv("__EGL_EXTERNAL_PLATFORM_CONFIG_DIRS") == nullptr, true);
++        {
++            CScopedEnv nested;
++            EXPECT(std::string{getenv("GBM_BACKENDS_PATH")}, std::string{"/private/gbm"});
++        }
++        EXPECT(std::string{getenv("GBM_BACKENDS_PATH")}, std::string{"/private/gbm"});
++    }
++    EXPECT(getenv("GBM_BACKENDS_PATH") == nullptr, true);
++    EXPECT(std::string{getenv("__EGL_VENDOR_LIBRARY_DIRS")}, std::string{"/system/glvnd"});
++
+     return ret;
+ }

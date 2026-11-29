@@ -1,0 +1,6 @@
+# Kernel command line for the omarchy entries (one logical line; '#' starts a
+# comment, also for L4TLauncher: never put one in the arguments).
+#   ${cbootargs}  NVIDIA's firmware arguments (mandatory)
+#   @ROOT@        replaced by ROOT from boot.conf
+# The rest mirrors NVIDIA's stock extlinux.conf on this board.
+${cbootargs} root=@ROOT@ rw rootwait rootfstype=ext4 console=ttyTCU0,115200n8 console=tty0 fbcon=map:0 net.ifnames=0 video=efifb:off

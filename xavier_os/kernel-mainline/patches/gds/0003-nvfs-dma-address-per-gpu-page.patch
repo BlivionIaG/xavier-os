@@ -1,0 +1,117 @@
+nvfs: derive the DMA address of every GPU page, not only chunk starts
+
+nvidia_p2p_dma_map_pages() returns one entry per *contiguous run* of GPU pages.
+On Tegra a pinned buffer (cuMemAllocHost) is physically contiguous, so a 1 MiB
+buffer yields entries == 1 while the page table has 16 64 KiB GPU pages. nvfs
+indexes hw_address[] by GPU page index, so every page after the first fails:
+
+  gpu_page_index :1 dma_mapping->entries :1
+  WARNING at nvfs-core.c:521 nvfs_get_dma
+  nvfs_map_next_gpu_segment: nvfs_get_dma failed for page=...
+  I/O error, dev nvme0n1, sector ... op 0x0:(READ)
+
+Map the page index back to its contiguous run (the run start's physical address
+is the page table entry where +GPU_PAGE_SIZE contiguity breaks) and offset into
+that chunk. When p2p already returns one entry per page the old indexing is kept.
+
+Signed-off-by: xavier-os <noreply@example.invalid>
+---
+--- a/src/nvfs-core.c
++++ b/src/nvfs-core.c
+@@ -455,6 +455,41 @@
+ }
+ 
+ /*
++ * DMA address of one GPU page.
++ *
++ * nvidia_p2p_dma_map_pages() collapses contiguous GPU pages into one chunk, so
++ * dma_mapping->entries may be smaller than page_table->entries. The chunk that
++ * holds page @gpu_page_index is the one covering its contiguous physical run;
++ * the page's address is the chunk base plus the offset inside the run.
++ */
++static dma_addr_t nvfs_gpu_dma_address(struct nvidia_p2p_dma_mapping *dma_mapping,
++				       struct nvidia_p2p_page_table *page_table,
++				       unsigned long gpu_page_index)
++{
++	unsigned int run = 0, i;
++	u64 run_start;
++
++	if (!dma_mapping || !page_table || gpu_page_index >= page_table->entries)
++		return 0;
++	if (page_table->page_size != GPU_PAGE_SIZE ||
++	    dma_mapping->entries == page_table->entries)
++		return dma_mapping->hw_address[gpu_page_index];
++
++	run_start = page_to_phys(page_table->pages[0]);
++	for (i = 1; i <= gpu_page_index; i++) {
++		u64 phys = page_to_phys(page_table->pages[i]);
++		if (phys != page_to_phys(page_table->pages[i - 1]) + GPU_PAGE_SIZE) {
++			run++;
++			run_start = phys;
++		}
++	}
++	if (run >= dma_mapping->entries)
++		return 0;
++	return dma_mapping->hw_address[run] +
++	       (page_to_phys(page_table->pages[gpu_page_index]) - run_start);
++}
++
++/*
+  * Get the DMA address. This function gets invoked for each 4k pages
+  * in the block I/O request
+  */
+@@ -515,15 +550,15 @@
+ 		  (unsigned long)pgoff);
+ 
+         // gpu page aligned, 64K
+-        if (unlikely(gpu_page_index >= dma_mapping->entries)) {
+-		pr_err("gpu_page_index :%lu dma_mapping->entries :%u\n",
+-				gpu_page_index, dma_mapping->entries);
++	dma_base_addr = nvfs_gpu_dma_address(dma_mapping, gpu_info->page_table,
++					     gpu_page_index);
++	if (unlikely(dma_base_addr == 0)) {
++		pr_err("gpu_page_index :%lu dma_mapping->entries :%u page_table->entries :%u\n",
++				gpu_page_index, dma_mapping->entries,
++				gpu_info->page_table->entries);
+ 		WARN_ON_ONCE(1);
+ 		goto exit;
+ 	}
+-        dma_base_addr = dma_mapping->hw_address[gpu_page_index];
+-	if (WARN_ON_ONCE(dma_base_addr == 0))
+-		goto exit;
+ 	// 4K page-level offset
+ 	// for 64K page we expect pgoff to be 0
+ 	if (WARN_ON_ONCE(pgoff > (GPU_PAGE_SIZE - PAGE_SIZE)))
+@@ -571,6 +606,7 @@
+ 		int gpu_iter_index = gpu_page_index;
+ 		size_t bytes_to_next_gpu_page = GPU_PAGE_SIZE - pgoff;
+ 		size_t sg_length = dma_length;
++		dma_addr_t next_addr;
+ 
+ 		while (dma_length > 0) {
+ 			if (dma_length > bytes_to_next_gpu_page) {
+@@ -580,19 +616,21 @@
+ 				bytes_to_next_gpu_page = GPU_PAGE_SIZE;
+ 
+ 				// If this is true, then sg->length isn't right
+-				if (gpu_iter_index >= dma_mapping->entries) {
++				next_addr = nvfs_gpu_dma_address(dma_mapping,
++						gpu_info->page_table, gpu_iter_index);
++				if (next_addr == 0) {
+ 					nvfs_err("Invalid sg->length %ld set as it is beyond the DMA address range\n",
+ 							sg_length);
+ 					goto exit;
+ 				}
+ 
+-				if (start_addr != dma_mapping->hw_address[gpu_iter_index]) {
++				if (start_addr != next_addr) {
+ 					nvfs_err("DMA Address range are not contiguous for the give sg->length. sg->length %ld "
+ 						"gpu_iter_index %ld dma_length %ld start_addr %ld next_addr %ld "
+ 						"n_dma_chunks %d\n",
+ 						(unsigned long)sg_length, (unsigned long)gpu_iter_index,
+ 						(unsigned long)dma_length, (unsigned long)start_addr,
+-						(unsigned long)dma_mapping->hw_address[gpu_iter_index],
++						(unsigned long)next_addr,
+ 						n_dma_chunks);
+ 					goto exit;
+ 				}

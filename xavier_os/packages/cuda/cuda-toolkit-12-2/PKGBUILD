@@ -1,0 +1,232 @@
+# Maintainer: xavier_os <local>
+#
+# CUDA Toolkit 12.2.2 for Jetson AGX Xavier (sm_72), repacked from NVIDIA's ubuntu2004/arm64 CUDA
+# repo debs (the same set the board's apt installed, docs/research/cuda-122-install-20261111.md;
+# ADR docs/decisions/0004-cuda-12.2-via-compat.md). Sources are fetched into SRCDEST first and pinned
+# by the sha256 from NVIDIA's apt `Packages` index; building needs no network and runs no maintainer scripts.
+# Everything stays under NVIDIA's absolute prefix /usr/local/cuda-12.2 (RPATH/pkg-config/nvcc.profile
+# stay valid and the path matches the stock-Ubuntu install, so bind mounts and scripts are portable).
+#
+# Split (no single 3 GB package):
+#   cuda-runtime-12-2      cudart, nvtx, nvrtc, nvjitlink, cudla, ld.so.conf.d, profile.d, cuda-12.2-env
+#   cuda-cublas-12-2       libcublas + libcublasLt                  (largest runtime lib, ~0.6 GB)
+#   cuda-math-libs-12-2    cufft, curand, cusolver, cusparse, npp
+#   cuda-nvcc-12-2         nvcc, nvvm, crt, cuobjdump/nvdisasm/cuxxfilt/nvprune (+ glibc>=2.41 header fix; needs gcc12)
+#   cuda-dev-12-2          cudart-dev (headers + libcudart_static.a/libcudadevrt.a), cccl, driver/nvml/nvrtc/nvjitlink dev
+#   cuda-cublas-dev-12-2   cublas headers + static libs
+#   cuda-math-libs-dev-12-2 cufft/curand/cusolver/cusparse/npp headers + static libs
+#   cuda-tools-12-2        cupti, cuda-gdb, compute-sanitizer
+#   cuda-toolkit-12-2      meta (everything above + cuda-compat-12-2)
+# Not shipped: nsight-compute/systems, gds-tools/libcufile (GPUDirect Storage, no use on Tegra),
+# documentation, visual-tools. cuda-compat-12-2 is its own PKGBUILD (../cuda-compat-12-2).
+pkgbase=cuda-toolkit-12-2
+pkgname=(cuda-runtime-12-2 cuda-cublas-12-2 cuda-math-libs-12-2 cuda-nvcc-12-2 cuda-dev-12-2
+         cuda-cublas-dev-12-2 cuda-math-libs-dev-12-2 cuda-tools-12-2 cuda-toolkit-12-2)
+pkgver=12.2.2
+pkgrel=1
+arch=(aarch64)
+url='https://developer.nvidia.com/cuda-12-2-2-download-archive'
+license=(LicenseRef-NVIDIA-CUDA)
+makedepends=(libarchive xz)
+options=(!strip !debug !lto !emptydirs staticlibs)
+
+_runtime=(cuda-toolkit-12-2-config-common_12.2.140-1_all.deb cuda-cudart-12-2_12.2.140-1_arm64.deb cuda-nvtx-12-2_12.2.140-1_arm64.deb cuda-nvrtc-12-2_12.2.140-1_arm64.deb libnvjitlink-12-2_12.2.140-1_arm64.deb libcudla-12-2_12.2.140-1_arm64.deb)
+_cublas=(libcublas-12-2_12.2.5.6-1_arm64.deb)
+_math=(libcufft-12-2_11.0.8.103-1_arm64.deb libcurand-12-2_10.3.3.141-1_arm64.deb libcusolver-12-2_11.5.2.141-1_arm64.deb libcusparse-12-2_12.1.2.141-1_arm64.deb libnpp-12-2_12.2.1.4-1_arm64.deb)
+_nvcc=(cuda-nvcc-12-2_12.2.140-1_arm64.deb cuda-nvvm-12-2_12.2.140-1_arm64.deb cuda-crt-12-2_12.2.140-1_arm64.deb cuda-cuobjdump-12-2_12.2.140-1_arm64.deb cuda-cuxxfilt-12-2_12.2.140-1_arm64.deb cuda-nvdisasm-12-2_12.2.140-1_arm64.deb cuda-nvprune-12-2_12.2.140-1_arm64.deb)
+_dev=(cuda-cudart-dev-12-2_12.2.140-1_arm64.deb cuda-cccl-12-2_12.2.140-1_arm64.deb cuda-driver-dev-12-2_12.2.140-1_arm64.deb cuda-nvml-dev-12-2_12.2.140-1_arm64.deb cuda-profiler-api-12-2_12.2.140-1_arm64.deb cuda-nvrtc-dev-12-2_12.2.140-1_arm64.deb libnvjitlink-dev-12-2_12.2.140-1_arm64.deb libcudla-dev-12-2_12.2.140-1_arm64.deb)
+_cublas_dev=(libcublas-dev-12-2_12.2.5.6-1_arm64.deb)
+_math_dev=(libcufft-dev-12-2_11.0.8.103-1_arm64.deb libcurand-dev-12-2_10.3.3.141-1_arm64.deb libcusolver-dev-12-2_11.5.2.141-1_arm64.deb libcusparse-dev-12-2_12.1.2.141-1_arm64.deb libnpp-dev-12-2_12.2.1.4-1_arm64.deb)
+_tools=(cuda-cupti-12-2_12.2.142-1_arm64.deb cuda-cupti-dev-12-2_12.2.142-1_arm64.deb cuda-gdb-12-2_12.2.140-1_arm64.deb cuda-sanitizer-12-2_12.2.140-1_arm64.deb)
+
+source=(
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2004/arm64/cuda-toolkit-12-2-config-common_12.2.140-1_all.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2004/arm64/cuda-cudart-12-2_12.2.140-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2004/arm64/cuda-nvtx-12-2_12.2.140-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2004/arm64/cuda-nvrtc-12-2_12.2.140-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2004/arm64/libnvjitlink-12-2_12.2.140-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2004/arm64/libcudla-12-2_12.2.140-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2004/arm64/libcublas-12-2_12.2.5.6-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2004/arm64/libcufft-12-2_11.0.8.103-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2004/arm64/libcurand-12-2_10.3.3.141-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2004/arm64/libcusolver-12-2_11.5.2.141-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2004/arm64/libcusparse-12-2_12.1.2.141-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2004/arm64/libnpp-12-2_12.2.1.4-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2004/arm64/cuda-nvcc-12-2_12.2.140-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2004/arm64/cuda-nvvm-12-2_12.2.140-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2004/arm64/cuda-crt-12-2_12.2.140-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2004/arm64/cuda-cuobjdump-12-2_12.2.140-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2004/arm64/cuda-cuxxfilt-12-2_12.2.140-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2004/arm64/cuda-nvdisasm-12-2_12.2.140-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2004/arm64/cuda-nvprune-12-2_12.2.140-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2004/arm64/cuda-cudart-dev-12-2_12.2.140-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2004/arm64/cuda-cccl-12-2_12.2.140-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2004/arm64/cuda-driver-dev-12-2_12.2.140-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2004/arm64/cuda-nvml-dev-12-2_12.2.140-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2004/arm64/cuda-profiler-api-12-2_12.2.140-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2004/arm64/cuda-nvrtc-dev-12-2_12.2.140-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2004/arm64/libnvjitlink-dev-12-2_12.2.140-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2004/arm64/libcudla-dev-12-2_12.2.140-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2004/arm64/libcublas-dev-12-2_12.2.5.6-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2004/arm64/libcufft-dev-12-2_11.0.8.103-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2004/arm64/libcurand-dev-12-2_10.3.3.141-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2004/arm64/libcusolver-dev-12-2_11.5.2.141-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2004/arm64/libcusparse-dev-12-2_12.1.2.141-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2004/arm64/libnpp-dev-12-2_12.2.1.4-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2004/arm64/cuda-cupti-12-2_12.2.142-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2004/arm64/cuda-cupti-dev-12-2_12.2.142-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2004/arm64/cuda-gdb-12-2_12.2.140-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2004/arm64/cuda-sanitizer-12-2_12.2.140-1_arm64.deb"
+  cuda-12.2.sh cuda-12.2-nvcc.sh cuda-12.2.conf cuda-12.2-env)
+sha256sums=(
+  'ae2cadc4965e29a43549f9de84082552ed4a0de086d3d4f5e95c282e1d8b7a1e'  # cuda-toolkit-12-2-config-common
+  '0cba9c9dcc1609ecb31ff19a047cb123d933d8dcfa884ce917489ce8477f6b9c'  # cuda-cudart-12-2
+  '952a32b33ed69d5e092c35aca723aa338848d2e1487487fd1c3d139f7eaa3225'  # cuda-nvtx-12-2
+  '2d042e7b97d1021bdf78f1c60142423b7b393e923df175f9225c4e07431b81d9'  # cuda-nvrtc-12-2
+  'd9107bb06543102c34a9fc2c6d4728d22b238bc941bde14180e3524766863f6b'  # libnvjitlink-12-2
+  '374e14611403d1febf93030aee2ffaa82c5324a1b02491e338f107fff1cc939a'  # libcudla-12-2
+  '79bed879792bd3ac97b2e52190dc9d01c7a0c1d614c02cdc5caf85aa3bf93ae3'  # libcublas-12-2
+  '3faf8ff0bb840cf2456c97d436767053464a070dfcf95019e81940a417ca47b2'  # libcufft-12-2
+  '7427fc4647b77608bd03217da0f3f61caf09917b36afc5b3c1abd05f8d90b5a9'  # libcurand-12-2
+  '45bda6f026dbfdb2a66c1c86722d8a38849d972cf957eee7e29a0f12c5c549b1'  # libcusolver-12-2
+  '5e51cd204f3c77d1d3517ce9c13943b35ba204dc59232aa0dba3fcc3f4373352'  # libcusparse-12-2
+  '39095a109f1c922b95e3bed73d94bd3c79c9284d45c31132ad4268699537029c'  # libnpp-12-2
+  '7f5c8b60b706c72123f2bfe7c54d0b3e53a0f932ecd48808b1c1e4bcf9faebd1'  # cuda-nvcc-12-2
+  '4bca138e6951350cdfa0c1ee2f21271117ff11214080e363a6d921685e556f77'  # cuda-nvvm-12-2
+  'a88300fffae62b2cd7bd81356127e30da97b0ff3d969899ea2167d3e4adb6363'  # cuda-crt-12-2
+  '15c89999290f829e36a8bc4a937a8bb05ad9cca8ada97a70a2a2d0f6a1a578e1'  # cuda-cuobjdump-12-2
+  '9fe987908de30cd810cf70d11335d30b037126d84049ab4b72c04e6fe0d8f574'  # cuda-cuxxfilt-12-2
+  '56f7b38927667415bb0690ad5262574e1ea49e9c6a30bebe4d42a06f3a24ccce'  # cuda-nvdisasm-12-2
+  '415f7e1bebd3bc942e6d2977d10390224e914901abb2e6df5ab84055e6063777'  # cuda-nvprune-12-2
+  '99d22106d7ce61d50ae8264194aa72cf82a0650162bf9d96f182fc2e39c3c6df'  # cuda-cudart-dev-12-2
+  '3dc488fb7d2ca1f181403a649c693ce61b2b89abf0d4169d96a57c3c9c57fa14'  # cuda-cccl-12-2
+  '90c36e2dd5e68d2699bf4a80cbac2590a471f1bf78cf13efa3d9aba8d79e836d'  # cuda-driver-dev-12-2
+  '1394744d6221d25ae196f5f03b1151abde8738f0cb175e0e4bff7fd792991d58'  # cuda-nvml-dev-12-2
+  '706e4e08bef211031bc85846bee6c65c253f52de6ffc436dbcbb6e76b363b5e8'  # cuda-profiler-api-12-2
+  '3cce57ef79217e1b623583374a038696c82dc401b20eee57eaf4acae5a6c7f3d'  # cuda-nvrtc-dev-12-2
+  '612bbe811d7b9b34606a2065000613419c9023c7f88a308b4d5f18aafec04d0e'  # libnvjitlink-dev-12-2
+  '082e08be4270b70c52d239cc62cde05c88cdd0444b50c3db72f5f536513f0965'  # libcudla-dev-12-2
+  'ef275d91bd61eb530d0bfb838eb9c5a414653a0b1d2ee27c1edd8f14992ffc27'  # libcublas-dev-12-2
+  'e0d05faa03605daf76f48d071614e5786abb96c8528bfa1e4dc2a80182d054c2'  # libcufft-dev-12-2
+  '2b52592a3848a00f606e848ff2a1301720261b8e35ab8aba197945876cc0692f'  # libcurand-dev-12-2
+  'cd9dd5649e4d5548422c05ca72215521f2fbc75dbf9e1b7e20857ff01539e603'  # libcusolver-dev-12-2
+  'adc801221d3b98c8ace3885c14427bb9ca595fa80a619ae2d5de1d7dd218e70e'  # libcusparse-dev-12-2
+  'fa3687f90befa4d5e03b05bbcac83a60c90d253a8db9bd6b5df0b679319f1aee'  # libnpp-dev-12-2
+  'f469a92c18372e8b575d3232658185e6ff741ef6a6637d6ea85e27d3870b4c6d'  # cuda-cupti-12-2
+  'b4e9bfcb169c9d729f708237441d00544621dac93a6776eb8128ed42d282ca38'  # cuda-cupti-dev-12-2
+  '1093ff25ae23088d2d7ad20157ad5c4ee11e454e62f51488f6110ae688510b08'  # cuda-gdb-12-2
+  '52501756b2f9f94777dcc291538b2f56b384d86cf07211ae3d0684ff61472069'  # cuda-sanitizer-12-2
+  '3771a586e937a658a2a23ae50af1db1f889ed46e8f56cbf145f5b975666cb6ea'  # cuda-12.2.sh
+  '0e010873e2301dea748977e445419f64a8e236f2702e77503b41150054df18b4'  # cuda-12.2-nvcc.sh
+  'b18ae3b30c5e89317769f10552cca69b2f13ef83e535c761a0d35db060065dd4'  # cuda-12.2.conf
+  '50c1a415cf0f067dc5c802c13254892a59b26e157f14f6356afca719fba00ce1'  # cuda-12.2-env
+)
+noextract=("${source[@]##*/}")
+
+_P=usr/local/cuda-12.2
+
+# extract debs ($@: file names) into $pkgdir; docs and the cross-package `include`/`lib64` symlinks excluded
+# (cuda-runtime / cuda-dev create them once, otherwise pacman reports file conflicts).
+_extract() {
+  local d
+  for d in "$@"; do
+    bsdtar -xOf "$srcdir/$d" 'data.tar.*' |
+      bsdtar -xpf - --no-same-owner -C "$pkgdir" \
+        --exclude '*/usr/share/doc*' --exclude '*/cuda-12.2/lib64' --exclude '*/cuda-12.2/include'
+  done
+}
+_license() {
+  bsdtar -xOf "$srcdir/cuda-toolkit-12-2-config-common_12.2.140-1_all.deb" 'data.tar.*' |
+    bsdtar -xOf - ./usr/share/doc/cuda-toolkit-12-2-config-common/copyright |
+    install -Dm644 /dev/stdin "$pkgdir/usr/share/licenses/$pkgname/copyright"
+}
+
+package_cuda-runtime-12-2() {
+  pkgdesc='CUDA 12.2 runtime libraries (cudart, nvrtc, nvtx, nvjitlink, cudla) for Jetson, with compat env'
+  depends=(l4t-jetson-cuda-runtime cuda-compat-12-2 glibc gcc-libs)
+  _extract "${_runtime[@]}"
+  ln -s targets/aarch64-linux/lib "$pkgdir/$_P/lib64"
+  install -Dm644 "$srcdir/cuda-12.2.conf" "$pkgdir/etc/ld.so.conf.d/cuda-12-2.conf"
+  install -Dm644 "$srcdir/cuda-12.2.sh"   "$pkgdir/etc/profile.d/cuda-12.2.sh"
+  install -Dm755 "$srcdir/cuda-12.2-env"  "$pkgdir/usr/local/bin/cuda-12.2-env"
+  _license
+}
+
+package_cuda-cublas-12-2() {
+  pkgdesc='CUDA 12.2 cuBLAS / cuBLASLt runtime'
+  depends=(cuda-runtime-12-2)
+  _extract "${_cublas[@]}"
+  _license
+}
+
+package_cuda-math-libs-12-2() {
+  pkgdesc='CUDA 12.2 cuFFT, cuRAND, cuSOLVER, cuSPARSE, NPP runtimes'
+  depends=(cuda-runtime-12-2 cuda-cublas-12-2)
+  _extract "${_math[@]}"
+  _license
+}
+
+package_cuda-nvcc-12-2() {
+  pkgdesc='CUDA 12.2 nvcc compiler, NVVM and binary utilities (host compiler: gcc12)'
+  depends=(cuda-dev-12-2 cuda-runtime-12-2 gcc12)
+  _extract "${_nvcc[@]}"
+  # glibc >= 2.41 declares sinpi/cospi/rsqrt (+f) with noexcept; CUDA <= 12.6 does not -> "exception
+  # specification is incompatible". Same fix as Arch's own cuda package.
+  sed -i -E '/__device_builtin__ +(double|float) +(rsqrt|rsqrtf|sinpi|sinpif|cospi|cospif)\((double|float) x\);/ s/\);/) noexcept (true);/' \
+    "$pkgdir/$_P/targets/aarch64-linux/include/crt/math_functions.h"
+  # glibc >= 2.38 on aarch64: <bits/math-vector.h> typedefs ACLE builtin types (__Float32x4_t, __SVFloat32_t, ...) that
+  # nvcc 12.2's EDG front end does not know, even when it emulates gcc 12 ("identifier __Float32x4_t is undefined").
+  # Measured on ALARM glibc 2.43. The header only adds optional libmvec SIMD declarations, so nvcc gets a shim
+  # that keeps just the empty-stub include; nvcc.profile puts the shim dir first in the include path (nvcc passes
+  # it to the host compiler as well, which therefore also skips the libmvec declarations; harmless).
+  local _sh="$_P/targets/aarch64-linux/include/xavier-shim"
+  install -Dm644 /dev/stdin "$pkgdir/$_sh/bits/math-vector.h" <<'EOS'
+/* xavier_os: replaces glibc's bits/math-vector.h for nvcc only (see cuda-toolkit-12-2/PKGBUILD) */
+#ifndef _MATH_H
+# error "Never include <bits/math-vector.h> directly; include <math.h> instead."
+#endif
+#include <bits/libm-simd-decl-stubs.h>
+EOS
+  sed -i 's|^INCLUDES        +=  "-I$(TOP)/$(_TARGET_DIR_)/include" |INCLUDES        +=  "-I$(TOP)/$(_TARGET_DIR_)/include/xavier-shim" "-I$(TOP)/$(_TARGET_DIR_)/include" |' \
+    "$pkgdir/$_P/bin/nvcc.profile"
+  grep -q xavier-shim "$pkgdir/$_P/bin/nvcc.profile"
+  install -Dm644 "$srcdir/cuda-12.2-nvcc.sh" "$pkgdir/etc/profile.d/cuda-12.2-nvcc.sh"
+  _license
+}
+
+package_cuda-dev-12-2() {
+  pkgdesc='CUDA 12.2 core headers and static libs (cudart-dev, cccl, driver/nvml/nvrtc/nvjitlink/cudla dev)'
+  depends=(cuda-runtime-12-2)
+  _extract "${_dev[@]}"
+  ln -s targets/aarch64-linux/include "$pkgdir/$_P/include"
+  _license
+}
+
+package_cuda-cublas-dev-12-2() {
+  pkgdesc='CUDA 12.2 cuBLAS headers and static libraries'
+  depends=(cuda-dev-12-2 cuda-cublas-12-2)
+  _extract "${_cublas_dev[@]}"
+  _license
+}
+
+package_cuda-math-libs-dev-12-2() {
+  pkgdesc='CUDA 12.2 cuFFT/cuRAND/cuSOLVER/cuSPARSE/NPP headers and static libraries'
+  depends=(cuda-dev-12-2 cuda-math-libs-12-2)
+  _extract "${_math_dev[@]}"
+  _license
+}
+
+package_cuda-tools-12-2() {
+  pkgdesc='CUDA 12.2 CUPTI, cuda-gdb, compute-sanitizer'
+  depends=(cuda-runtime-12-2)
+  _extract "${_tools[@]}"
+  _license
+}
+
+package_cuda-toolkit-12-2() {
+  pkgdesc='Meta: CUDA Toolkit 12.2.2 (sm_72 Jetson AGX Xavier) with cuda-compat-12-2 and gcc12 host compiler'
+  depends=(cuda-runtime-12-2 cuda-cublas-12-2 cuda-math-libs-12-2 cuda-nvcc-12-2 cuda-dev-12-2
+           cuda-cublas-dev-12-2 cuda-math-libs-dev-12-2 cuda-tools-12-2 cuda-compat-12-2)
+  provides=("cuda=$pkgver")
+  _license
+}

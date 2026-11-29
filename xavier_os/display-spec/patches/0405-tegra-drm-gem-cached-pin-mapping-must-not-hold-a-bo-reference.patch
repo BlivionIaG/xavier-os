@@ -1,0 +1,62 @@
+From: Xavier OS <noreply@invalid>
+Subject: [PATCH] tegra-drm: gem: a cached pin mapping must not hold a reference on its buffer object (CMA leak on every new scanout buffer)
+
+Symptom (ReplayTests bisect on a clean L4 boot, docs/research/benchmarks/validation/20261112-cma-exhaustion-evidence.txt, numbers from
+Main): CmaFree 444 MiB; every modeset that makes Hyprland allocate a NEW swapchain burns CMA for good (1080p -> 4K30: -96 MiB = 3 x 32 MiB,
+4K60 -> 1080p -24, 1080p -> 720p -11, 720p -> 1080p -24); a modeset to a size whose buffers already exist (4K30 -> 4K60), dpms off/on,
+`hyprctl reload`, 10 x grim: 0; an sddm restart (all DRM fds closed, dma-bufs gone) frees nothing; ~4 round trips exhaust cma=512M and the TV
+falls back to 1152x864 until a reboot. Only 6 framebuffers stay registered, so the memory is not behind a framebuffer.
+
+Cause (read in the exact R36.5 OOT tree used for L4; the mainline 6.18.63 / 7.3.4 gem.c do not have it):
+
+  gem.c (OOT)       tegra_bo_pin():    map->bo = host1x_bo_get(bo);     /* mainline: map->bo = bo; */
+                    tegra_bo_unpin():  host1x_bo_put(map->bo);          /* mainline: none          */
+  plane.c           tegra_dc_pin():    host1x_bo_pin(dc->dev, &bo->base, DMA_TO_DEVICE, &dc->client.cache)
+  host1x/bus.c      host1x_bo_pin():   a mapping pinned with a cache is added to cache->mappings with an extra kref and STAYS there
+                                       after the last plane-state unpin (it is reused when the same buffer is flipped again)
+  gem.c             tegra_bo_free_object() is what purges the cached mappings of a buffer ("remove all mappings of this buffer
+                    object from any caches") - but it only runs when the GEM refcount reaches zero.
+
+With the OOT's extra reference every buffer that was ever scanned out (primary/overlay/cursor/fbdev) is kept alive by its own cached
+mapping: the GEM refcount never reaches zero, tegra_bo_free_object() never runs, dma_free_wc() is never called, and the contiguous CMA
+chunk is leaked until the module is reloaded. Reusing a swapchain (same buffers, mapping found in the cache) costs nothing, a new
+swapchain costs its full size: exactly the measured pattern. The error path of tegra_bo_pin() leaked a reference too (no put).
+
+Fix: the mainline semantics. A mapping holds no reference on the buffer object; users that need the object to stay alive take their own
+reference, and all of them do (checked in the OOT tree: host1x/job.c host1x_bo_get() on every gather and reloc target before
+host1x_bo_pin(); drm/tegra/uapi.c and submit.c keep a host1x_bo_get() reference in their own mapping structures). host1x/context.c pins
+with its own callers' references [INFERENCE: not traced further].
+
+NOT compiled, NOT booted: dry-run applied to the OOT drivers/gpu/drm/tegra/gem.c. The userspace reproducer
+xavier_os/display-spec/tests/cma_leak_repro.c (needs the board, burns CMA) is the test: CmaFree drift per round trip must be 0.
+Applies to nvidia-oot (series subdir `nvidia-oot`, -p1). Expected to be fixed by this patch: DISP-32 (cma leak guard).
+
+---
+--- a/drivers/gpu/drm/tegra/gem.c
++++ b/drivers/gpu/drm/tegra/gem.c
+@@ -74,7 +74,15 @@
+ 		return ERR_PTR(-ENOMEM);
+ 
+ 	kref_init(&map->ref);
+-	map->bo = host1x_bo_get(bo);
++	/*
++	 * No reference on the buffer object here: a mapping that the display
++	 * controller keeps in its host1x_bo_cache (tegra_dc_pin()) would pin the
++	 * GEM object for ever, tegra_bo_free_object() - which is what purges
++	 * cached mappings - would never run and the dma_alloc_wc() memory (CMA)
++	 * would never be freed. Users that need the object to stay alive (jobs,
++	 * uapi/submit mappings) take their own reference.
++	 */
++	map->bo = bo;
+ 	map->direction = direction;
+ 	map->dev = dev;
+ 
+@@ -174,7 +182,7 @@
+ 		kfree(map->sgt);
+ 	}
+ 
+-	host1x_bo_put(map->bo);
++	/* no host1x_bo_put(): the mapping holds no reference on the buffer object (see tegra_bo_pin()) */
+ 	kfree(map);
+ }
+ 

@@ -1,0 +1,4 @@
+# Controller tooling of the Arch layer (pip install -r requirements.txt in a venv). Same ansible-core pin as ../../ansible/requirements.yml / setup.sh.
+# The roles use ansible.builtin only: no collections to install. ansible-core 2.19 supports Python <= 3.13 on the controller (3.14 works with a warning).
+ansible-core==2.19.11
+ansible-lint==26.11.0

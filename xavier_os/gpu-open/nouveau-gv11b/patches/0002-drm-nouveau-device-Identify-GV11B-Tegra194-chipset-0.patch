@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xavier_os gpu-open <gpu-open@xavier.invalid>
+Date: Wed, 11 Nov 2026 22:32:21 +0100
+Subject: [PATCH 2/3] drm/nouveau/device: Identify GV11B (Tegra194, chipset
+ 0x15b)
+
+PMC_BOOT_0 of the Volta iGPU in Tegra194 (Jetson AGX Xavier) carries
+chipset 0x15b (nvgpu: NVGPU_GPUID_GV11B). nouveau has no entry for it,
+so binding stops at "unknown chipset" even once the Tegra platform driver
+matches "nvidia,gv11b" (next patch). The family is Volta: map the 0x15x
+chipset range to the GV100 card type, which NVIF reports as
+NV_DEVICE_INFO_V0_VOLTA.
+
+Add nv15b_chipset "GV11B" with only the subdevs that need nothing
+GV11B-specific to be constructed and that raise no interrupts on their
+own: fuse, imem (gk20a, IOMMU/DMA-API backed, no VRAM), timer and top.
+Everything that touches GV11B-specific state is left out on purpose and
+listed in a comment (mc, privring, bus, ltc, fb, mmu, fault, bar, acr,
+pmu, ce, fifo, gr). The existing GP10B/GV100 implementations cannot just
+be aliased: see the gap analysis in
+xavier_os/gpu-open/nouveau-gv11b/analysis/ (e.g. gp10b_ltc_init() writes
+registers nvgpu never touches on GV11B, gv100 fault/CE need a BAR2 VM
+that gm20b_bar does not have, Tegra apertures are not programmed).
+
+Because the table is incomplete, the chipset is refused with a clear
+message and -ENODEV unless nouveau.config=NvEnableUnsupportedChipsets=1
+is given (the long-standing option name used for GA100 until it was
+formally supported). A bound GV11B stays inert: without an MMU subdev
+nouveau_drm_device_new() fails with "No supported MMU class".
+
+Verification: arm64 cross build of nouveau.ko against Linux 6.18.63 and
+7.3.4 (xavier_os/gpu-open/nouveau-gv11b/STATUS.md). Not run on hardware.
+Status: unsubmitted. No Signed-off-by is carried here; the author who
+submits this upstream adds their own DCO sign-off.
+---
+ .../gpu/drm/nouveau/nvkm/engine/device/base.c | 39 ++++++++++++++++++-
+ 1 file changed, 38 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/device/base.c b/drivers/gpu/drm/nouveau/nvkm/engine/device/base.c
+index 5b7dfbe..17b6516 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/device/base.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/device/base.c
+@@ -2333,6 +2333,32 @@ nv140_chipset = {
+ 	.sec2     = { 0x00000001, gp108_sec2_new },
+ };
+ 
++/*
++ * GV11B: the Volta iGPU of Tegra194 (Jetson AGX Xavier), chipset 0x15b.
++ *
++ * Identification only. The subdevs below are the ones that need nothing
++ * GV11B-specific to be constructed and are quiet on their own (no interrupt
++ * source is enabled, no engine is started); everything that touches
++ * GV11B-specific state is deliberately absent until it exists: mc, privring,
++ * bus, ltc, fb, mmu, fault, bar, acr, pmu, ce, fifo, gr. Without an MMU
++ * nouveau_drm refuses to finish probing ("No supported MMU class"), so a
++ * bound GV11B stays inert, and by default it is not bound at all, see the
++ * 0x15b case in nvkm_device_ctor().
++ *
++ * Firmware the finished port will load unmodified from nvidia/gv11b/ (the
++ * file names are those of nvidia-l4t-firmware 35.6.5): acr_ucode_prod.bin,
++ * acr_ucode_dbg.bin, fecs.bin, fecs_sig.bin, gpccs.bin, gpccs_sig.bin and
++ * the netlist NETA_img.bin..NETD_img.bin.
++ */
++static const struct nvkm_device_chip
++nv15b_chipset = {
++	.name = "GV11B",
++	.fuse     = { 0x00000001, gm107_fuse_new },
++	.imem     = { 0x00000001, gk20a_instmem_new },
++	.timer    = { 0x00000001, gk20a_timer_new },
++	.top      = { 0x00000001, gk104_top_new },
++};
++
+ static const struct nvkm_device_chip
+ nv162_chipset = {
+ 	.name = "TU102",
+@@ -3239,7 +3265,8 @@ nvkm_device_ctor(const struct nvkm_device_func *func,
+ 		case 0x110:
+ 		case 0x120: device->card_type = GM100; break;
+ 		case 0x130: device->card_type = GP100; break;
+-		case 0x140: device->card_type = GV100; break;
++		case 0x140:
++		case 0x150: device->card_type = GV100; break;
+ 		case 0x160: device->card_type = TU100; break;
+ 		case 0x170: device->card_type = GA100; break;
+ 		case 0x180: device->card_type = GH100; break;
+@@ -3338,6 +3365,16 @@ nvkm_device_ctor(const struct nvkm_device_func *func,
+ 	case 0x138: device->chip = &nv138_chipset; break;
+ 	case 0x13b: device->chip = &nv13b_chipset; break;
+ 	case 0x140: device->chip = &nv140_chipset; break;
++	case 0x15b:
++		if (!nvkm_boolopt(device->cfgopt, "NvEnableUnsupportedChipsets", false)) {
++			nvdev_error(device,
++				    "NVIDIA GV11B (%08x): support is incomplete (chipset identification only, no engines); not binding. Set nouveau.config=NvEnableUnsupportedChipsets=1 for bring-up\n",
++				    boot0);
++			ret = -ENODEV;
++			goto done;
++		}
++		device->chip = &nv15b_chipset;
++		break;
+ 	case 0x162: device->chip = &nv162_chipset; break;
+ 	case 0x164: device->chip = &nv164_chipset; break;
+ 	case 0x166: device->chip = &nv166_chipset; break;

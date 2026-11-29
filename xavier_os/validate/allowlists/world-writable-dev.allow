@@ -1,0 +1,8 @@
+# world-writable-dev.allow - device nodes SEC-07 may find with o+w. Columns (TAB): profiles  class  ERE  reason
+#   class ok   = expected and harmless: not reported
+#   class risk = accepted for now but a real exposure: reported as WARN (report 12 6.1 plans group-restricted GPU nodes)
+# Anything not listed is an unknown world-writable node: reported as WARN.
+all	ok	^/dev/(null|zero|full|random|urandom|tty|ptmx|fuse|net/tun)$	standard pseudo devices
+all	ok	^/dev/dri/renderD[0-9]+$	DRM render nodes are 0666 by udev default (post-e2 snapshot: crw-rw-rw- render)
+all	ok	^/dev/(kvm|vfio/vfio)$	0666 by the standard udev rules of the distro; access is gated by the driver (first board run, 2026-11-12)
+all	risk	^/dev/(nvmap|nvhost-.*|nvsciipc|nvgpu/.*|tegra.*|dma_heap/.*)$	L4T udev rules open the GPU/NVIDIA nodes to everyone; to be group-restricted (report 12 6.1, report 13)

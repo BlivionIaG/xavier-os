@@ -1,0 +1,107 @@
+---
+- name: Script directory on the target
+  ansible.builtin.file:
+    path: "{{ xavier_lib_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Label tool (apply_extlinux_label.sh), kept for manual use
+  ansible.builtin.copy:
+    src: "{{ xavier_os_dir }}/scripts/usb/apply_extlinux_label.sh"
+    dest: "{{ xavier_lib_dir }}/apply_extlinux_label.sh"
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Kernel artifact staging
+  ansible.builtin.include_tasks: kernels.yml
+  loop: "{{ xavier_boot_kernels }}"
+  loop_control:
+    loop_var: xavier_boot_kernel
+    label: "{{ xavier_boot_kernel.krel }}"
+
+# ---- extlinux labels ------------------------------------------------------------------------------------------------------------------
+- name: The extlinux.conf is present
+  ansible.builtin.stat:
+    path: "{{ xavier_boot_extlinux }}"
+  register: xavier_boot_ext
+
+- name: Kernel image and DTB of each label exist
+  ansible.builtin.stat:
+    path: "{{ item.0.kdir | default(xavier_boot_kdir) }}/{{ item.1 }}"
+  loop: "{{ xavier_boot_labels | product(['Image-' ~ xavier_boot_krel, 'tegra194-p2972-0000.dtb']) | list }}"
+  loop_control:
+    label: "{{ item.0.target }}: {{ item.1 }}"
+  register: xavier_boot_kstat
+
+- name: Refuse labels whose kernel files are missing
+  ansible.builtin.assert:
+    that: item.stat.exists
+    fail_msg: "{{ item.item.1 }} missing below {{ item.item.0.kdir | default(xavier_boot_kdir) }}: stage the kernel (xavier_boot_kernels) first"
+    quiet: true
+  loop: "{{ xavier_boot_kstat.results }}"
+  loop_control:
+    label: "{{ item.item.0.target }}: {{ item.item.1 }}"
+  when: xavier_boot_require_kernel_files and not ansible_check_mode
+
+- name: Scratch directory for a dry run of the label tool
+  ansible.builtin.tempfile:
+    state: directory
+    suffix: xavier-boot
+  register: xavier_boot_tmp
+  check_mode: false
+  changed_when: false
+
+- name: Label tool for the dry run
+  ansible.builtin.copy:
+    src: "{{ xavier_os_dir }}/scripts/usb/apply_extlinux_label.sh"
+    dest: "{{ xavier_boot_tmp.path }}/apply_extlinux_label.sh"
+    mode: "0755"
+  check_mode: false
+  changed_when: false
+
+- name: Would the label block change? (dry run of the script; writes nothing)
+  ansible.builtin.command: >-
+    {{ xavier_boot_tmp.path }}/apply_extlinux_label.sh add --target {{ item.target }} --partuuid {{ item.partuuid }}
+    --kdir {{ item.kdir | default(xavier_boot_kdir) }} --krel {{ item.krel | default(xavier_boot_krel) }}
+    {{ ("--extra-args '" ~ item.extra_args ~ "'") if item.extra_args is defined else "" }}
+    {{ ("--extlinux " ~ xavier_boot_extlinux) if xavier_boot_extlinux != "/boot/extlinux/extlinux.conf" else "" }}
+    --dry-run
+  loop: "{{ xavier_boot_labels }}"
+  loop_control:
+    label: "{{ item.target }}"
+  register: xavier_boot_dry
+  # check mode has not staged the kernel files yet, so the script refuses (rc 1): that run would change the block once the files exist
+  changed_when: "'dry run, would change' in xavier_boot_dry.stdout or (ansible_check_mode and xavier_boot_dry.rc != 0)"
+  failed_when: xavier_boot_dry.rc != 0 and not ansible_check_mode
+  check_mode: false
+  when: xavier_boot_ext.stat.exists
+
+- name: Apply the label blocks
+  ansible.builtin.command: >-
+    {{ xavier_lib_dir }}/apply_extlinux_label.sh add --target {{ item.item.target }} --partuuid {{ item.item.partuuid }}
+    --kdir {{ item.item.kdir | default(xavier_boot_kdir) }} --krel {{ item.item.krel | default(xavier_boot_krel) }}
+    {{ ("--extra-args '" ~ item.item.extra_args ~ "'") if item.item.extra_args is defined else "" }}
+    {{ ("--extlinux " ~ xavier_boot_extlinux) if xavier_boot_extlinux != "/boot/extlinux/extlinux.conf" else "" }}
+    {{ "--no-device-check" if xavier_in_container else "" }}
+  loop: "{{ xavier_boot_dry.results | default([]) | selectattr('changed') | list }}"
+  loop_control:
+    label: "{{ item.item.target }}"
+  changed_when: true
+
+- name: Remove the scratch directory
+  ansible.builtin.file:
+    path: "{{ xavier_boot_tmp.path }}"
+    state: absent
+  check_mode: false
+  changed_when: false
+
+# ---- UEFI retry counter service -------------------------------------------------------------------------------------------------------
+- name: Boot services enabled
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: true
+  loop: "{{ xavier_boot_services_enabled }}"
+  when: not xavier_in_container

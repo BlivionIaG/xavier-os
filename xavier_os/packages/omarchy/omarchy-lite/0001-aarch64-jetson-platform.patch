@@ -1,0 +1,463 @@
+From e1eeab30b1915bd1d8c215f5d0216957c06503ae Mon Sep 17 00:00:00 2001
+From: OmarchyLayer <omarchylayer@xavier.local>
+Date: Wed, 11 Nov 2026 03:16:01 +0100
+Subject: [PATCH 1/4] Add the aarch64-jetson platform for the NVIDIA Jetson AGX
+ Xavier
+
+A Jetson Xavier boots NVIDIA's UEFI -> L4TLauncher -> extlinux chain, which
+neither the Limine/UKI flows nor plain `aarch64` can drive. Name it
+aarch64-jetson (device tree compatible `nvidia,tegra194`), as AGENTS.md asks
+for a new hardware family:
+
+- omarchy-hw-platform detects it (and treats tegra194 next to an Apple or
+  Qualcomm tree, or an N1x/GB10 device, as a contradiction); the image
+  manifest accepts platform=aarch64-jetson
+- omarchy-hw-aarch64-jetson predicate, install/omarchy-aarch64-jetson.packages,
+  omarchy-pkg-defaults, and the shared aarch64 pacman templates
+- omarchy-lifecycle-dispatch registers /usr/lib/omarchy/jetson-boot from the
+  omarchy-jetson-platform package, with the boot and provisioning operations
+  required so the Limine flows can never run on this boot chain
+- docs and tests: detector fixtures, dispatch fixture, package list
+
+The platform package itself (extlinux writer, nvbootctrl verify unit, udev
+rules) lives outside Omarchy for now.
+---
+ AGENTS.md                                    |  1 +
+ bin/omarchy-hw-aarch64-jetson                | 17 +++++++
+ bin/omarchy-hw-platform                      | 29 +++++++-----
+ bin/omarchy-lifecycle-dispatch               | 18 +++++++
+ bin/omarchy-pkg-defaults                     |  4 +-
+ docs/lifecycle-dispatch.md                   |  1 +
+ install/helpers/image-target.sh              |  4 +-
+ install/helpers/pacman.sh                    |  9 ++--
+ install/omarchy-aarch64-jetson.packages      | 12 +++++
+ test/shell.d/aarch64-jetson-dispatch-test.sh | 49 ++++++++++++++++++++
+ test/shell.d/base-test.sh                    |  1 +
+ test/shell.d/hw-platform-test.sh             | 21 +++++++--
+ test/shell.d/image-target-platform-test.sh   |  2 +-
+ test/shell.d/pacman-templates-test.sh        |  2 +-
+ test/shell.d/platform-packages-test.sh       |  4 +-
+ 15 files changed, 148 insertions(+), 26 deletions(-)
+ create mode 100755 bin/omarchy-hw-aarch64-jetson
+ create mode 100644 install/omarchy-aarch64-jetson.packages
+ create mode 100755 test/shell.d/aarch64-jetson-dispatch-test.sh
+
+diff --git a/AGENTS.md b/AGENTS.md
+index c67aeb1..54851ba 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -75,6 +75,7 @@ Omarchy runs on x86 and aarch64 (ARM). A platform name is the CPU architecture,
+ - `aarch64-qualcomm` - Snapdragon laptops
+ - `aarch64-n1x` - NVIDIA N1x laptops
+ - `aarch64-gb10` - NVIDIA GB10 desktops (DGX Spark, ASUS Ascent GX10)
++- `aarch64-jetson` - NVIDIA Jetson AGX Xavier (device tree `nvidia,tegra194`; boots through NVIDIA's L4TLauncher and extlinux)
+ 
+ A new family is named `aarch64-<family>` (e.g. `aarch64-qualcomm`, `aarch64-n1x`) and is added only once it needs code of its own, so `aarch64*` always means ARM. `omarchy-hw-platform` prints the most specific name. Use these exact names wherever a platform is named: package lists, pacman template directories, image manifests, dispatch registration, tests and docs. Never introduce `generic`, `arm64`, `apple-silicon` or other spellings; the old `apple-silicon`, `generic-aarch64` and `generic` are read only for compatibility with older image builders.
+ 
+diff --git a/bin/omarchy-hw-aarch64-jetson b/bin/omarchy-hw-aarch64-jetson
+new file mode 100755
+index 0000000..4bff610
+--- /dev/null
++++ b/bin/omarchy-hw-aarch64-jetson
+@@ -0,0 +1,17 @@
++#!/bin/bash -p
++
++# omarchy:summary=Detect whether the computer is an NVIDIA Jetson (Xavier, device tree nvidia,tegra194).
++
++# Callers run this by absolute path, from systemd and from the shell, so use the
++# detector shipped beside it rather than whichever one PATH finds. -p keeps a
++# root caller's exported functions out, so a launch without it is refused, and
++# nothing here searches PATH.
++if [[ $- != *p* ]]; then
++  echo "Refusing an unsafe Bash startup." >&2
++  exit 126
++fi
++
++dir=${BASH_SOURCE[0]%/*}
++[[ $dir != "${BASH_SOURCE[0]}" ]] || dir=.
++platform=$("$dir/omarchy-hw-platform") || exit 1
++[[ $platform == "aarch64-jetson" ]]
+diff --git a/bin/omarchy-hw-platform b/bin/omarchy-hw-platform
+index d912986..895b6fb 100755
+--- a/bin/omarchy-hw-platform
++++ b/bin/omarchy-hw-platform
+@@ -1,11 +1,12 @@
+ #!/bin/bash -p
+ 
+-# omarchy:summary=Print the hardware platform: x86, aarch64, aarch64-apple, aarch64-qualcomm, aarch64-n1x or aarch64-gb10.
++# omarchy:summary=Print the hardware platform: x86, aarch64, aarch64-apple, aarch64-qualcomm, aarch64-n1x, aarch64-gb10 or aarch64-jetson.
+ 
+ # Platform names are the CPU architecture, then the hardware family when it
+ # needs handling of its own: x86, aarch64 (every ARM machine without one),
+ # aarch64-apple (Apple Silicon), aarch64-qualcomm (Snapdragon), aarch64-n1x
+-# (NVIDIA N1x) and aarch64-gb10 (NVIDIA GB10 desktops). A later family is
++# (NVIDIA N1x), aarch64-gb10 (NVIDIA GB10 desktops) and aarch64-jetson (NVIDIA
++# Jetson Xavier, device tree "nvidia,tegra194"). A later family is
+ # aarch64-<family>, so "aarch64*" always means ARM (AGENTS.md, Platforms).
+ #
+ # Device-tree ARM laptops have no DMI, so the board identity is the root node of
+@@ -147,7 +148,7 @@ image_platform() {
+     generic) platform=x86 ;;
+     qualcomm) platform=aarch64-qualcomm ;;
+   esac
+-  if [[ ! $platform =~ ^(x86|aarch64|aarch64-apple|aarch64-qualcomm|aarch64-n1x|aarch64-gb10)$ ]]; then
++  if [[ ! $platform =~ ^(x86|aarch64|aarch64-apple|aarch64-qualcomm|aarch64-n1x|aarch64-gb10|aarch64-jetson)$ ]]; then
+     echo "Error: the image manifest $manifest names no known platform: ${platform:-none}" >&2
+     return 1
+   fi
+@@ -173,18 +174,24 @@ for source in "${sources[@]}"; do
+ 
+   apple=0
+   qcom=0
++  tegra=0
+   mapfile -d '' -t tokens <"$source"
+   for token in "${tokens[@]}"; do
+     [[ $token == "apple,"* ]] && apple=1
+     [[ $token == "qcom,"* ]] && qcom=1
++    [[ $token == "nvidia,tegra194" ]] && tegra=1
+   done
+ 
+   if (( apple && qcom )); then
+     contradiction "$source names both Apple and Qualcomm hardware"
++  elif (( tegra && (apple || qcom) )); then
++    contradiction "$source names both NVIDIA Tegra and Apple or Qualcomm hardware"
+   elif (( apple )); then
+     found=apple
+   elif (( qcom )); then
+     found=qcom
++  elif (( tegra )); then
++    found=tegra
+   else
+     found=none
+   fi
+@@ -228,7 +235,7 @@ if [[ -n $n1x_source && -n $gb10_source ]]; then
+ fi
+ 
+ if [[ -n $n1x_source ]]; then
+-  [[ $vendor != apple && $vendor != qcom ]] ||
++  [[ $vendor != apple && $vendor != qcom && $vendor != tegra ]] ||
+     contradiction "$vendor_source names $vendor hardware but $n1x_source is an NVIDIA N1x"
+   [[ $machine == "aarch64" ]] || contradiction "$n1x_source is an NVIDIA N1x but the CPU is $machine"
+   echo aarch64-n1x
+@@ -236,7 +243,7 @@ if [[ -n $n1x_source ]]; then
+ fi
+ 
+ if [[ -n $gb10_source ]]; then
+-  [[ $vendor != apple && $vendor != qcom ]] ||
++  [[ $vendor != apple && $vendor != qcom && $vendor != tegra ]] ||
+     contradiction "$vendor_source names $vendor hardware but $gb10_source is an NVIDIA GB10"
+   [[ $machine == "aarch64" ]] || contradiction "$gb10_source is an NVIDIA GB10 but the CPU is $machine"
+   echo aarch64-gb10
+@@ -244,13 +251,13 @@ if [[ -n $gb10_source ]]; then
+ fi
+ 
+ case $vendor in
+-  apple | qcom)
++  apple | qcom | tegra)
+     [[ $machine == "aarch64" ]] || contradiction "$vendor_source names $vendor hardware but the CPU is $machine"
+-    if [[ $vendor == "apple" ]]; then
+-      echo aarch64-apple
+-    else
+-      echo aarch64-qualcomm
+-    fi
++    case $vendor in
++      apple) echo aarch64-apple ;;
++      qcom) echo aarch64-qualcomm ;;
++      tegra) echo aarch64-jetson ;;
++    esac
+     ;;
+   *)
+     if [[ $machine == "aarch64" ]]; then
+diff --git a/bin/omarchy-lifecycle-dispatch b/bin/omarchy-lifecycle-dispatch
+index 5a0f73e..b82eb25 100755
+--- a/bin/omarchy-lifecycle-dispatch
++++ b/bin/omarchy-lifecycle-dispatch
+@@ -121,6 +121,24 @@ case $platform:$operation in
+       setup-boot
+     )
+     ;;
++  # The Jetson Xavier keeps NVIDIA's boot chain (UEFI -> L4TLauncher -> extlinux),
++  # which neither Limine nor the UKI flows can drive. omarchy-jetson-platform
++  # (xavier_os/packages/omarchy) writes the extlinux entries (setup-boot,
++  # update-verify), enables the nvbootctrl verify unit (setup-system) and
++  # refuses the LUKS provisioning and factory reset flows, which have no Jetson
++  # implementation, instead of letting them fall through to the Limine path.
++  # The user hooks and fingerprint hooks are optional and shipped as no-ops.
++  aarch64-jetson:*)
++    implementation=/usr/lib/omarchy/jetson-boot
++    package=omarchy-jetson-platform
++    required=(
++      provision-prepare provision-commit provision-verify
++      reset-prepare reset-verify reset-commit reset-rollback
++      update-verify update-takeover
++      luks-slots
++      setup-boot setup-system
++    )
++    ;;
+   *)
+     exit 0
+     ;;
+diff --git a/bin/omarchy-pkg-defaults b/bin/omarchy-pkg-defaults
+index 8fa54a2..ed37b20 100755
+--- a/bin/omarchy-pkg-defaults
++++ b/bin/omarchy-pkg-defaults
+@@ -1,7 +1,7 @@
+ #!/bin/bash
+ 
+ # omarchy:summary=Print the default package set for this computer's platform, or for the named one: the base list plus its architecture's and platform's additions.
+-# omarchy:args=[x86|aarch64|aarch64-apple|aarch64-qualcomm|aarch64-n1x|aarch64-gb10]
++# omarchy:args=[x86|aarch64|aarch64-apple|aarch64-qualcomm|aarch64-n1x|aarch64-gb10|aarch64-jetson]
+ # omarchy:hidden=true
+ 
+ set -eo pipefail
+@@ -22,7 +22,7 @@ esac
+ case $platform in
+   x86) lists=(base) ;;
+   aarch64) lists=(base aarch64) ;;
+-  aarch64-apple | aarch64-qualcomm | aarch64-n1x | aarch64-gb10) lists=(base aarch64 "$platform") ;;
++  aarch64-apple | aarch64-qualcomm | aarch64-n1x | aarch64-gb10 | aarch64-jetson) lists=(base aarch64 "$platform") ;;
+   *)
+     echo "Error: unknown platform '$platform'" >&2
+     exit 1
+diff --git a/docs/lifecycle-dispatch.md b/docs/lifecycle-dispatch.md
+index f800e22..8c40c9f 100644
+--- a/docs/lifecycle-dispatch.md
++++ b/docs/lifecycle-dispatch.md
+@@ -57,6 +57,7 @@ Registration is code in `bin/omarchy-lifecycle-dispatch`, not configuration. No
+ | --- | --- | --- | --- |
+ | `aarch64-apple` | `/usr/lib/omarchy/mac-boot` | `omarchy-mac-boot` | all its operations |
+ | `aarch64-apple`: `setup-system`, `setup-user`, `post-install`, `pre-remove`, `enable-fingerprint`, `disable-fingerprint` | `/usr/lib/omarchy/mac` | `omarchy-mac` | none |
++| `aarch64-jetson` | `/usr/lib/omarchy/jetson-boot` | `omarchy-jetson-platform` | every operation that touches the boot chain: `provision-*`, `reset-*`, `update-verify`, `update-takeover`, `luks-slots`, `setup-boot`, `setup-system` (the provisioning and reset ones ship as refusals: the Jetson boots NVIDIA's L4TLauncher and extlinux, so the Limine flows do not apply) |
+ | `x86`, `aarch64`, `aarch64-qualcomm`, `aarch64-n1x`, `aarch64-gb10` | none | none | none: every operation is a no-op, and callers keep their generic path |
+ 
+ The entrypoint for an operation is `<implementation directory>/<operation>`. A registered platform's required operations must be shipped. Its optional operations may be left out, and then they are no-ops.
+diff --git a/install/helpers/image-target.sh b/install/helpers/image-target.sh
+index 50c4440..0a69ef4 100644
+--- a/install/helpers/image-target.sh
++++ b/install/helpers/image-target.sh
+@@ -8,7 +8,7 @@
+ #
+ #   /var/lib/omarchy/image/target
+ #     format=1
+-#     platform=x86|aarch64|aarch64-apple|aarch64-qualcomm|aarch64-n1x|aarch64-gb10
++#     platform=x86|aarch64|aarch64-apple|aarch64-qualcomm|aarch64-n1x|aarch64-gb10|aarch64-jetson
+ #
+ # While it exists, omarchy-apply-hardware queues each hardware leaf in
+ # /var/lib/omarchy/image/deferred-steps instead of running it, and arms
+@@ -103,7 +103,7 @@ omarchy_image_read_manifest() {
+     qualcomm) platform=aarch64-qualcomm ;;
+   esac
+   case $platform in
+-    x86 | aarch64 | aarch64-apple | aarch64-qualcomm | aarch64-n1x | aarch64-gb10) ;;
++    x86 | aarch64 | aarch64-apple | aarch64-qualcomm | aarch64-n1x | aarch64-gb10 | aarch64-jetson) ;;
+     *)
+       echo "Error: $omarchy_image_manifest names no known platform: ${platform:-none}" >&2
+       return 1
+diff --git a/install/helpers/pacman.sh b/install/helpers/pacman.sh
+index 4ca3f42..1d3691c 100644
+--- a/install/helpers/pacman.sh
++++ b/install/helpers/pacman.sh
+@@ -9,9 +9,10 @@ omarchy_pacman_templates() {
+   case ${1:-} in
+     x86) echo "$OMARCHY_PATH/default/pacman" ;;
+     aarch64 | aarch64-apple) echo "$OMARCHY_PATH/default/pacman/$1" ;;
+-    # Snapdragon, the N1x and the GB10 use Arch Linux ARM and Omarchy's aarch64
+-    # repository like any other ARM machine, so they share its templates.
+-    aarch64-qualcomm | aarch64-n1x | aarch64-gb10) echo "$OMARCHY_PATH/default/pacman/aarch64" ;;
++    # Snapdragon, the N1x, the GB10 and the Jetson use Arch Linux ARM and
++    # Omarchy's aarch64 repository like any other ARM machine, so they share
++    # its templates.
++    aarch64-qualcomm | aarch64-n1x | aarch64-gb10 | aarch64-jetson) echo "$OMARCHY_PATH/default/pacman/aarch64" ;;
+     *)
+       echo "Error: Unknown platform '${1:-}'." >&2
+       return 1
+@@ -24,7 +25,7 @@ omarchy_pacman_templates() {
+ # unless they choose another channel.
+ omarchy_pacman_default_channel() {
+   case ${1:-} in
+-    x86 | aarch64 | aarch64-qualcomm | aarch64-n1x | aarch64-gb10) echo stable ;;
++    x86 | aarch64 | aarch64-qualcomm | aarch64-n1x | aarch64-gb10 | aarch64-jetson) echo stable ;;
+     aarch64-apple) echo edge ;;
+     *)
+       echo "Error: Unknown platform '${1:-}'." >&2
+diff --git a/install/omarchy-aarch64-jetson.packages b/install/omarchy-aarch64-jetson.packages
+new file mode 100644
+index 0000000..dcac53d
+--- /dev/null
++++ b/install/omarchy-aarch64-jetson.packages
+@@ -0,0 +1,12 @@
++# NVIDIA Jetson (AGX Xavier) additions, composed after the edition's base list and
++# omarchy-aarch64.packages (omarchy-pkg-defaults aarch64-jetson). The GPU stack is
++# NVIDIA's L4T userland and CUDA, packaged outside Arch Linux ARM and Omarchy's
++# repositories, so none of the PCIe-GPU drivers the other NVIDIA platforms list
++# (nvidia-open-dkms, nvidia-utils, ...) belong here; installing ALARM's cuda or
++# nvidia-utils on a Jetson breaks the stack.
++#
++# The platform package: extlinux boot entries for L4TLauncher, the nvbootctrl
++# verify unit, udev rules for the Tegra device nodes, the lifecycle entrypoints.
++omarchy-jetson-platform
++# NVMe health (the root disk is an NVMe SSD).
++nvme-cli
+diff --git a/test/shell.d/aarch64-jetson-dispatch-test.sh b/test/shell.d/aarch64-jetson-dispatch-test.sh
+new file mode 100755
+index 0000000..40c9b6e
+--- /dev/null
++++ b/test/shell.d/aarch64-jetson-dispatch-test.sh
+@@ -0,0 +1,49 @@
++#!/bin/bash
++
++set -euo pipefail
++
++source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/base-test.sh"
++
++tmp=$(mktemp -d)
++trap 'rm -rf "$tmp"' EXIT
++export OMARCHY_PATH="$ROOT"
++export PATH="$ROOT/bin:$PATH"
++
++# The Jetson registers omarchy-jetson-platform with the dispatcher: the boot
++# operations are required, the user and fingerprint hooks are optional.
++dispatch="$ROOT/bin/omarchy-lifecycle-dispatch"
++fake_platform "$tmp/jetson" aarch64-jetson
++require_platform_fixtures "the Jetson lifecycle dispatch"
++
++on_jetson() {
++  OMARCHY_PROC_ROOT="$tmp/jetson/proc" OMARCHY_LIFECYCLE_ROOT="$tmp/root" PATH="$tmp/jetson/bin:$PATH" "$dispatch" "$@"
++}
++
++mkdir -p "$tmp/root"
++for operation in setup-boot setup-system update-verify update-takeover provision-prepare reset-prepare luks-slots; do
++  status=0
++  on_jetson "$operation" >/dev/null 2>"$tmp/error" || status=$?
++  (( status == 3 )) || fail "$operation on a Jetson without omarchy-jetson-platform exits 3" "status $status: $(cat "$tmp/error")"
++  grep -Fq "omarchy-jetson-platform" "$tmp/error" || fail "$operation names the missing package" "$(cat "$tmp/error")"
++done
++for operation in setup-user post-install enable-fingerprint disable-fingerprint; do
++  on_jetson "$operation" >/dev/null 2>&1 || fail "$operation is optional on a Jetson"
++done
++
++implementation=$tmp/root/usr/lib/omarchy/jetson-boot
++mkdir -p "$implementation"
++printf '#!/bin/bash\necho "$0 $*" >"%s/ran"\n' "$tmp" >"$implementation/update-verify"
++chmod 755 "$implementation/update-verify"
++chmod -R go-w "$tmp/root"
++[[ $(on_jetson --resolve update-verify) == "$implementation/update-verify" ]] || fail "update-verify resolves to the Jetson entrypoint"
++on_jetson update-verify || fail "update-verify runs the Jetson entrypoint"
++grep -Fq "$implementation/update-verify" "$tmp/ran" || fail "the Jetson entrypoint ran"
++pass "the Jetson registers omarchy-jetson-platform with the lifecycle dispatcher"
++
++# A package list for the platform exists and keeps the PCIe-GPU drivers out.
++names_of() { sed -e 's/[[:space:]]*#.*$//' -e '/^[[:space:]]*$/d' "$ROOT/install/omarchy-$1.packages"; }
++grep -Fxq omarchy-jetson-platform <<<"$(names_of aarch64-jetson)" || fail "the Jetson list names its platform package"
++for foreign in nvidia-utils nvidia-open-dkms cuda opencl-nvidia; do
++  ! grep -Fxq "$foreign" <<<"$(names_of aarch64-jetson)" || fail "the Jetson list leaves out $foreign"
++done
++pass "the Jetson package list names its platform package and no PCIe GPU driver"
+diff --git a/test/shell.d/base-test.sh b/test/shell.d/base-test.sh
+index 30f9d13..5e7432b 100644
+--- a/test/shell.d/base-test.sh
++++ b/test/shell.d/base-test.sh
+@@ -475,6 +475,7 @@ fake_platform() {
+   case $platform in
+     aarch64-apple) compatible=(apple,j416c apple,t6021 apple,arm-platform) ;;
+     aarch64-qualcomm) compatible=(lenovo,yoga-slim7x qcom,x1e80100) ;;
++    aarch64-jetson) compatible=(nvidia,galen nvidia,jetson-xavier 'nvidia,p2822-0000+p2888-0001' nvidia,tegra194) ;;
+     aarch64) compatible=(raspberrypi,5-model-b brcm,bcm2712) ;;
+     x86) machine=x86_64 ;;
+     *) fail "fake_platform knows the platform $platform" ;;
+diff --git a/test/shell.d/hw-platform-test.sh b/test/shell.d/hw-platform-test.sh
+index d7f1bff..012d5da 100644
+--- a/test/shell.d/hw-platform-test.sh
++++ b/test/shell.d/hw-platform-test.sh
+@@ -21,7 +21,7 @@ if (( EUID != 0 )); then
+ fi
+ if (( EUID == 0 )) || unshare --user --map-root-user true 2>/dev/null; then
+   live=$("${root_runner[@]}" "$detector") || fail "root detects the live platform"
+-  [[ $live =~ ^(aarch64-apple|aarch64-qualcomm|aarch64-n1x|aarch64-gb10|aarch64|x86)$ ]] || fail "root detects the live platform" "live: $live"
++  [[ $live =~ ^(aarch64-apple|aarch64-qualcomm|aarch64-n1x|aarch64-gb10|aarch64-jetson|aarch64|x86)$ ]] || fail "root detects the live platform" "live: $live"
+   for platform in aarch64-apple aarch64 x86; do
+     fixture="$test_tmp/$platform"
+     if [[ -f $fixture/proc/device-tree/compatible ]]; then
+@@ -41,7 +41,7 @@ fi
+ 
+ # -p in the shebang is what keeps exported functions and BASH_ENV out, so an
+ # ordinary Bash launch with a decoy -p argument is refused before it reads anything.
+-for command in omarchy-hw-platform omarchy-hw-aarch64-apple omarchy-hw-apple-silicon omarchy-hw-aarch64-qualcomm omarchy-hw-aarch64-n1x omarchy-hw-n1x omarchy-hw-aarch64-gb10; do
++for command in omarchy-hw-platform omarchy-hw-aarch64-apple omarchy-hw-apple-silicon omarchy-hw-aarch64-qualcomm omarchy-hw-aarch64-n1x omarchy-hw-n1x omarchy-hw-aarch64-gb10 omarchy-hw-aarch64-jetson; do
+   if /usr/bin/bash "$ROOT/bin/$command" -p >/dev/null 2>"$test_tmp/error"; then
+     fail "$command refuses an ordinary Bash launch"
+   fi
+@@ -217,11 +217,26 @@ expect_contradiction gb10-qcom aarch64 "a GB10 with a Qualcomm device tree fails
+ n1x_acpi gb10-n1x
+ gb10_pci gb10-n1x
+ expect_contradiction gb10-n1x aarch64 "a GB10 with the N1x's I2C controllers fails"
+-for family in n1x qualcomm gb10; do
++# The Jetson AGX Xavier (device tree as read from the board 2026-11-11) boots a
++# device tree naming nvidia,tegra194.
++write_tree jetson proc nvidia,galen nvidia,jetson-xavier 'nvidia,p2822-0000+p2888-0001' nvidia,tegra194
++expect jetson aarch64 aarch64-jetson "a Xavier's device tree names it"
++expect_contradiction jetson x86_64 "a Jetson device tree on an x86 CPU fails"
++write_tree jetson-apple proc apple,j314s nvidia,tegra194
++expect_contradiction jetson-apple aarch64 "a Jetson with an Apple device tree fails"
++write_tree jetson-qcom proc qcom,x1e80100 nvidia,tegra194
++expect_contradiction jetson-qcom aarch64 "a Jetson with a Qualcomm device tree fails"
++n1x_acpi jetson-n1x
++write_tree jetson-n1x proc nvidia,tegra194
++expect_contradiction jetson-n1x aarch64 "a Jetson device tree with the N1x's I2C controllers fails"
++write_tree tegra-other proc nvidia,tegra210
++expect tegra-other aarch64 aarch64 "a Tegra SoC without its own family is plain aarch64"
++for family in n1x qualcomm gb10 jetson; do
+   case $family in
+     n1x) yes=n1x-acpi no=qemu-virt ;;
+     qualcomm) yes=yoga-slim7x no=n1x-acpi ;;
+     gb10) yes=gb10 no=n1x-gpu ;;
++    jetson) yes=jetson no=qemu-virt ;;
+   esac
+   for case_name in "$yes" "$no"; do
+     status=0
+diff --git a/test/shell.d/image-target-platform-test.sh b/test/shell.d/image-target-platform-test.sh
+index 31bcbc6..535f021 100644
+--- a/test/shell.d/image-target-platform-test.sh
++++ b/test/shell.d/image-target-platform-test.sh
+@@ -452,7 +452,7 @@ pass "no unit runs in a private PID namespace"
+ if (( EUID == 0 )); then
+   skip "running as root, where image setup ignores fixture roots; skipping the manifest names"
+ else
+-  for platform in x86 aarch64 aarch64-apple aarch64-qualcomm aarch64-n1x aarch64-gb10; do
++  for platform in x86 aarch64 aarch64-apple aarch64-qualcomm aarch64-n1x aarch64-gb10 aarch64-jetson; do
+     image_root="$test_tmp/image-names/$platform"
+     mkdir -p "$image_root/var/lib/omarchy/image"
+     chmod 755 "$image_root/var/lib/omarchy/image"
+diff --git a/test/shell.d/pacman-templates-test.sh b/test/shell.d/pacman-templates-test.sh
+index 95dd85d..c7cdcbf 100755
+--- a/test/shell.d/pacman-templates-test.sh
++++ b/test/shell.d/pacman-templates-test.sh
+@@ -25,7 +25,7 @@ channels_for() {
+ [[ $(omarchy_pacman_templates x86) == "$ROOT/default/pacman" ]] || fail "x86 keeps its templates where they were"
+ [[ $(omarchy_pacman_templates aarch64) == "$ROOT/default/pacman/aarch64" ]] || fail "plain aarch64 uses the aarch64 templates"
+ [[ $(omarchy_pacman_templates aarch64-apple) == "$ROOT/default/pacman/aarch64-apple" ]] || fail "Apple Silicon uses its own templates"
+-for platform in aarch64-qualcomm aarch64-n1x aarch64-gb10; do
++for platform in aarch64-qualcomm aarch64-n1x aarch64-gb10 aarch64-jetson; do
+   [[ $(omarchy_pacman_templates "$platform") == "$ROOT/default/pacman/aarch64" ]] || fail "$platform shares the aarch64 templates"
+   [[ $(omarchy_pacman_default_channel "$platform") == stable ]] || fail "$platform defaults to stable"
+ done
+diff --git a/test/shell.d/platform-packages-test.sh b/test/shell.d/platform-packages-test.sh
+index 63aa068..f67828c 100644
+--- a/test/shell.d/platform-packages-test.sh
++++ b/test/shell.d/platform-packages-test.sh
+@@ -75,10 +75,10 @@ for platform in aarch64-apple aarch64 x86; do
+ done
+ pass "a platform list joins only its own platform's set"
+ 
+-# Snapdragon, the N1x and the GB10 add their own lists after the aarch64
++# Snapdragon, the N1x, the GB10 and the Jetson add their own lists after the aarch64
+ # additions; no other platform gets them.
+ names_of() { sed -e 's/[[:space:]]*#.*$//' -e '/^[[:space:]]*$/d' "$ROOT/install/omarchy-$1.packages"; }
+-for family in aarch64-qualcomm aarch64-n1x aarch64-gb10; do
++for family in aarch64-qualcomm aarch64-n1x aarch64-gb10 aarch64-jetson; do
+   defaults=$(OMARCHY_PATH="$ROOT" omarchy-pkg-defaults "$family")
+   [[ $(tail -n "$(names_of "$family" | wc -l)" <<<"$defaults") == "$(names_of "$family")" ]] ||
+     fail "$family's own list comes last" "$defaults"
+-- 
+2.55.0
+

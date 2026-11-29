@@ -1,0 +1,31 @@
+---
+# xavier_probe — runs scripts/probe/probe.sh on the control machine
+# and writes a snapshot to docs/research/state-snapshots/.
+# Idempotent (no mutation).
+
+- name: set snapshot path
+  ansible.builtin.set_fact:
+    snapshot_dir: "{{ playbook_dir }}/../docs/research/state-snapshots"
+    snapshot_basename: "ansible-{{ inventory_hostname }}-{{ ansible_date_time.date }}-{{ ansible_date_time.time | replace(':', '') }}.txt"
+
+- name: ensure snapshot directory exists locally
+  ansible.builtin.file:
+    path: "{{ snapshot_dir }}"
+    state: directory
+    mode: "0755"
+  delegate_to: localhost
+  become: false
+
+- name: run probe.sh
+  ansible.builtin.command:
+    cmd: "./scripts/probe/probe.sh docs/research/state-snapshots/{{ snapshot_basename }}"
+  args:
+    chdir: "{{ playbook_dir }}/../.."
+  delegate_to: localhost
+  become: false
+  changed_when: false
+  register: probe_result
+
+- name: show snapshot path
+  ansible.builtin.debug:
+    msg: "Snapshot written to docs/research/state-snapshots/{{ snapshot_basename }}"

@@ -1,0 +1,53 @@
+---
+# xavier_llm — clone dusty-nv/jetson-containers, pull llama.cpp + (optional) ollama,
+# create the LLM models directory, smoke-test GPU access in container.
+
+- name: clone dusty-nv/jetson-containers
+  ansible.builtin.git:
+    repo: https://github.com/dusty-nv/jetson-containers.git
+    dest: "{{ xavier_user_home }}/jetson-containers"
+    version: master
+    update: false
+  become: false
+  become_user: "{{ xavier_user }}"
+
+- name: create LLM models directory on the Jetson
+  ansible.builtin.file:
+    path: "{{ llm_models_dir }}"
+    state: directory
+    mode: "0755"
+    owner: "{{ xavier_user }}"
+    group: "{{ xavier_user }}"
+
+- name: pull llama.cpp container (sm_72-compatible)
+  community.docker.docker_image:
+    name: "{{ llm_image_llama_cpp }}"
+    source: pull
+  retries: 3
+  delay: 10
+  until: pull_llama_cpp is succeeded
+  register: pull_llama_cpp
+
+- name: pull ollama container (if enabled)
+  community.docker.docker_image:
+    name: "{{ llm_image_ollama }}"
+    source: pull
+  when: llm_install_ollama | default(false)
+  retries: 3
+  delay: 10
+  register: pull_ollama
+
+- name: smoke test — confirm nvidia runtime + llama.cpp binary
+  ansible.builtin.command: >-
+    docker run --runtime nvidia --rm
+    {{ llm_image_llama_cpp }}
+    bash -lc 'ls /dev/nvhost-as-gpu >/dev/null 2>&1 && echo "gpu-device-ok" && llama-cli --help 2>&1 | head -1'
+  register: smoke
+  changed_when: false
+  failed_when: false
+
+- name: debug smoke test
+  ansible.builtin.debug:
+    msg:
+      - "compute_cap: {{ smoke.stdout | default('(test failed, see above)') }}"
+      - "rc: {{ smoke.rc | default('?') }}"

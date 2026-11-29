@@ -1,0 +1,9 @@
+---
+# boot.yml - apply role xavier_boot alone (ADR 0012). Check first:  ansible-playbook boot.yml --check --diff
+- name: Xavier OS - xavier_boot
+  hosts: "{{ xavier_hosts | default('xavier_os') }}"
+  become: true
+  gather_facts: true
+  roles:
+    - role: xavier_boot
+      tags: [boot]

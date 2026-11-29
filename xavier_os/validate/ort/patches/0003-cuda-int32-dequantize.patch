@@ -1,0 +1,232 @@
+diff -ruN a/onnxruntime/core/providers/cuda/cuda_execution_provider.cc b/onnxruntime/core/providers/cuda/cuda_execution_provider.cc
+--- a/onnxruntime/core/providers/cuda/cuda_execution_provider.cc	2026-11-19 16:34:45.630152000 +0000
++++ b/onnxruntime/core/providers/cuda/cuda_execution_provider.cc	2026-11-25 06:53:26.737855496 +0000
+@@ -938,6 +938,7 @@
+ class ONNX_OPERATOR_VERSIONED_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 10, 12, uint8_t, QuantizeLinear);
+ class ONNX_OPERATOR_VERSIONED_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 10, 12, int8_t, DequantizeLinear);
+ class ONNX_OPERATOR_VERSIONED_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 10, 12, uint8_t, DequantizeLinear);
++class ONNX_OPERATOR_VERSIONED_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 10, 12, int32_t, DequantizeLinear);
+ class ONNX_OPERATOR_VERSIONED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 11, 13, CumSum);
+ class ONNX_OPERATOR_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 11, int64_t_int64_t_int64_t, OneHot);
+ class ONNX_OPERATOR_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 11, int64_t_float_int64_t, OneHot);
+@@ -1206,6 +1207,7 @@
+ class ONNX_OPERATOR_VERSIONED_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 13, 18, uint8_t, QuantizeLinear);
+ class ONNX_OPERATOR_VERSIONED_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 13, 18, int8_t, DequantizeLinear);
+ class ONNX_OPERATOR_VERSIONED_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 13, 18, uint8_t, DequantizeLinear);
++class ONNX_OPERATOR_VERSIONED_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 13, 18, int32_t, DequantizeLinear);
+ 
+ class ONNX_OPERATOR_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 13, float, ArgMax);
+ class ONNX_OPERATOR_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 13, double, ArgMax);
+@@ -1381,12 +1383,14 @@
+ 
+ class ONNX_OPERATOR_VERSIONED_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 19, 20, uint8_t, float, DequantizeLinear);
+ class ONNX_OPERATOR_VERSIONED_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 19, 20, int8_t, float, DequantizeLinear);
++class ONNX_OPERATOR_VERSIONED_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 19, 20, int32_t, float, DequantizeLinear);
+ #if !defined(DISABLE_FLOAT8_TYPES)
+ class ONNX_OPERATOR_VERSIONED_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 19, 20, Float8E4M3FN, float, DequantizeLinear);
+ class ONNX_OPERATOR_VERSIONED_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 19, 20, Float8E5M2, float, DequantizeLinear);
+ #endif
+ class ONNX_OPERATOR_VERSIONED_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 19, 20, uint8_t, MLFloat16, DequantizeLinear);
+ class ONNX_OPERATOR_VERSIONED_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 19, 20, int8_t, MLFloat16, DequantizeLinear);
++class ONNX_OPERATOR_VERSIONED_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 19, 20, int32_t, MLFloat16, DequantizeLinear);
+ #if !defined(DISABLE_FLOAT8_TYPES)
+ class ONNX_OPERATOR_VERSIONED_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 19, 20, Float8E4M3FN, MLFloat16, DequantizeLinear);
+ class ONNX_OPERATOR_VERSIONED_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 19, 20, Float8E5M2, MLFloat16, DequantizeLinear);
+@@ -1422,8 +1426,10 @@
+ // TODO(fajin): support other quantized types
+ class ONNX_OPERATOR_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 21, uint8_t, float, DequantizeLinear);
+ class ONNX_OPERATOR_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 21, int8_t, float, DequantizeLinear);
++class ONNX_OPERATOR_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 21, int32_t, float, DequantizeLinear);
+ class ONNX_OPERATOR_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 21, uint8_t, MLFloat16, DequantizeLinear);
+ class ONNX_OPERATOR_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 21, int8_t, MLFloat16, DequantizeLinear);
++class ONNX_OPERATOR_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 21, int32_t, MLFloat16, DequantizeLinear);
+ class ONNX_OPERATOR_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 21, UInt4x2, float, DequantizeLinear);
+ class ONNX_OPERATOR_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 21, Int4x2, float, DequantizeLinear);
+ class ONNX_OPERATOR_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 21, UInt4x2, MLFloat16, DequantizeLinear);
+@@ -1851,6 +1857,7 @@
+       BuildKernelCreateInfo<ONNX_OPERATOR_VERSIONED_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 10, 12, uint8_t, QuantizeLinear)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_VERSIONED_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 10, 12, int8_t, DequantizeLinear)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_VERSIONED_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 10, 12, uint8_t, DequantizeLinear)>,
++      BuildKernelCreateInfo<ONNX_OPERATOR_VERSIONED_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 10, 12, int32_t, DequantizeLinear)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_VERSIONED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 10, 12, Mod)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_VERSIONED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 10,
+                                                                       19, IsInf)>,
+@@ -2189,6 +2196,7 @@
+       BuildKernelCreateInfo<ONNX_OPERATOR_VERSIONED_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 13, 18, uint8_t, QuantizeLinear)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_VERSIONED_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 13, 18, int8_t, DequantizeLinear)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_VERSIONED_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 13, 18, uint8_t, DequantizeLinear)>,
++      BuildKernelCreateInfo<ONNX_OPERATOR_VERSIONED_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 13, 18, int32_t, DequantizeLinear)>,
+ 
+       BuildKernelCreateInfo<ONNX_OPERATOR_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 13, float, ArgMax)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 13, double, ArgMax)>,
+@@ -2363,12 +2371,14 @@
+ 
+       BuildKernelCreateInfo<ONNX_OPERATOR_VERSIONED_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 19, 20, uint8_t, float, DequantizeLinear)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_VERSIONED_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 19, 20, int8_t, float, DequantizeLinear)>,
++      BuildKernelCreateInfo<ONNX_OPERATOR_VERSIONED_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 19, 20, int32_t, float, DequantizeLinear)>,
+ #if !defined(DISABLE_FLOAT8_TYPES)
+       BuildKernelCreateInfo<ONNX_OPERATOR_VERSIONED_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 19, 20, Float8E4M3FN, float, DequantizeLinear)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_VERSIONED_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 19, 20, Float8E5M2, float, DequantizeLinear)>,
+ #endif
+       BuildKernelCreateInfo<ONNX_OPERATOR_VERSIONED_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 19, 20, uint8_t, MLFloat16, DequantizeLinear)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_VERSIONED_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 19, 20, int8_t, MLFloat16, DequantizeLinear)>,
++      BuildKernelCreateInfo<ONNX_OPERATOR_VERSIONED_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 19, 20, int32_t, MLFloat16, DequantizeLinear)>,
+ #if !defined(DISABLE_FLOAT8_TYPES)
+       BuildKernelCreateInfo<ONNX_OPERATOR_VERSIONED_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 19, 20, Float8E4M3FN, MLFloat16, DequantizeLinear)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_VERSIONED_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 19, 20, Float8E5M2, MLFloat16, DequantizeLinear)>,
+@@ -2406,8 +2416,10 @@
+       // TODO(fajin): support other quantized types
+       BuildKernelCreateInfo<ONNX_OPERATOR_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 21, uint8_t, float, DequantizeLinear)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 21, int8_t, float, DequantizeLinear)>,
++      BuildKernelCreateInfo<ONNX_OPERATOR_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 21, int32_t, float, DequantizeLinear)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 21, uint8_t, MLFloat16, DequantizeLinear)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 21, int8_t, MLFloat16, DequantizeLinear)>,
++      BuildKernelCreateInfo<ONNX_OPERATOR_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 21, int32_t, MLFloat16, DequantizeLinear)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 21, UInt4x2, float, DequantizeLinear)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 21, Int4x2, float, DequantizeLinear)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 21, UInt4x2, MLFloat16, DequantizeLinear)>,
+diff -ruN a/onnxruntime/core/providers/cuda/tensor/quantize_linear.cc b/onnxruntime/core/providers/cuda/tensor/quantize_linear.cc
+--- a/onnxruntime/core/providers/cuda/tensor/quantize_linear.cc	2026-11-19 16:45:17.362951000 +0000
++++ b/onnxruntime/core/providers/cuda/tensor/quantize_linear.cc	2026-11-25 06:56:47.171689986 +0000
+@@ -301,6 +301,14 @@
+   return CudaDequantizeLinearStd(stream, input, output, scale, zero_point, num_of_element);
+ }
+ 
++// int32 (opset 10+, QDQ bias). The generic Std kernel computes in OutT, which is
++// exact for int8/uint8 but can round for int32->half; see the note in the report.
++template <class U>
++Status CudaDequantizeLinear(cudaStream_t stream, const int32_t* input, U* output, const U* scale,
++                            const int32_t* zero_point, size_t num_of_element) {
++  return CudaDequantizeLinearStd(stream, input, output, scale, zero_point, num_of_element);
++}
++
+ template <class U>
+ Status CudaDequantizeLinear(cudaStream_t stream, const Int4x2* input, U* output, const U* scale,
+                             const Int4x2* zero_point, size_t num_of_element) {
+@@ -346,6 +354,13 @@
+ }
+ 
+ template <class U>
++Status CudaDequantizeLinearAxis(cudaStream_t stream, const int32_t* input, U* output, const U* scale,
++                                const int32_t* zero_point, size_t num_of_element,
++                                size_t batch_size, size_t n_scales) {
++  return CudaDequantizeLinearAxisStd(stream, input, output, scale, zero_point, num_of_element, batch_size, n_scales);
++}
++
++template <class U>
+ Status CudaDequantizeLinearAxis(cudaStream_t stream, const Int4x2* input, U* output, const U* scale,
+                                 const Int4x2* zero_point, size_t num_of_element,
+                                 size_t batch_size, size_t n_scales) {
+@@ -564,8 +579,10 @@
+ 
+ REGISTER_DQ_KERNEL_TYPED_10_12(int8_t)
+ REGISTER_DQ_KERNEL_TYPED_10_12(uint8_t)
++REGISTER_DQ_KERNEL_TYPED_10_12(int32_t)
+ REGISTER_DQ_KERNEL_TYPED_13_18(int8_t)
+ REGISTER_DQ_KERNEL_TYPED_13_18(uint8_t)
++REGISTER_DQ_KERNEL_TYPED_13_18(int32_t)
+ 
+ #define REGISTER_DQ_KERNEL_TWO_TYPED_19_20(T, U)                   \
+   ONNX_OPERATOR_VERSIONED_TWO_TYPED_KERNEL_EX(                     \
+@@ -581,8 +598,10 @@
+ 
+ REGISTER_DQ_KERNEL_TWO_TYPED_19_20(int8_t, float)
+ REGISTER_DQ_KERNEL_TWO_TYPED_19_20(uint8_t, float)
++REGISTER_DQ_KERNEL_TWO_TYPED_19_20(int32_t, float)
+ REGISTER_DQ_KERNEL_TWO_TYPED_19_20(int8_t, MLFloat16)
+ REGISTER_DQ_KERNEL_TWO_TYPED_19_20(uint8_t, MLFloat16)
++REGISTER_DQ_KERNEL_TWO_TYPED_19_20(int32_t, MLFloat16)
+ #if !defined(DISABLE_FLOAT8_TYPES)
+ REGISTER_DQ_KERNEL_TWO_TYPED_19_20(Float8E4M3FN, float)
+ REGISTER_DQ_KERNEL_TWO_TYPED_19_20(Float8E5M2, float)
+@@ -604,8 +623,10 @@
+ 
+ REGISTER_DQ_KERNEL_TWO_TYPED_21(uint8_t, float)
+ REGISTER_DQ_KERNEL_TWO_TYPED_21(int8_t, float)
++REGISTER_DQ_KERNEL_TWO_TYPED_21(int32_t, float)
+ REGISTER_DQ_KERNEL_TWO_TYPED_21(uint8_t, MLFloat16)
+ REGISTER_DQ_KERNEL_TWO_TYPED_21(int8_t, MLFloat16)
++REGISTER_DQ_KERNEL_TWO_TYPED_21(int32_t, MLFloat16)
+ REGISTER_DQ_KERNEL_TWO_TYPED_21(UInt4x2, float)
+ REGISTER_DQ_KERNEL_TWO_TYPED_21(Int4x2, float)
+ REGISTER_DQ_KERNEL_TWO_TYPED_21(UInt4x2, MLFloat16)
+@@ -631,6 +652,10 @@
+ SPECIALIZED_QDQ_COMPUTE(Int4x2, MLFloat16)
+ SPECIALIZED_QDQ_COMPUTE(UInt4x2, MLFloat16)
+ 
++// int32 has no QuantizeLinear kernel; instantiate only the DequantizeLinear half (bias dequantization).
++template Status DequantizeLinear<int32_t, float>::ComputeInternal(OpKernelContext* ctx) const;
++template Status DequantizeLinear<int32_t, MLFloat16>::ComputeInternal(OpKernelContext* ctx) const;
++
+ #if !defined(DISABLE_FLOAT8_TYPES)
+ SPECIALIZED_QDQ_COMPUTE(Float8E4M3FN, float)
+ SPECIALIZED_QDQ_COMPUTE(Float8E4M3FN, MLFloat16)
+diff -ruN a/onnxruntime/core/providers/cuda/tensor/quantize_linear.cu b/onnxruntime/core/providers/cuda/tensor/quantize_linear.cu
+--- a/onnxruntime/core/providers/cuda/tensor/quantize_linear.cu	2026-11-19 16:45:18.010976600 +0000
++++ b/onnxruntime/core/providers/cuda/tensor/quantize_linear.cu	2026-11-25 07:00:38.591035315 +0000
+@@ -542,16 +542,36 @@
+ 
+ #endif
+ 
++// int8/uint8 keep the original expression (exact in OutT). int32 is dequantized in float first:
++// casting the int32 difference straight to half would round above 2048 and saturate above 65504,
++// while the CPU EP (and the ONNX spec) computes (x - zp) * scale in float.
++template <typename InT, typename OutT>
++__device__ __forceinline__ OutT DequantizeValue(const InT* zero_point_ptr, int scale_id, InT value, OutT scale) {
++  return (zero_point_ptr == nullptr ? static_cast<OutT>(value)
++                                    : static_cast<OutT>(value - zero_point_ptr[scale_id])) * scale;
++}
++
++template <>
++__device__ __forceinline__ float DequantizeValue<int32_t, float>(const int32_t* zero_point_ptr, int scale_id,
++                                                                 int32_t value, float scale) {
++  return (static_cast<float>(value) - (zero_point_ptr == nullptr ? 0.0f : static_cast<float>(zero_point_ptr[scale_id]))) * scale;
++}
++
++template <>
++__device__ __forceinline__ half DequantizeValue<int32_t, half>(const int32_t* zero_point_ptr, int scale_id,
++                                                              int32_t value, half scale) {
++  return __float2half((static_cast<float>(value) - (zero_point_ptr == nullptr ? 0.0f : static_cast<float>(zero_point_ptr[scale_id]))) * __half2float(scale));
++}
++
+ template <class InT, class OutT, int NumThreadsPerBlock, int NumElementsPerThread>
+ __global__ void DequantizeLinearKernelStd(const InT* input, OutT* output, const OutT* scale_ptr, const InT* zero_point_ptr, CUDA_LONG N) {
+   CUDA_LONG id = NumElementsPerThread * NumThreadsPerBlock * blockIdx.x + threadIdx.x;
+ 
+   OutT scale = *scale_ptr;
+-  InT zero_point = zero_point_ptr != nullptr ? *zero_point_ptr : static_cast<InT>(0);
+ #pragma unroll
+   for (int i = 0; i < NumElementsPerThread; i++) {
+     if (id < N) {
+-      output[id] = static_cast<OutT>(input[id] - zero_point) * scale;
++      output[id] = DequantizeValue(zero_point_ptr, 0, input[id], scale);
+       id += NumThreadsPerBlock;
+     }
+   }
+@@ -592,7 +612,7 @@
+   for (int i = 0; i < NumElementsPerThread; i++) {
+     if (id < N) {
+       scale_id = (id / n_same_scale) % n_scales;
+-      output[id] = (zero_point_ptr == nullptr ? static_cast<OutT>(input[id]) : static_cast<OutT>(input[id] - zero_point_ptr[scale_id])) * scale_ptr[scale_id];
++      output[id] = DequantizeValue(zero_point_ptr, scale_id, input[id], scale_ptr[scale_id]);
+       id += NumThreadsPerBlock;
+     }
+   }
+@@ -961,6 +981,8 @@
+ template Status CudaDequantizeLinearStd<uint8_t, float>(cudaStream_t stream, const uint8_t* input, float* output, const float* scale, const uint8_t* zero_point, size_t num_of_element);
+ template Status CudaDequantizeLinearStd<int8_t, half>(cudaStream_t stream, const int8_t* input, half* output, const half* scale, const int8_t* zero_point, size_t num_of_element);
+ template Status CudaDequantizeLinearStd<uint8_t, half>(cudaStream_t stream, const uint8_t* input, half* output, const half* scale, const uint8_t* zero_point, size_t num_of_element);
++template Status CudaDequantizeLinearStd<int32_t, float>(cudaStream_t stream, const int32_t* input, float* output, const float* scale, const int32_t* zero_point, size_t num_of_element);
++template Status CudaDequantizeLinearStd<int32_t, half>(cudaStream_t stream, const int32_t* input, half* output, const half* scale, const int32_t* zero_point, size_t num_of_element);
+ template Status CudaDequantizeLinearStdInt4<int8_t, float>(cudaStream_t stream, const int8_t* input, float* output, const float* scale, const int8_t* zero_point, size_t num_of_element);
+ template Status CudaDequantizeLinearStdInt4<uint8_t, float>(cudaStream_t stream, const uint8_t* input, float* output, const float* scale, const uint8_t* zero_point, size_t num_of_element);
+ template Status CudaDequantizeLinearStdInt4<int8_t, half>(cudaStream_t stream, const int8_t* input, half* output, const half* scale, const int8_t* zero_point, size_t num_of_element);
+@@ -970,6 +992,8 @@
+ template Status CudaDequantizeLinearAxisStd<uint8_t, float>(cudaStream_t stream, const uint8_t* input, float* output, const float* scale, const uint8_t* zero_point, size_t num_of_element, size_t batch_size, size_t n_scales);
+ template Status CudaDequantizeLinearAxisStd<int8_t, half>(cudaStream_t stream, const int8_t* input, half* output, const half* scale, const int8_t* zero_point, size_t num_of_element, size_t batch_size, size_t n_scales);
+ template Status CudaDequantizeLinearAxisStd<uint8_t, half>(cudaStream_t stream, const uint8_t* input, half* output, const half* scale, const uint8_t* zero_point, size_t num_of_element, size_t batch_size, size_t n_scales);
++template Status CudaDequantizeLinearAxisStd<int32_t, float>(cudaStream_t stream, const int32_t* input, float* output, const float* scale, const int32_t* zero_point, size_t num_of_element, size_t batch_size, size_t n_scales);
++template Status CudaDequantizeLinearAxisStd<int32_t, half>(cudaStream_t stream, const int32_t* input, half* output, const half* scale, const int32_t* zero_point, size_t num_of_element, size_t batch_size, size_t n_scales);
+ template Status CudaDequantizeLinearAxisStdInt4<int8_t, float>(cudaStream_t stream, const int8_t* input, float* output, const float* scale, const int8_t* zero_point, size_t num_of_element, size_t batch_size, size_t n_scales);
+ template Status CudaDequantizeLinearAxisStdInt4<uint8_t, float>(cudaStream_t stream, const uint8_t* input, float* output, const float* scale, const uint8_t* zero_point, size_t num_of_element, size_t batch_size, size_t n_scales);
+ template Status CudaDequantizeLinearAxisStdInt4<int8_t, half>(cudaStream_t stream, const int8_t* input, half* output, const half* scale, const int8_t* zero_point, size_t num_of_element, size_t batch_size, size_t n_scales);

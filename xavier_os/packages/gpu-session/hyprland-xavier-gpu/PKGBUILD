@@ -1,0 +1,52 @@
+# Maintainer: Xavier OS <xavier-os@invalid>
+#
+# READY, NOT BUILT, NOT IN `make packages` (not in the Makefile's PKGS), NOT A DEFAULT, and the GPU session works without it (report 33 §15.4).
+#
+# hyprland 0.57.2 + 0001-initdrmformats-sort-strict-weak-ordering.patch: CHyprOpenGLImpl::initDRMFormats sorts the EGL modifiers with a
+# comparator that is true for every pair (not a strict weak ordering); with NVIDIA's 24 renderable modifiers + LINEAR + INVALID libstdc++'s
+# unguarded insertion sort runs off the array and the compositor SEGVs (> 16 modifiers). The shim in xavier-gpu-session (switch file `modlimit`)
+# avoids the crash from the outside; this package fixes the cause. The patch is proposed upstream-shaped (hyprwm/Hyprland, not yet submitted).
+#
+# Why it is only a PKGBUILD: a whole-compositor fork has to track every Arch Linux ARM hyprland update (the stock package is rebuilt
+# often and Omarchy pins hyprland>=0.57.0), the build is ~1100 compile steps (about 10 hours under qemu on the build host), and the
+# shim already does the job. Build it explicitly:  make -C xavier_os packages PKGS=gpu-session/hyprland-xavier-gpu
+# Build recipe verified only as the binary: `gpu-composite/scripts/build.sh hypr` (same sources, same patch, same glaze version relaxation).
+pkgname=hyprland-xavier-gpu
+_pkgbase=hyprland
+pkgver=0.57.2
+pkgrel=1
+pkgdesc='hyprland with the initDRMFormats sort fix (NVIDIA EGL modifier lists); replaces hyprland, opt-in, not built by default'
+arch=('aarch64')
+url='https://github.com/hyprwm/Hyprland'
+license=('BSD-3-Clause')
+depends=(cairo aquamarine libgcc libstdc++ glibc glib2 glslang hyprcursor hyprgraphics hyprland-guiutils hyprlang hyprutils hyprwire
+         lcms2 libcanberra libdrm libei libglvnd libinput libx11 libxcb libxcomposite libxcursor libxfixes libxkbcommon libxrender
+         lua mesa muparser opengl-driver pango pixman re2 sdbus-cpp tomlplusplus util-linux-libs wayland wayland-protocols
+         xcb-proto xcb-util xcb-util-errors xcb-util-image xcb-util-keysyms xcb-util-renderutil xcb-util-wm xorg-xwayland)
+makedepends=(cmake ninja gcc git hyprwayland-scanner glaze patch pkgconf)
+provides=("hyprland=$pkgver" wayland-compositor)
+conflicts=(hyprland)
+options=('!debug' '!lto')
+source=("https://github.com/hyprwm/Hyprland/releases/download/v$pkgver/source-v$pkgver.tar.gz"
+        '0001-initdrmformats-sort-strict-weak-ordering.patch')
+sha256sums=('34dbec0738ab88c8228caf89385662688ab1601ea58fbe5c60a6b6ab383db46d'
+            'SKIP')
+
+prepare() {
+  cd "$srcdir/hyprland-source"
+  patch -Np1 -i "$srcdir/0001-initdrmformats-sort-strict-weak-ordering.patch"
+  # the Arch Linux ARM glaze is newer than the 7.x range upstream's CMakeLists names (same relaxation as gpu-composite/scripts/container-hypr.sh)
+  sed -i -e '/find_package.glaze/s/7...<8 //' CMakeLists.txt
+}
+
+build() {
+  cd "$srcdir/hyprland-source"
+  cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_SKIP_RPATH=ON
+  cmake --build build
+}
+
+package() {
+  cd "$srcdir/hyprland-source"
+  DESTDIR="$pkgdir" cmake --install build
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

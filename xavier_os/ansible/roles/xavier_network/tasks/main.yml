@@ -1,0 +1,82 @@
+---
+- name: Wired DHCP profile (as baked into the image)
+  ansible.builtin.copy:
+    content: |
+      [Match]
+      Name=en* eth*
+      [Network]
+      DHCP=yes
+    dest: /etc/systemd/network/20-wired.network
+    owner: root
+    group: root
+    mode: "0644"
+
+# ---- render the overlay payloads with the repository's own generator (read only; runs in check mode too) -----------------------------
+- name: Scratch directory for the payload generator
+  ansible.builtin.tempfile:
+    state: directory
+    suffix: xavier-net
+  register: xavier_network_tmp
+  check_mode: false
+  changed_when: false
+
+- name: Generator script
+  ansible.builtin.copy:
+    src: "{{ xavier_os_dir }}/scripts/usb/stage_mainline_e1.sh"
+    dest: "{{ xavier_network_tmp.path }}/stage_mainline_e1.sh"
+    mode: "0755"
+  check_mode: false
+  changed_when: false
+
+- name: Render the payloads
+  ansible.builtin.command: >-
+    bash {{ xavier_network_tmp.path }}/stage_mainline_e1.sh print {{ item.gen }} --mac {{ xavier_eth_mac }}
+  loop: "{{ xavier_network_overlay + [{'gen': 'emc-conf', 'dest': xavier_network_emc_conf, 'mode': '0644'}] }}"
+  loop_control:
+    label: "{{ item.gen }}"
+  register: xavier_network_rendered
+  changed_when: false
+  check_mode: false
+
+- name: Check whether nvpmodel.service is present (the drop-in only makes sense next to it)
+  ansible.builtin.stat:
+    path: /usr/lib/systemd/system/nvpmodel.service
+  register: xavier_network_nvpmodel
+
+- name: Overlay directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop: "{{ (xavier_network_overlay | map(attribute='dest') | map('dirname') | list + [xavier_network_emc_conf | dirname]) | unique }}"
+  when: "'nvpmodel' not in item or xavier_network_nvpmodel.stat.exists"
+
+- name: Overlay files (generator output, marker "managed by stage_mainline_e1.sh config")
+  ansible.builtin.copy:
+    content: "{{ item.stdout }}\n"
+    dest: "{{ item.item.dest }}"
+    owner: root
+    group: root
+    mode: "{{ item.item.mode }}"
+    force: "{{ item.item.gen != 'emc-conf' }}"
+  loop: "{{ xavier_network_rendered.results }}"
+  loop_control:
+    label: "{{ item.item.dest }}"
+  when: item.item.gen != 'nvpmodel' or xavier_network_nvpmodel.stat.exists
+  notify: Reload systemd manager
+
+- name: EMC pin unit enabled (the same symlink `config` writes)
+  ansible.builtin.file:
+    src: /etc/systemd/system/xavier-emc-pin.service
+    dest: /etc/systemd/system/multi-user.target.wants/xavier-emc-pin.service
+    state: link
+    force: true   # check mode has not written the unit yet; `stage_mainline_e1.sh config` creates the same symlink
+
+- name: Remove the scratch directory
+  ansible.builtin.file:
+    path: "{{ xavier_network_tmp.path }}"
+    state: absent
+  check_mode: false
+  changed_when: false

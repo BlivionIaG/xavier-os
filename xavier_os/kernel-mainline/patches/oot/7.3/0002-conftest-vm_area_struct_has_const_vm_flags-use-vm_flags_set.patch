@@ -1,0 +1,36 @@
+Subject: [PATCH] conftest: detect const vm_flags with vm_flags_set() instead of __vm_flags
+
+Linux 7.x no longer exposes the __vm_flags union member the test used (offsetof(struct vm_area_struct, __vm_flags)), so
+NV_VM_AREA_STRUCT_HAS_CONST_VM_FLAGS was undefined and the sources assigned to the const vm_flags ("assignment of read-only member").
+vm_flags_set() exists exactly when vm_flags is const (v6.3, bc292ab00f6c) and is available on 6.18 and 7.x.
+
+--- a/nvidia-oot/scripts/conftest/conftest.sh
++++ b/nvidia-oot/scripts/conftest/conftest.sh
+@@ -6239,9 +6239,9 @@
+             # linux kernel tree.
+             #
+             CODE="
+-            #include <linux/mm_types.h>
+-            int conftest_vm_area_struct_has_const_vm_flags(void) {
+-                return offsetof(struct vm_area_struct, __vm_flags);
++            #include <linux/mm.h>
++            void conftest_vm_area_struct_has_const_vm_flags(struct vm_area_struct *vma) {
++                vm_flags_set(vma, 0);
+             }"
+ 
+             compile_check_conftest "$CODE" "NV_VM_AREA_STRUCT_HAS_CONST_VM_FLAGS" "" "types"
+--- a/nvdisplay/kernel-open/conftest.sh
++++ b/nvdisplay/kernel-open/conftest.sh
+@@ -6287,9 +6287,9 @@
+             # linux kernel tree.
+             #
+             CODE="
+-            #include <linux/mm_types.h>
+-            int conftest_vm_area_struct_has_const_vm_flags(void) {
+-                return offsetof(struct vm_area_struct, __vm_flags);
++            #include <linux/mm.h>
++            void conftest_vm_area_struct_has_const_vm_flags(struct vm_area_struct *vma) {
++                vm_flags_set(vma, 0);
+             }"
+ 
+             compile_check_conftest "$CODE" "NV_VM_AREA_STRUCT_HAS_CONST_VM_FLAGS" "" "types"

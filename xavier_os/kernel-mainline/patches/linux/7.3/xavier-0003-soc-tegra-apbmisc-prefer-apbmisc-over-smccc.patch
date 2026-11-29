@@ -1,0 +1,83 @@
+From: Xavier OS <xavier-os@local>
+Subject: [PATCH] soc/tegra: apbmisc: prefer APBMISC MMIO over SMCCC when mapped
+
+In Linux 7.3, tegra_get_chip_id(), tegra_get_major_rev(), tegra_get_minor_rev(),
+and tegra_get_platform() began querying arm_smccc_get_soc_id_version() and
+arm_smccc_get_soc_id_revision() unconditionally before APBMISC MMIO. On Jetson
+AGX Xavier (Tegra194) R35.6.5 ATF firmware, SMCCC returns legacy identifiers
+(chip_id=1, platform=1) rather than 0x19 (25) / 0 (silicon), which breaks
+tegra_is_silicon(), nvgpu devfreq initialization, and R36 NvRm chip matching.
+
+Use SMCCC SoC ID only when APBMISC MMIO (apbmisc_base) is not mapped (e.g.
+ACPI/Tegra264), keeping APBMISC hardware registers authoritative on DT boots.
+
+--- a/drivers/soc/tegra/fuse/tegra-apbmisc.c
++++ b/drivers/soc/tegra/fuse/tegra-apbmisc.c
+@@ -50,10 +50,12 @@
+ u8 tegra_get_chip_id(void)
+ {
+ #if IS_ENABLED(CONFIG_HAVE_ARM_SMCCC_DISCOVERY)
+-	s32 soc_id = arm_smccc_get_soc_id_version();
+-
+-	if (soc_id >= 0)
+-		return TEGRA_SMCCC_CHIP_ID(soc_id);
++	if (!apbmisc_base) {
++		s32 soc_id = arm_smccc_get_soc_id_version();
++
++		if (soc_id >= 0)
++			return TEGRA_SMCCC_CHIP_ID(soc_id);
++	}
+ #endif
+ 	return (tegra_read_chipid() >> 8) & 0xff;
+ }
+@@ -61,10 +63,12 @@
+ u8 tegra_get_major_rev(void)
+ {
+ #if IS_ENABLED(CONFIG_HAVE_ARM_SMCCC_DISCOVERY)
+-	s32 soc_id = arm_smccc_get_soc_id_version();
+-
+-	if (soc_id >= 0)
+-		return TEGRA_SMCCC_MAJOR_REV(soc_id);
++	if (!apbmisc_base) {
++		s32 soc_id = arm_smccc_get_soc_id_version();
++
++		if (soc_id >= 0)
++			return TEGRA_SMCCC_MAJOR_REV(soc_id);
++	}
+ #endif
+ 	return (tegra_read_chipid() >> 4) & 0xf;
+ }
+@@ -72,10 +76,12 @@
+ u8 tegra_get_minor_rev(void)
+ {
+ #if IS_ENABLED(CONFIG_HAVE_ARM_SMCCC_DISCOVERY)
+-	s32 revision = arm_smccc_get_soc_id_revision();
+-
+-	if (revision >= 0)
+-		return TEGRA_SMCCC_MINOR_REV(revision);
++	if (!apbmisc_base) {
++		s32 revision = arm_smccc_get_soc_id_revision();
++
++		if (revision >= 0)
++			return TEGRA_SMCCC_MINOR_REV(revision);
++	}
+ #endif
+ 	return (tegra_read_chipid() >> 16) & 0xf;
+ 
+@@ -84,10 +90,12 @@
+ u8 tegra_get_platform(void)
+ {
+ #if IS_ENABLED(CONFIG_HAVE_ARM_SMCCC_DISCOVERY)
+-	s32 revision = arm_smccc_get_soc_id_revision();
+-
+-	if (revision >= 0)
+-		return TEGRA_SMCCC_PLATFORM(revision);
++	if (!apbmisc_base) {
++		s32 revision = arm_smccc_get_soc_id_revision();
++
++		if (revision >= 0)
++			return TEGRA_SMCCC_PLATFORM(revision);
++	}
+ #endif
+ 	return (tegra_read_chipid() >> 20) & 0xf;
+ }

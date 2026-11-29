@@ -1,0 +1,19 @@
+[Unit]
+Description=Mark this boot as good (nvbootctrl verify: resets the UEFI RootfsStatus retry counter)
+# Test double of the unit in xavier_os/packages/l4t (l4t-init); same ExecStart.
+After=local-fs.target nvpower.service
+ConditionVirtualization=!container
+ConditionPathExists=/etc/nv_boot_control.conf
+ConditionPathExists=/sys/firmware/efi/efivars
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/nvbootctrl verify
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

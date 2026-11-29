@@ -1,0 +1,29 @@
+# Maintainer: Xavier OS <xavier-os@invalid>
+# Vendored from omacom/omarchy-pkgs pkgbuilds/mise-bin (itself jdx's recipe),
+# aarch64 only: Arch Linux ARM ships no `mise`, and omarchy-lite depends on it.
+# MIT. Prebuilt upstream binary; sha256 matches jdx/mise v2026.11.5's
+# mise-v2026.11.5-linux-arm64.tar.xz (re-checked 2026-11-11).
+pkgname=mise-bin
+pkgver=2026.11.5
+pkgrel=1
+pkgdesc='Dev tools, env vars, task runner (prebuilt upstream binary)'
+arch=('aarch64')
+url='https://github.com/jdx/mise'
+license=('MIT')
+options=('!debug')
+optdepends=('bash-completion: bash completion support')
+provides=('mise')
+conflicts=('mise')
+source=("https://github.com/jdx/mise/releases/download/v${pkgver}/mise-v${pkgver}-linux-arm64.tar.xz")
+sha256sums=('bc4db889e66b814c395d2b67dee928a9cde16386edd233232c720fc9afeec19a')
+
+package() {
+  install -Dm755 "$srcdir/mise/bin/mise" "$pkgdir/usr/bin/mise"
+  # Self-update is pacman's job.
+  install -Dm644 /dev/null "$pkgdir/usr/lib/mise/.disable-self-update"
+  install -Dm644 "$srcdir/mise/man/man1/mise.1" "$pkgdir/usr/share/man/man1/mise.1"
+  install -Dm644 "$srcdir/mise/share/fish/vendor_conf.d/mise-activate.fish" \
+    "$pkgdir/usr/share/fish/vendor_conf.d/mise-activate.fish"
+  install -Dm644 "$srcdir/mise/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 "$srcdir/mise/README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

@@ -1,0 +1,29 @@
+# Refuse packages that would replace NVIDIA's Jetson kernel/CUDA/userland stack
+# with Arch Linux ARM's generic ones (see /usr/lib/omarchy-jetson/guard).
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = linux-aarch64
+Target = linux-aarch64-*
+Target = linux-omarchy*
+Target = linux-rpi*
+Target = linux-asahi*
+Target = cuda
+Target = cudnn
+Target = nvidia-utils
+Target = nvidia-open-dkms
+Target = opencl-nvidia
+Target = ollama-cuda
+Target = limine
+Target = limine-*
+Target = grub
+Target = nvidia-l4t-bootloader*
+Target = l4t-bootloader*
+
+[Action]
+Description = Checking for packages that would replace NVIDIA's Jetson stack...
+When = PreTransaction
+Exec = /usr/lib/omarchy-jetson/guard
+AbortOnFail
+NeedsTargets

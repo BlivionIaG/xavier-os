@@ -1,0 +1,105 @@
+# Maintainer: BlivionIaG <maintainer@xavier.invalid>
+#
+# omarchy-jetson-platform: what Omarchy's aarch64-jetson platform needs on a
+# Jetson AGX Xavier (Tegra194, NVIDIA L4T boot chain, 5.10 L4T kernel):
+#  - omarchy-jetson-boot + pacman hook: write extlinux entries for L4TLauncher,
+#    and verify them (including that nv-update-verifier.service is enabled)
+#  - own udev rules for the /dev/nvhost*, /dev/nvmap nodes
+#  - power stubs that change nothing by default
+#  - guard hook against foreign kernel/CUDA/NVIDIA packages
+#  - Omarchy lifecycle entrypoints (/usr/lib/omarchy/jetson-boot/*)
+# It never writes the ESP, UEFI variables, partitions, nvpmodel or clocks.
+#
+# NOT shipped here, owned by the L4T packages of xavier_os/packages/l4t (the
+# private [xavier-os] repo): nv-update-verifier.service (`nvbootctrl verify`,
+# l4t-init) and /etc/nv_boot_control.conf + nvbootctrl (l4t-tools). Hence the depends.
+pkgname=omarchy-jetson-platform
+pkgver=0.1.0
+pkgrel=3
+pkgdesc='Omarchy platform support for the NVIDIA Jetson AGX Xavier: extlinux entries, Tegra udev rules, foreign-package guard'
+arch=('aarch64')
+url='https://example.invalid/xavier'
+license=('Apache-2.0')
+depends=('bash' 'coreutils' 'diffutils' 'gzip' 'sed' 'systemd' 'util-linux'
+         'l4t-init' 'l4t-tools')
+optdepends=('omarchy-lite: the headless Omarchy edition this platform package serves')
+backup=(
+  'etc/omarchy-jetson/boot.conf'
+  'etc/omarchy-jetson/cmdline'
+  'etc/omarchy-jetson/power.conf'
+)
+install=omarchy-jetson-platform.install
+source=(
+  'omarchy-jetson-boot'
+  'omarchy-jetson-power'
+  'lifecycle'
+  'guard'
+  'boot.conf'
+  'cmdline'
+  'power.conf'
+  '95-omarchy-jetson-boot.hook'
+  '00-omarchy-jetson-guard.hook'
+  'omarchy-jetson-nvpmodel.service'
+  'omarchy-jetson-clocks.service'
+  '99-omarchy-jetson-tegra.rules'
+  'omarchy-jetson.sysusers'
+  'LICENSE'
+)
+sha256sums=('0f03d87a8cf405fc2d39f524905ea84cc36115888bd459237546c9cc9a95c921'
+            '6239f516d4e51db3901e6cba9afaa902f7d38aabd37ef977e740349820cd2e00'
+            'fe8b0b17c4dff7a493c07cc663f2d0866971bc8e2088c0a10e9d173eb5e9d545'
+            '07fc1ba18dbcdfc82741929e256196100235c5f5d10ddbd87f8ac5d87c933c2d'
+            '314cba6380a2d0f0de9ed0041057b793defbe1970d0312a7a6a713cbdc7ebda9'
+            'a5f7cece342c79b58cf9c15d1949bc4930cfc2c4476b1cdc4418d298571bcdb8'
+            'cfbe3d8830ad9e9837baeb2bf377065c70b8916e740be4cbd380458bd4c2c9cf'
+            'ce3bbf3be681b8242e87b1a67c12078993f868286a06b949bd70fea9f15ec644'
+            'bb88e0a0d2cb4b9c504f8e87fffd31b6c4af555b45f9dac35cb82c8d19a0b68c'
+            'ed3c930812e9bc25098399b2a25eda0d7d8d89fe827c321c04ca7dfc3f1ebfe1'
+            '474be729ceda5705dbb10c66f0ffbec1cbb0d4237c994663eedbe05588d72451'
+            'eb76fa4a6c3a81066cb8daeece3c8e73718d0399e7348643375cacef9a84479d'
+            '6fdcb8b80ba9147ba683bf36cb80c052755067d86e1a667ffcd5eee7d0719b25'
+            '4849c2215878f4bc87a95e20d8bcec533d9349200565c3f68149a03f019e4f33')
+
+# Operations omarchy-lifecycle-dispatch may call on aarch64-jetson (see the
+# patched docs/lifecycle-dispatch.md in omarchy-lite). The dispatcher requires
+# each one to be a regular, root-owned, non-symlink executable, so each is a
+# real two-line wrapper, not a link.
+_lifecycle_ops=(
+  provision-prepare provision-commit provision-verify
+  reset-prepare reset-verify reset-commit reset-rollback
+  update-verify update-takeover luks-slots
+  setup-boot setup-system
+  setup-user post-install pre-remove enable-fingerprint disable-fingerprint
+)
+
+package() {
+  cd "$srcdir"
+
+  install -Dm755 omarchy-jetson-boot "$pkgdir/usr/bin/omarchy-jetson-boot"
+  install -Dm755 omarchy-jetson-power "$pkgdir/usr/bin/omarchy-jetson-power"
+  install -Dm755 lifecycle "$pkgdir/usr/lib/omarchy-jetson/lifecycle"
+  install -Dm755 guard "$pkgdir/usr/lib/omarchy-jetson/guard"
+
+  local op
+  install -d "$pkgdir/usr/lib/omarchy/jetson-boot"
+  for op in "${_lifecycle_ops[@]}"; do
+    printf '#!/bin/bash\nexec /usr/lib/omarchy-jetson/lifecycle %s "$@"\n' "$op" \
+      >"$pkgdir/usr/lib/omarchy/jetson-boot/$op"
+    chmod 755 "$pkgdir/usr/lib/omarchy/jetson-boot/$op"
+  done
+
+  install -Dm644 boot.conf "$pkgdir/etc/omarchy-jetson/boot.conf"
+  install -Dm644 cmdline "$pkgdir/etc/omarchy-jetson/cmdline"
+  install -Dm644 power.conf "$pkgdir/etc/omarchy-jetson/power.conf"
+
+  install -Dm644 95-omarchy-jetson-boot.hook "$pkgdir/usr/share/libalpm/hooks/95-omarchy-jetson-boot.hook"
+  install -Dm644 00-omarchy-jetson-guard.hook "$pkgdir/usr/share/libalpm/hooks/00-omarchy-jetson-guard.hook"
+
+  # The power stubs are NOT enabled.
+  install -Dm644 omarchy-jetson-nvpmodel.service "$pkgdir/usr/lib/systemd/system/omarchy-jetson-nvpmodel.service"
+  install -Dm644 omarchy-jetson-clocks.service "$pkgdir/usr/lib/systemd/system/omarchy-jetson-clocks.service"
+
+  install -Dm644 99-omarchy-jetson-tegra.rules "$pkgdir/usr/lib/udev/rules.d/99-omarchy-jetson-tegra.rules"
+  install -Dm644 omarchy-jetson.sysusers "$pkgdir/usr/lib/sysusers.d/omarchy-jetson.conf"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

@@ -1,0 +1,40 @@
+# Maintainer: BlivionIaG <maintainer@xavier.invalid>
+# Private, opt-in NVIDIA Jetson debugger backend; never add it to the default repo.
+pkgname=cuda-debugger-12-6
+pkgver=12.6.34622040.0
+pkgrel=1
+pkgdesc='Opt-in NVIDIA Jetson GPU debugger backend for CUDA 12.6 on Xavier'
+arch=(aarch64)
+url='https://developer.nvidia.com/cuda-gdb'
+license=(LicenseRef-NVIDIA-L4T)
+depends=(cuda-toolkit-12-6)
+makedepends=(libarchive zstd)
+options=(!strip !debug !lto !emptydirs)
+_deb=nvidia-l4t-cudadebuggingsupport_12.6-34622040.0_arm64.deb
+source=("https://repo.download.nvidia.com/jetson/common/pool/main/n/nvidia-l4t-cudadebuggingsupport/$_deb")
+sha256sums=('72c11a87ce3f741d2218957eb842d8a6061ca650ae0defc367ed322fffc45c46')
+noextract=("$_deb")
+
+package() {
+  local stage="$srcdir/debugger"
+  mkdir -p "$stage"
+  bsdtar -xOf "$srcdir/$_deb" data.tar.zst | bsdtar -xpf - --no-same-owner -C "$stage"
+  install -Dm644 "$stage/usr/lib/aarch64-linux-gnu/tegra/libcudadebugger.so.1" \
+    "$pkgdir/opt/xavier-cuda-debugger/12.6/lib/libcudadebugger.so.1"
+  install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" \
+    "$stage/usr/share/doc/nvidia-l4t-cudadebuggingsupport/"*.txt \
+    "$stage/usr/share/doc/nvidia-l4t-cudadebuggingsupport/"*.rst
+  install -Dm755 /dev/stdin "$pkgdir/usr/bin/xavier-cuda-12.6-gdb" <<'EOF'
+#!/bin/sh
+# Select the proprietary backend only for this CUDA-GDB session.
+set -eu
+backend=/opt/xavier-cuda-debugger/12.6/lib
+[ -r "$backend/libcudadebugger.so.1" ] || {
+  echo 'xavier-cuda-12.6-gdb: debugger backend missing' >&2
+  exit 1
+}
+LD_LIBRARY_PATH="$backend${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LD_LIBRARY_PATH
+exec /usr/bin/xavier-cuda-12.6-env /usr/local/cuda-12.6/bin/cuda-gdb "$@"
+EOF
+}

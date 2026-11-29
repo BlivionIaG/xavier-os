@@ -1,0 +1,32 @@
+--- a/nvidia-oot/scripts/conftest/conftest.sh
++++ b/nvidia-oot/scripts/conftest/conftest.sh
+@@ -201,6 +201,13 @@
+             CFLAGS="$CFLAGS -mfentry -DCC_USING_FENTRY"
+         fi
+     fi
++
++    #
++    # Linux >= 7.0: Kbuild force-includes kconfig.h/compiler_types.h/compiler-version.h and builds with -fms-extensions (headers use
++    # unnamed struct-typedef members). conftest.sh runs outside Kbuild without them, so on 7.x every compile test fails and
++    # the OOT sources fall back to the oldest API variants (class_create(owner, name), platform_driver.remove int, ...).
++    #
++    CFLAGS="$CFLAGS -include $SOURCES/include/linux/kconfig.h -fms-extensions"
+ }
+ 
+ CONFTEST_PREAMBLE="#include \"conftest/headers.h\"
+--- a/nvdisplay/kernel-open/conftest.sh
++++ b/nvdisplay/kernel-open/conftest.sh
+@@ -203,6 +203,13 @@
+             CFLAGS="$CFLAGS -mfentry -DCC_USING_FENTRY"
+         fi
+     fi
++
++    #
++    # Linux >= 7.0: Kbuild force-includes kconfig.h/compiler_types.h/compiler-version.h and builds with -fms-extensions (headers use
++    # unnamed struct-typedef members). conftest.sh runs outside Kbuild without them, so on 7.x every compile test fails and
++    # the OOT sources fall back to the oldest API variants (class_create(owner, name), platform_driver.remove int, ...).
++    #
++    CFLAGS="$CFLAGS -include $SOURCES/include/linux/kconfig.h -fms-extensions"
+ }
+ 
+ CONFTEST_PREAMBLE="#include \"conftest/headers.h\"

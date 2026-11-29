@@ -1,0 +1,91 @@
+From c92863f666a556d606b0227ce3adcff84766cb91 Mon Sep 17 00:00:00 2001
+From: xavier-nvk-port <noreply@invalid>
+Date: Wed, 11 Nov 2026 21:58:41 +0000
+Subject: [PATCH 1/4] nouveau/ws: export nouveau_ws_device_info_init_arch()
+
+The chipset-derived part of nv_device_info (sm, warps/blocks per MP,
+MPs per TPC, shared memory sizes) was only reachable through
+nouveau_ws_device_new(), which needs a DRM device.  Move the five
+assignments into an exported helper so that kernel backends without
+a DRM node can reuse the tables.  No functional change for nouveau.
+
+Unsubmitted; provenance: written for the xavier project
+(MIT, no Signed-off-by).
+---
+ src/nouveau/winsys/nouveau_device.c | 25 ++++++++++++++++++-------
+ src/nouveau/winsys/nouveau_device.h |  5 +++++
+ 2 files changed, 23 insertions(+), 7 deletions(-)
+
+diff --git a/src/nouveau/winsys/nouveau_device.c b/src/nouveau/winsys/nouveau_device.c
+index 6e430b713fd..a5d27bb9a2a 100644
+--- a/src/nouveau/winsys/nouveau_device.c
++++ b/src/nouveau/winsys/nouveau_device.c
+@@ -354,6 +354,20 @@ init_shared_mem_sizes(struct nv_device_info *info)
+    }
+ }
+ 
++/* Fills in the fields of nv_device_info that follow from the chipset alone.
++ * For now we hardcode those values, but in the future the kernel could provide
++ * that information to us instead.  Needs info->chipset.
++ */
++void
++nouveau_ws_device_info_init_arch(struct nv_device_info *info)
++{
++   info->sm = sm_for_chipset(info->chipset);
++   info->max_warps_per_mp = max_warps_per_mp_for_sm(info->sm);
++   info->max_blocks_per_mp = max_blocks_per_mp_for_sm(info->sm);
++   info->mp_per_tpc = mp_per_tpc_for_chipset(info->chipset);
++   init_shared_mem_sizes(info);
++}
++
+ static int
+ nouveau_ws_param(int fd, uint64_t param, uint64_t *value)
+ {
+@@ -571,7 +585,9 @@ nouveau_ws_device_new(drmDevicePtr drm_device)
+    if (nouveau_ws_context_create(device, NOUVEAU_WS_ALL_3D_ENGINES, &tmp_ctx))
+       goto out_err;
+ 
+-   device->info.sm = sm_for_chipset(device->info.chipset);
++   /* sm, max_warps_per_mp, max_blocks_per_mp, mp_per_tpc and the shared
++    * memory sizes are filled in by nouveau_ws_device_info_init_arch() below.
++    */
+    device->info.cls_copy = tmp_ctx->copy.cls;
+    device->info.cls_eng2d = tmp_ctx->eng2d.cls;
+    device->info.cls_eng3d = tmp_ctx->eng3d.cls;
+@@ -585,11 +601,6 @@ nouveau_ws_device_new(drmDevicePtr drm_device)
+       nouveau_ws_context_destroy(tmp_ctx);
+    }
+ 
+-   // for now we hardcode those values, but in the future Nouveau could provide that information to
+-   // us instead.
+-   device->info.max_warps_per_mp = max_warps_per_mp_for_sm(device->info.sm);
+-   device->info.max_blocks_per_mp = max_blocks_per_mp_for_sm(device->info.sm);
+-   device->info.mp_per_tpc = mp_per_tpc_for_chipset(device->info.chipset);
+ 
+    /* Transfer queues require two kernel fixes:
+     *   0ef5c4e4db ("nouveau: fix disabling the nonstall irq due to storm code")
+@@ -611,7 +622,7 @@ nouveau_ws_device_new(drmDevicePtr drm_device)
+    device->info.has_video = device->nouveau_version >= 0x01000403 &&
+                             device->info.cls_vdec != 0;
+ 
+-   init_shared_mem_sizes(&device->info);
++   nouveau_ws_device_info_init_arch(&device->info);
+ 
+    simple_mtx_init(&device->bos_lock, mtx_plain);
+    device->bos = _mesa_pointer_hash_table_create(NULL);
+diff --git a/src/nouveau/winsys/nouveau_device.h b/src/nouveau/winsys/nouveau_device.h
+index 53cb00cd9f6..cbc4839298f 100644
+--- a/src/nouveau/winsys/nouveau_device.h
++++ b/src/nouveau/winsys/nouveau_device.h
+@@ -39,6 +39,11 @@ uint64_t nouveau_ws_device_vram_used(struct nouveau_ws_device *);
+ uint64_t nouveau_ws_device_timestamp(struct nouveau_ws_device *device);
+ bool nouveau_ws_device_has_tiled_bo(struct nouveau_ws_device *device);
+ 
++/* Fill in the chipset-derived parts of info (sm, warps/blocks/MP per
++ * TPC, shared memory sizes).  info->chipset must be set.
++ */
++void nouveau_ws_device_info_init_arch(struct nv_device_info *info);
++
+ #ifdef __cplusplus
+ }
+ #endif

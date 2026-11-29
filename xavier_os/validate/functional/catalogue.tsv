@@ -1,0 +1,78 @@
+# functional/catalogue.tsv - tier 2 of xavier-validate: functional tests that exercise a feature end to end and put the system back (docs/status/REPLAY.md).
+# Columns (TAB separated, no empty field): id  group  profiles  severity  kind  description  how  pass  timeout_s  flags
+#   profiles : as in ../catalogue.tsv (primary mainline-l4 here: the entries the tier is written for; rescue and L1-L3 are covered by tier 1)
+#   severity : blocker (a deviation is a FAIL, exit 1) | warn (a deviation is a WARN, exit 1 only with --strict)
+#   kind     : func (acts on the system, read-mostly) | mut (changes state and restores it: modeset, DPMS, lock/unlock, docker objects) | reboot (driven from the workstation)
+#              | manual (a person must look/listen/plug: always SKIP with the instruction in the pass column) | planned (never run)
+#   timeout_s: the watchdog: TERM after N s (children first), KILL 5 s later, deferred cleanups always run; the test is a FAIL (WARN when severity warn)
+#   flags    : comma list. deep = only with --deep | flaky = a FAIL is reported as WARN | gpu = skipped with --no-gpu | - = none
+# The function of an ID is ft_<GROUP>_<NN> in tests.d/; thresholds come from baselines/*.json (keys named in the "how" column).
+id	group	profiles	severity	kind	description	how	pass	timeout_s	flags
+CMA-01	CMA	mainline-l4	blocker	func	CMA pool at session start: CmaFree recorded, enough room for the display	/proc/meminfo CmaFree (first test of the run; the value goes to <artifacts>/cma.start)	CmaFree >= display.cma_min_mib (128 MiB)	30	-
+BST-01	BST	primary,mainline-l4	blocker	func	UEFI retry counter is at its reset value after this boot	retry_counter_read.sh (nvbootctrl -t rootfs dump-slots-info over synthetic efivars, no /dev/mem of ours)	RETRY_COUNT_A == func.retry_counter_expect (3 = verified; <3 = last boot unverified: do not reboot)	60	-
+BST-02	BST	primary,mainline-l4	blocker	func	nv-update-verifier ran at this boot and succeeded	systemctl show nv-update-verifier.service	ActiveState active, Result success, ExecMainStatus 0, NRestarts 0	30	-
+BST-03	BST	primary,mainline-l4	blocker	func	system settled: no unexpected failed unit, boot within budget	systemctl is-system-running, --failed, FinishTimestampMonotonic	running (or degraded with only services.failed_allowed failed); finished <= kernel.startup_max_s	30	-
+BST-04	BST	primary,mainline-l4	blocker	func	logs of this boot are clean	dmesg patterns, coredumpctl list -b	no oops/BUG/call trace/EXT4 or NVMe error/nvgpu or tegra-drm error, no core dump	60	-
+REB-01	REB	mainline-l4	blocker	reboot	N guarded warm reboots into L4 with the full boot check each time	run_on_board.sh --tier functional --with-reboots N: l4_cycle.sh per reboot (counter guard, serial capture, check_l4_boot.sh --desktop --cuda --autoload)	every boot: new boot_id, retry counter 3 before and after verify, desktop screenshot, CUDA PASS, no failed unit; stops at the first failure	0	-
+DSP-01	DSP	mainline-l4	blocker	func	HDMI connector, EDID and mode list	/sys/class/drm connector status+edid block checksums, hyprctl monitors availableModes	connected; every EDID block sums to 0; >= display.min_modes modes; every display.modeset_classes mode advertised	60	desktop
+DSP-02	DSP	mainline-l4	blocker	func	managed default mode active and the output awake	hl.dsp.dpms on, hyprctl monitors -j	mode == omarchy.monitor_mode (1920x1080@60), dpms on	60	desktop
+DSP-11	DSP	mainline-l4	blocker	func	CMA headroom for the display (a modeset allocates 3 swapchain buffers from the CMA pool)	/proc/meminfo CmaFree vs CmaTotal	CmaFree >= display.cma_min_mib (all display allocations fail below that: the TV falls back to 1152x864)	30	-
+DSP-03	DSP	mainline-l4	blocker	mut	atomic modeset to 1080p60 (the default class), screenshot, CPU load, restore	hyprctl eval hl.monitor{mode}, grim - | magick identify, /proc/stat, hyprctl reload; CmaFree before/after must stay >= display.cma_min_mib and not shrink by more than display.cma_leak_max_mib	mode applied; screenshot geometry == mode, >= display.shot_min_colors colours, sd >= display.shot_min_sd; restored to the default; no CMA leak	240	desktop
+DSP-04	DSP	mainline-l4	blocker	mut	atomic modeset to 3840x2160@30, screenshot, CPU load, restore	as DSP-03 (opt-in: --with-modesets, 4K allocates ~100 MiB of CMA)	as DSP-03 at 3840x2160@30 (SKIP when the display does not advertise it)	240	desktop,modeset
+DSP-05	DSP	mainline-l4	blocker	mut	atomic modeset to 3840x2160@60, screenshot, CPU load, restore	as DSP-03 (opt-in: --with-modesets)	as DSP-03 at 3840x2160@60 (4K60 on a software-rendered desktop pegs the CPU: the load is recorded, not judged)	240	desktop,modeset
+DSP-06	DSP	mainline-l4	blocker	mut	atomic modeset to 1280x720@60 (low class), screenshot, CPU load, restore	as DSP-03 (opt-in: --with-modesets)	as DSP-03 at 1280x720@60	240	desktop,modeset
+DSP-07	DSP	mainline-l4	blocker	mut	DPMS off/on cycle	hl.dsp.dpms off then on, hyprctl monitors -j, grim	output asleep after off, awake after on, a rendered frame afterwards	200	desktop
+DSP-08	DSP	mainline-l4	blocker	func	screenshot of the default mode is a rendered frame	grim - | magick identify (geometry, colours, mean, sd)	geometry == current mode; colours >= display.shot_min_colors; sd >= display.shot_min_sd	150	desktop
+DSP-09	DSP	mainline-l4	warn	func	idle desktop CPU at the default mode	/proc/stat over 8 s after a 6 s settle	busy <= display.idle_cpu_max_pct	60	desktop
+DSP-10	DSP	mainline-l4	blocker	func	display state restored after the modeset tests	hyprctl monitors -j	default mode and dpms on (run last: --only DSP keeps catalogue order)	30	desktop
+DSK-01	DSK	mainline-l4	blocker	func	desktop session: Hyprland, config, layers, renderer, no failed unit/core dump, idle CPU	sweep_desktop.sh --only S (S01..S09)	no FAIL line	300	desktop
+DSK-02	DSK	mainline-l4	blocker	mut	key bindings with real uinput key events (menus, workspaces, windows, terminal)	sweep_desktop.sh --only K (K01..K25); K11 (menu timing) is flaky	no FAIL line (func.desktop_flaky FAILs are WARN)	600	desktop
+DSK-03	DSK	mainline-l4	blocker	mut	applications launch and close (terminal, browser, editor, fonts, webapps)	sweep_desktop.sh --only A (A01..A12)	no FAIL line	600	desktop
+DSK-04	DSK	mainline-l4	blocker	mut	screenshot, screen recording, clipboard, themes, wallpaper	sweep_desktop.sh --only C and T	no FAIL line	600	desktop
+DSK-05	DSK	mainline-l4	blocker	mut	notifications through the shell, idle-lock unlock for the sweep	sweep_desktop.sh --only N (N01..N07)	no FAIL line	300	desktop
+DSK-06	DSK	mainline-l4	blocker	mut	every submenu of the Omarchy menu opens and closes	sweep_desktop.sh --only OM; OM02 and OM09 are flaky	no FAIL line outside func.desktop_flaky	600	desktop
+DSK-07	DSK	mainline-l4	blocker	mut	Files (Nautilus)	sweep_desktop.sh --only FM; FM02 is flaky	no FAIL line outside func.desktop_flaky	300	desktop
+DSK-08	DSK	mainline-l4	blocker	mut	screensaver and reminders/time/weather	sweep_desktop.sh --only SC and WR; SC02 and SC06 are flaky	no FAIL line outside func.desktop_flaky	600	desktop
+DSK-09	DSK	mainline-l4	blocker	mut	lock/unlock round trip: the real PAM file asks for a password and rejects a wrong one	sweep_desktop.sh --only L --with-lock (swaps /etc/pam.d/omarchy-lock-password for a pam_permit stand-in for a few seconds, restored by a trap)	no FAIL line (opt-in: --deep)	600	deep,desktop
+DSK-10	DSK	mainline-l4	blocker	func	audio, network, remote desktop, housekeeping, update analysis at desktop level	sweep_desktop.sh --only AU, NW, R, H, U	no FAIL line	600	desktop
+DSK-11	DSK	mainline-l4	blocker	mut	logout: the SDDM greeter stays up and autologin brings the desktop back	sweep_desktop.sh --only B --with-logout (the session is replaced: run it last)	no FAIL line (opt-in: --deep)	600	deep,desktop
+DKR-01	DKR	mainline-l4	blocker	func	dockerd reachable: version, storage driver, cgroup v2, unit active	docker info --format, systemctl is-active	daemon answers; cgroup v2; a docker unit active (SKIP when docker is not enabled)	60	-
+DKR-02	DKR	mainline-l4	blocker	mut	docker run hello-world	docker run --rm hello-world (pulls the image the first time)	output has "Hello from Docker!"	240	-
+DKR-03	DKR	mainline-l4	blocker	mut	published port reachable from the host	docker run -d -p 127.0.0.1:func.docker_port:80 busybox httpd; curl	curl returns the container page (nftables DNAT)	240	-
+DKR-04	DKR	mainline-l4	blocker	mut	docker build	docker build of a two-line Dockerfile, run the image	image builds and prints its marker	300	-
+DKR-05	DKR	mainline-l4	blocker	mut	docker compose with two services	docker compose -p xvf-compose up -d; exec client wget http://web/	client reaches web by service name	300	-
+DKR-06	DKR	mainline-l4	blocker	mut	container DNS	docker run busybox nslookup func.dns_name	name resolves from inside a container	180	-
+DKR-07	DKR	mainline-l4	blocker	mut	container egress through the nftables NAT	docker run busybox wget func.egress_url	HTTP 2xx from inside a container	180	-
+DKR-08	DKR	mainline-l4	blocker	mut	cleanup leaves nothing behind	docker ps -a / network ls --filter label=xavier-functional=1, name=xvf-	no leftover container or network (images stay cached)	120	-
+LAN-01	LAN	primary,mainline-l4	blocker	func	link, address, default gateway	/sys/class/net speed, ip addr, ip route, ping -c3 gateway	eth0 up at net.speed_mbps, IPv4 present, gateway 0% loss and < 20 ms	60	-
+LAN-02	LAN	primary,mainline-l4	blocker	func	DNS through systemd-resolved	getent hosts, resolvectl query func.dns_name	both resolve	60	-
+LAN-03	LAN	primary,mainline-l4	blocker	func	NTP synchronised, clock sane	timedatectl show	NTPSynchronized=yes, clock after identity.clock_floor_epoch	30	-
+LAN-04	LAN	primary,mainline-l4	warn	func	LAN HTTP throughput sanity (iperf-free)	curl of a large file from the workstation (run_on_board.sh serves one; --lan-url URL)	>= net.http_min_mbps Mbit/s (SKIP without a URL)	150	-
+LAN-05	LAN	primary,mainline-l4	blocker	func	HTTPS egress	curl -I https://func.dns_name/	HTTP 200/301/302	60	-
+STG-01	STG	primary,mainline-l4	blocker	mut	NVMe throughput: sequential write/read (fio when installed, else dd O_DIRECT)	func.io_mib MiB file in /var/tmp, removed afterwards	write >= storage.seq_write_min_mbps and read >= storage.seq_read_min_mbps MB/s	200	-
+STG-02	STG	primary,mainline-l4	blocker	mut	fstrim of the root filesystem	fstrim -v /	succeeds and reports the trimmed size	150	-
+STG-03	STG	primary,mainline-l4	blocker	func	NVMe SMART health	smartctl -H, nvme smart-log -o json	PASSED, critical_warning 0, media_errors 0, wear < nvme.pct_used_warn, < 70 C; unsafe shutdowns recorded	60	-
+STG-04	STG	primary,mainline-l4	blocker	func	root filesystem clean, rw, no recorded errors	dumpe2fs -h, mountinfo	state clean, no FS Error count, mounted rw	60	-
+SND-01	SND	mainline-l4	blocker	func	HDMI ELD published by the TV	/proc/asound/card*/eld#*	eld_valid 1 with a monitor name and short audio descriptors	30	-
+SND-02	SND	mainline-l4	blocker	func	PipeWire sink for the TV exists	wpctl status, pactl list sinks (Description contains the ELD monitor name)	the sink exists	60	desktop
+SND-03	SND	mainline-l4	blocker	mut	a stream goes RUNNING while a quiet tone plays on the TV sink	ffmpeg sine 440 Hz 3 s, paplay --device=SINK --volume=8000, pactl list short sinks	sink RUNNING during the tone, paplay exit 0; audibility is MAN-01	90	desktop
+INP-01	INP	mainline-l4	blocker	mut	synthetic input: uinput keyboard and mouse reach Hyprland (ydotool)	sweep_desktop.sh --only I (I01..I03)	no FAIL line	300	desktop
+INP-02	INP	primary,mainline-l4	warn	func	physical USB keyboard and mouse present	/proc/bus/input/devices blocks with Phys=usb- and kbd / mouse handlers	both present; WARN when absent (headless boards are normal)	30	-
+THM-01	THM	primary,mainline-l4	blocker	func	idle temperatures and the fan	/sys/class/thermal/*/temp, pwmfan hwmon	every zone <= thermal.idle_max_c; fan hwmon present (WARN otherwise)	30	-
+THM-02	THM	primary,mainline-l4	blocker	mut	temperatures under 20 s of all-core load; fan reaction	one busy `sh` per CPU under timeout -s KILL, thermal zones every 2 s	peak <= thermal.load_max_c; fan not stuck at 0 above 55 C (WARN)	90	-
+THM-03	THM	mainline-l4	blocker	mut	GPU clock stays under the 15 W cap while CUDA runs	cuda_sanity with devfreq cur_freq sampled every 0.2 s, xavier-gpu-cap status	cap in effect, limits == gpu.cap_min_hz..gpu.cap_max_hz, peak <= cap	400	gpu
+THM-04	THM	primary,mainline-l4	blocker	mut	EMC (DRAM) clock stays pinned under load	/sys/kernel/debug/bpmp/debug/clk/emc/rate before and after an 8 s all-core load	== emc.rate_hz both times	90	-
+THM-05	THM	primary,mainline-l4	warn	func	power monitors answer	/sys/class/hwmon ina3221 in*_label in*_input curr*_input	rails readable (WARN otherwise)	30	-
+PKF-01	PKF	primary,mainline-l4	blocker	func	files of our packages are intact	pacman -Qk of packages.ours + omarchy.packages (installed ones)	no package with missing files	400	-
+PKF-02	PKF	primary,mainline-l4	blocker	func	pacman database consistent	pacman -Dk	"No database errors have been found"	150	-
+PKF-03	PKF	primary,mainline-l4	blocker	func	lock files describe the installed system	xavier-validate --only PKG-03,PKG-04,OMA-15 (tier 1)	no FAIL	200	-
+CUF-01	CUF	primary,mainline-l4	blocker	func	CUDA sanity: sm_72 device, vector add, cuBLAS SGEMM	data/cuda_sanity.cu built with CUDA 12.2 nvcc (cached in /var/tmp), run on the GPU	DEVICE sm=7.2, VECADD PASS, SGEMM PASS	450	gpu
+CUF-02	CUF	primary,mainline-l4	blocker	func	extended CUDA suite (CUDX-01..24 without the memory stress)	cuda-extended/run.sh --no-stress as the desktop user (artifact: cuda-extended.json/.tsv); SKIP while the suite is absent	run.sh exit 0	1800	gpu
+CUF-03	CUF	primary,mainline-l4	blocker	func	extended CUDA suite: 16 GiB memory stress	cuda-extended/run.sh --only STRESS	run.sh exit 0 (opt-in: --deep)	1800	deep,gpu
+CMA-02	CMA	mainline-l4	blocker	func	CMA pool at session end: no drift since CMA-01 (display modesets, CUDA, containers must give CMA back)	/proc/meminfo CmaFree (last test of the run) vs <artifacts>/cma.start; per-test CmaFree in <artifacts>/cma-per-test.tsv	CmaFree lost <= display.cma_leak_max_mib (64 MiB)	30	-
+MAN-01	MAN	mainline-l4	warn	manual	AUDIBILITY of the HDMI audio (cannot be automated)	run SND-03 and listen at the TV (input = the Xavier HDMI, volume up)	you hear a 440 Hz tone for 3 s from the TV speakers	0	-
+MAN-02	MAN	mainline-l4	warn	manual	TV PICTURE quality	look at the TV after DSP-03..07	desktop (wallpaper + bar) sharp at 1080p60, no flicker or blank, no overscan/cut-off edges; back to the same picture after the 4K and DPMS tests	0	-
+MAN-03	MAN	mainline-l4	warn	manual	PHYSICAL HOTPLUG of HDMI and USB	unplug the HDMI cable, wait 5 s, replug; plug a USB keyboard/mouse	the desktop reappears within ~10 s without a reboot (no oops in dmesg); typing and mouse reach the desktop	0	-
+MAN-04	MAN	mainline-l4	warn	manual	COLD BOOT without the key (track G S8 drill)	power off, unplug the rescue key, power on, press nothing on the serial console	the L4 Hyprland desktop appears by itself in ~1 min (DEFAULT label, ADR 0013); then run this tier to completion	0	-
+MAN-05	MAN	mainline-l4	warn	manual	typing on a physical USB keyboard	plug a keyboard (INP-02 passes), press Super+Return, type text	a terminal opens and the typed text is echoed	0	-
+MAN-06	MAN	mainline-l4	warn	manual	RESCUE and fallback entries boot	serial attached, power cycle, menu digit 1 (arch-usb) then digit 0 (primary), then back to the DEFAULT	each entry reaches a login prompt; run tier 1 --profile rescue / primary there (ADR 0013 boot discipline, one boot per approval)	0	-

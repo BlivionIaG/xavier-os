@@ -1,0 +1,39 @@
+---
+# xavier_power — set nvpmodel to MAXN, apply jetson_clocks, install
+# jetson-stats for monitoring. Idempotent.
+
+- name: read current nvpmodel mode
+  ansible.builtin.command: nvpmodel -q
+  register: nvpmodel_before
+  changed_when: false
+  failed_when: false
+
+- name: set nvpmodel to mode {{ nvpmodel_mode }}
+  ansible.builtin.command: "nvpmodel -m {{ nvpmodel_mode }}"
+  when:
+    - nvpmodel_before.rc is defined
+    - nvpmodel_before.rc == 0
+  changed_when: true
+  notify: log nvpmodel change
+
+- name: apply jetson_clocks
+  ansible.builtin.command: jetson_clocks
+  changed_when: false  # always idempotent; reflash counts as already-applied
+
+- name: install jetson-stats (jtop) for monitoring
+  ansible.builtin.pip:
+    name: jetson-stats
+    state: present
+    executable: pip3
+  environment:
+    PIP_NO_CACHE_DIR: "1"
+  changed_when: false  # apt-recorded is idempotent
+
+- name: show final power state
+  ansible.builtin.command: nvpmodel -q
+  register: nvpmodel_after
+  changed_when: false
+
+- name: debug
+  ansible.builtin.debug:
+    msg: "{{ nvpmodel_after.stdout_lines | select('match', 'NV Power Mode') | list }}"

@@ -1,0 +1,77 @@
+From 9883e30cb7ecd179b078f8559530d85016e02912 Mon Sep 17 00:00:00 2001
+From: OmarchyDesktop <omarchydesktop@xavier.local>
+Date: Fri, 13 Nov 2026 09:59:42 +0100
+Subject: [PATCH] Jetson: render the shell and every client on llvmpipe over
+ wl_shm, the compositor through the KMS device
+
+On a Jetson AGX Xavier with the mainline kernel (tegra-drm, device tree
+nvidia,tegra194) Mesa has no driver for the GPU, and two Mesa settings are
+needed that cannot be one environment:
+
+- Hyprland (aquamarine) opens the DRM device itself. Mesa's EGL picks the
+  "tegra" gallium driver for it, which has no GPU behind it ("DRI2: failed to
+  create screen"), and Hyprland aborts. MESA_LOADER_DRIVER_OVERRIDE=kms_swrast
+  (set for the session by the platform: uwsm env.d) makes it render with
+  llvmpipe into KMS dumb buffers. LIBGL_ALWAYS_SOFTWARE=1 as well breaks it:
+  Mesa then lists only its software EGL device, and aquamarine looks for one
+  with a DRM node ("no matching devices found").
+- Its clients get the render node from the compositor. kms_swrast cannot create
+  dumb buffers on it (DRM_IOCTL_MODE_CREATE_DUMB: Permission denied) and
+  Quickshell crash-loops, with no bar and no background. With
+  LIBGL_ALWAYS_SOFTWARE=1 they render with llvmpipe over wl_shm.
+
+So the variable is added for everything Hyprland starts only once its own
+renderer exists. The handler is registered before autostart's, so it runs
+first at hyprland.start; `uwsm app` clients inherit Hyprland's environment and
+the systemd user manager gets it from autostart's dbus-update-activation-
+environment.
+---
+ default/hypr/jetson-session.lua | 27 +++++++++++++++++++++++++++
+ default/hypr/omarchy.lua        |  1 +
+ 2 files changed, 28 insertions(+)
+ create mode 100644 default/hypr/jetson-session.lua
+
+diff --git a/default/hypr/jetson-session.lua b/default/hypr/jetson-session.lua
+new file mode 100644
+index 00000000..016a172b
+--- /dev/null
++++ b/default/hypr/jetson-session.lua
+@@ -0,0 +1,27 @@
++-- A Jetson (omarchy-hw-platform: aarch64-jetson) draws everything on the CPU: Mesa has no driver for the GPU.
++--
++-- Hyprland renders through MESA_LOADER_DRIVER_OVERRIDE=kms_swrast, which the session environment sets (llvmpipe into KMS dumb
++-- buffers; without it Mesa's EGL picks the "tegra" driver and Hyprland aborts). It cannot also have LIBGL_ALWAYS_SOFTWARE=1:
++-- Mesa then lists only its software EGL device and aquamarine finds none with a DRM node. Its clients need exactly that variable:
++-- they are handed the render node, where kms_swrast cannot create dumb buffers (DRM_IOCTL_MODE_CREATE_DUMB: Permission denied,
++-- a Quickshell crash loop). So it is added for what Hyprland starts, once its own renderer exists.
++--
++-- This handler is registered before autostart.lua's, so it runs first at hyprland.start.
++local paths = require("default.hypr.paths")
++
++local function platform()
++  local pipe = io.popen(o.shell_quote(paths.omarchy_path .. "/bin/omarchy-hw-platform") .. " 2>/dev/null")
++  if not pipe then
++    return ""
++  end
++
++  local name = pipe:read("*l") or ""
++  pipe:close()
++  return name
++end
++
++if platform() == "aarch64-jetson" then
++  hl.on("hyprland.start", function()
++    hl.env("LIBGL_ALWAYS_SOFTWARE", "1")
++  end)
++end
+diff --git a/default/hypr/omarchy.lua b/default/hypr/omarchy.lua
+index 5c18efb0..26074311 100644
+--- a/default/hypr/omarchy.lua
++++ b/default/hypr/omarchy.lua
+@@ -6,2 +6,3 @@ local require_optional = require("default.hypr.require_optional")
+ -- Use Omarchy defaults, but don't edit these directly.
++require("default.hypr.jetson-session")
+ require("default.hypr.autostart")
+-- 
+2.55.0
+

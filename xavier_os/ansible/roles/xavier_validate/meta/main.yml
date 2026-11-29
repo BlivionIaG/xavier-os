@@ -1,0 +1,12 @@
+---
+galaxy_info:
+  role_name: xavier_validate
+  author: ReproPipeline
+  description: "Xavier OS (Arch Linux ARM on the Jetson AGX Xavier): ship and run xavier-validate"
+  license: Proprietary
+  min_ansible_version: "2.19"
+  platforms:
+    - name: ArchLinux
+      versions: [all]
+  galaxy_tags: [xavier, archlinux]
+dependencies: []

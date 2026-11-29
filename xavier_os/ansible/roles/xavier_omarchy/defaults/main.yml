@@ -1,0 +1,21 @@
+---
+# xavier_omarchy - the Omarchy desktop (Hyprland, CPU rendering) through scripts/omarchy/install_omarchy_desktop.sh (owner: OmarchyInstall).
+# The script is the single implementation (idempotent, state in /var/lib/xavier-omarchy, reversed by remove_omarchy_desktop.sh); this role ships
+# it, previews it with --dry-run (check mode) and runs it. It touches nothing below /boot and never changes the power mode.
+
+xavier_lib_dir: /usr/local/libexec/xavier-os
+xavier_os_dir: "{{ playbook_dir }}/.."
+xavier_in_container: false
+
+xavier_omarchy_user: "{{ xavier_user }}"
+# off = SDDM not enabled; l2 = autologin ONLY on the mainline "xavier" kernels (menu entry arch-mainline-L2), see the script header
+xavier_omarchy_autostart: "off"
+# directory ON THE TARGET with omarchy-desktop-*.pkg.tar.* and omarchy-jetson-platform-*.pkg.tar.* (+ optional SHA256SUMS), or empty when the
+# packages are already in /var/lib/xavier-repo. `make packages` leaves them in $XB/repo on the builder: copy with xavier_omarchy_pkg_src.
+xavier_omarchy_pkg_dir: ""
+# optional directory on the machine running ansible whose omarchy*.pkg.tar.* + SHA256SUMS are copied to xavier_omarchy_pkg_dir
+xavier_omarchy_pkg_src: ""
+xavier_omarchy_sync: "yes"
+xavier_omarchy_extra_args: []
+# the marker the script writes when it finished; used to report "already installed" in check mode
+xavier_omarchy_state_file: /var/lib/xavier-omarchy/installed.env

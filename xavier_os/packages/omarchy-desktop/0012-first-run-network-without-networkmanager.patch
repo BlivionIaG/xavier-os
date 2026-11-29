@@ -1,0 +1,160 @@
+From bd43dc3f101aef6de1f52b2447e24672e4ad39d4 Mon Sep 17 00:00:00 2001
+From: OmarchyDesktop <omarchydesktop@xavier.local>
+Date: Fri, 13 Nov 2026 10:04:09 +0100
+Subject: [PATCH] Check first-run connectivity through the kernel without
+ NetworkManager
+
+install/user/first-run/wifi.sh asks nm-online whether the machine is
+online. A machine that runs systemd-networkd instead (a wired-only board
+such as the Jetson AGX Xavier, where NetworkManager would take over a
+MAC-pinned DHCP lease) has no NetworkManager to ask: nm-online reports
+offline forever, the "Setup Wi-Fi" toast leads nowhere, and every later
+first-run prompt (agent and fingerprint setup, the update notice) waits
+for a connection that already exists.
+
+NetworkManager now counts as absent only when it is neither enabled nor
+active; then the kernel's routing table answers (ip route get). A machine
+where NetworkManager is enabled keeps waiting for it, even while it is
+still starting, exactly as before.
+
+first-run-test.sh covers NetworkManager running, enabled but still
+starting, and absent with and without a route. It fails on the base
+branch, where nm-online never succeeds without NetworkManager.
+
+Co-authored-by: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ install/user/first-run/wifi.sh | 53 ++++++++++++++++++++++++++++++----
+ test/shell.d/first-run-test.sh | 47 +++++++++++++++++++++++++++++-
+ 2 files changed, 94 insertions(+), 6 deletions(-)
+
+diff --git a/install/user/first-run/wifi.sh b/install/user/first-run/wifi.sh
+index 57edc615..797dfa8d 100644
+--- a/install/user/first-run/wifi.sh
++++ b/install/user/first-run/wifi.sh
+@@ -29,2 +29,46 @@ notify_wifi() {
+ 
++# NetworkManager is the default network manager and the only thing nm-online
++# can ask. A machine that runs another one (systemd-networkd on a wired-only
++# board such as the Jetson, where NetworkManager would take over a MAC-pinned
++# DHCP lease) has none to ask: nm-online then calls it offline forever, the
++# "Setup Wi-Fi" toast leads nowhere and every later prompt stays held back.
++# There the kernel's routing table is the answer. NetworkManager counts as
++# absent only when it is neither enabled nor active, so a machine where it is
++# the configured manager keeps asking it, even while it is still starting.
++network_manager_running() {
++  systemctl is-enabled --quiet NetworkManager.service ||
++    systemctl is-active --quiet NetworkManager.service
++}
++
++# Block until the network manager has tried every connection it could bring up.
++network_settle() {
++  if network_manager_running; then
++    nm-online -q -s -t 30
++  else
++    local waited=0
++    until ip route get 1.1.1.1 &>/dev/null || (( waited >= 30 )); do
++      sleep 1
++      waited=$((waited + 1))
++    done
++  fi
++}
++
++network_online() {
++  if network_manager_running; then
++    nm-online -q -x -t 30
++  else
++    ip route get 1.1.1.1 &>/dev/null
++  fi
++}
++
++# Hold until a link lands, however long that takes.
++network_wait_forever() {
++  if network_manager_running; then
++    # nm-online has no "forever", so wait out its timeout as often as needed.
++    until nm-online -q -t 86400; do :; done
++  else
++    until ip route get 1.1.1.1 &>/dev/null; do sleep 10; done
++  fi
++}
++
+ announce_network() {
+@@ -34,3 +78,3 @@ announce_network() {
+   # is the first moment the answer means anything.
+-  nm-online -q -s -t 30
++  network_settle
+ 
+@@ -38,8 +82,7 @@ announce_network() {
+   # a laptop with nothing to connect to gets prompted immediately.
+-  if ! nm-online -q -x -t 30; then
++  if ! network_online; then
+     notify_wifi
+     # Nothing to install or update until a link lands, so hold those prompts
+-    # for however long that takes. nm-online has no "forever", so wait out its
+-    # timeout as often as needed.
+-    until nm-online -q -t 86400; do :; done
++    # for however long that takes.
++    network_wait_forever
+   fi
+diff --git a/test/shell.d/first-run-test.sh b/test/shell.d/first-run-test.sh
+index fa915bd2..ba92b3fb 100644
+--- a/test/shell.d/first-run-test.sh
++++ b/test/shell.d/first-run-test.sh
+@@ -33,2 +33,8 @@ cat >"$mock_bin/systemctl" <<'SH'
+ #!/bin/bash
++# The network manager questions first run asks; OMARCHY_TEST_NM is active
++# (enabled and running), starting (enabled, not yet active) or absent.
++if [[ $1 == is-enabled || $1 == is-active ]]; then
++  [[ ${OMARCHY_TEST_NM:-active} == active || (${OMARCHY_TEST_NM:-active} == starting && $1 == is-enabled) ]]
++  exit
++fi
+ [[ $* != *"$OMARCHY_TEST_MISSING_UNIT"* ]] || exit 1
+@@ -69,3 +75,4 @@ cat >"$mock_bin/nm-online" <<'SH'
+ #!/bin/bash
+-exit 0
++echo "nm-online $*" >>"$OMARCHY_TEST_CALLS"
++exit "${OMARCHY_TEST_NM_ONLINE:-0}"
+ SH
+@@ -121,2 +128,40 @@ pass "first run offers an update only when there is one"
+ 
++# nm-online asks NetworkManager, so on a machine that runs another manager (a
++# wired-only board on systemd-networkd) it reads offline forever and the Wi-Fi
++# toast leads nowhere. There first run asks the kernel for a route instead, but
++# never while NetworkManager is enabled, even when it is still starting.
++# OMARCHY_TEST_ROUTE is "up", or "after-toast" for a user who connects when asked.
++cat >"$mock_bin/ip" <<'SH'
++#!/bin/bash
++echo "ip $*" >>"$OMARCHY_TEST_CALLS"
++[[ $OMARCHY_TEST_ROUTE == up ]] || grep -q 'firstRun.wifiTitle' "$OMARCHY_TEST_CALLS"
++SH
++printf '#!/bin/bash\n' >"$mock_bin/sleep"
++chmod +x "$mock_bin/ip" "$mock_bin/sleep"
++
++# Arguments: NetworkManager's state, the route's state, and nm-online's exit
++# status. A run that hangs fails.
++first_run_network() {
++  : >"$test_tmp/calls"
++  OMARCHY_PATH="$checkout" PATH="$mock_bin:$PATH" OMARCHY_TEST_CALLS="$test_tmp/calls" \
++    OMARCHY_TEST_NM="$1" OMARCHY_TEST_ROUTE="$2" OMARCHY_TEST_NM_ONLINE="$3" \
++    OMARCHY_TEST_OMARCHY_UPDATE=1 OMARCHY_TEST_CHECKUPDATES=0 \
++    timeout 20 bash -c 'source "$1"; wait' _ "$ROOT/install/user/first-run/wifi.sh"
++}
++wifi_toasts() { grep -c 'firstRun.wifiTitle' "$test_tmp/calls" || true; }
++
++first_run_network active after-toast 0 || fail "first run finishes with NetworkManager running"
++[[ $(wifi_toasts) == 0 ]] && ! grep -q '^ip ' "$test_tmp/calls" ||
++  fail "first run asks only NetworkManager while it runs"
++first_run_network starting after-toast 0 || fail "first run finishes while NetworkManager is starting"
++[[ $(wifi_toasts) == 0 ]] && ! grep -q '^ip ' "$test_tmp/calls" ||
++  fail "first run keeps asking NetworkManager while it is enabled but still starting"
++first_run_network absent up 1 || fail "first run finishes without NetworkManager"
++[[ $(wifi_toasts) == 0 ]] && ! grep -q '^nm-online' "$test_tmp/calls" && grep -q '^ip route get' "$test_tmp/calls" ||
++  fail "first run asks the kernel for a route without NetworkManager" "$(<"$test_tmp/calls")"
++first_run_network absent after-toast 1 || fail "first run finishes once a route appears"
++[[ $(wifi_toasts) == 1 ]] || fail "first run prompts for Wi-Fi once when there is no route" "$(<"$test_tmp/calls")"
++grep -Fq -- 'omarchy-update' "$test_tmp/calls" || fail "first run goes on once a route appears"
++pass "first run asks NetworkManager when it is enabled and the kernel when it is not"
++
+ # Choosing an agent installs it, so the invitation waits for a connection, not
+-- 
+2.55.0
+

@@ -1,0 +1,12 @@
+---
+galaxy_info:
+  role_name: xavier_cuda
+  author: ReproPipeline
+  description: "Xavier OS (Arch Linux ARM on the Jetson AGX Xavier): pure CUDA 12.6 stack on L4T R36.5.2 from the local [xavier-os] repo"
+  license: Proprietary
+  min_ansible_version: "2.19"
+  platforms:
+    - name: ArchLinux
+      versions: [all]
+  galaxy_tags: [xavier, archlinux]
+dependencies: []

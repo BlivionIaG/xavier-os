@@ -1,0 +1,70 @@
+#!/bin/sh
+# xavier-cuda-env - run one command with the CUDA toolkit and driver-library set that matches the running kernel.
+#   xavier-cuda-env ./deviceQuery            xavier-cuda-env --print     (eval "$(xavier-cuda-env --print)")
+#   xavier-cuda-env --cuda 12.2 ./deviceQuery  explicit 12.2 on an R36 boot (the escape hatch)
+# R35 boot (stock kernel): identical to `cuda-12.2-env` (12.2 compat libcuda first, the R35 pairing): this wrapper just execs it.
+# R36 boot (6.18.x-gpu, R36.5.2 libs; E3): CUDA 12.6.85 is the default when installed (ADR 0024); the wrapper execs
+#   xavier-cuda-12.6-env. Without 12.6 the 12.2 behaviour remains: the R35-paired compat dir is NEVER used, LD_LIBRARY_PATH gets only
+#   the CUDA 12.2 lib64 and the optional R36_CUDA_COMPAT dir. The 12.2 branch keeps the 12.2.5.6 cuBLAS; the 12.6 branch uses the
+#   native R36 driver. `--cuda 12.2` forces the 12.2 branch on an R36 boot.
+# Why a wrapper: `cuda-12.2-env` (package cuda-runtime-12-2) prepends /usr/local/cuda-12.2/compat unconditionally; on an R36 boot that
+# libcuda would sit on top of R36 libnvrm_* it was never built for.
+set -eu
+usage() { echo "usage: xavier-cuda-env [--cuda 12.2|12.6] [--print] CMD [ARGS...]" >&2; exit 2; }
+cuda='' print=''
+while [ $# -gt 0 ]; do
+  case $1 in
+    --cuda) [ $# -ge 2 ] || usage; cuda=$2; shift 2 ;;
+    --print) print=1; shift ;;
+    *) break ;;
+  esac
+done
+case $cuda in '' | 12.2 | 12.6) ;; *) echo "xavier-cuda-env: --cuda $cuda: expected 12.2 or 12.6" >&2; exit 2 ;; esac
+ETC=${XAVIER_ETC:-/etc}
+v=
+if [ -r "${XAVIER_RUN:-/run/xavier}/userland" ]; then read -r v <"${XAVIER_RUN:-/run/xavier}/userland" || v=; fi
+[ -n "$v" ] || v=$(xavier-userland-select print 2>/dev/null || echo r35)
+
+if [ "$v" != r36 ]; then
+  [ "$cuda" = 12.6 ] && { echo "xavier-cuda-env: CUDA 12.6 needs the R36 userland (current: $v)" >&2; exit 2; }
+  if [ -n "$print" ]; then exec cuda-12.2-env --print; fi
+  [ $# -gt 0 ] || usage
+  exec cuda-12.2-env "$@"
+fi
+
+if [ "$cuda" = 12.6 ] || { [ -z "$cuda" ] && [ -x "${XAVIER_CUDA_126:-/usr/local/cuda-12.6}/bin/nvcc" ] && [ -f "${XAVIER_CUDA_HEADERS:-/usr/local/cuda-host-headers-2.35/usr/include}/features.h" ]; }; then
+  if [ -n "$print" ]; then exec xavier-cuda-12.6-env --print; fi
+  [ $# -gt 0 ] || usage
+  exec xavier-cuda-12.6-env "$@"
+fi
+if [ -n "$print" ]; then set -- --print "$@"; fi
+CUDA_HOME=/usr/local/cuda-12.2
+
+compat=native
+if [ -r "$ETC/xavier/userland.conf" ]; then compat=$(R36_CUDA_COMPAT=native; . "$ETC/xavier/userland.conf"; echo "$R36_CUDA_COMPAT"); fi
+case $compat in
+  native) front= ;;
+  12.6 | 12.9) front=/usr/local/cuda-$compat/compat: ;;
+  *) echo "xavier-cuda-env: R36_CUDA_COMPAT=$compat: expected native, 12.6 or 12.9" >&2; exit 2 ;;
+esac
+# keep whatever LD_LIBRARY_PATH the caller has, minus every /usr/local/cuda-*/compat entry
+rest=${LD_LIBRARY_PATH:-} keep=
+while [ -n "$rest" ]; do
+  e=${rest%%:*}
+  case $rest in *:*) rest=${rest#*:} ;; *) rest= ;; esac
+  case $e in /usr/local/cuda-*/compat | '') ;; *) keep=${keep:+$keep:}$e ;; esac
+done
+llp="${front}$CUDA_HOME/lib64${keep:+:$keep}"
+if [ "${1:-}" = "--print" ]; then
+  echo "export CUDA_HOME=$CUDA_HOME CUDA_PATH=$CUDA_HOME"
+  echo "export PATH=$CUDA_HOME/bin:\$PATH"
+  echo "export LD_LIBRARY_PATH=$llp"
+  [ ! -x /usr/bin/g++-12 ] || echo "export NVCC_APPEND_FLAGS=\"-ccbin /usr/bin/g++-12\${NVCC_APPEND_FLAGS:+ \$NVCC_APPEND_FLAGS}\" CUDAHOSTCXX=/usr/bin/g++-12"
+  exit 0
+fi
+[ $# -gt 0 ] || { echo "usage: xavier-cuda-env [--print] CMD [ARGS...]" >&2; exit 2; }
+export CUDA_HOME CUDA_PATH=$CUDA_HOME
+export PATH="$CUDA_HOME/bin:$PATH"
+export LD_LIBRARY_PATH=$llp
+[ ! -x /usr/bin/g++-12 ] || { export NVCC_APPEND_FLAGS="-ccbin /usr/bin/g++-12${NVCC_APPEND_FLAGS:+ $NVCC_APPEND_FLAGS}" CUDAHOSTCXX=/usr/bin/g++-12; }
+exec "$@"

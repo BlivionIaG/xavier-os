@@ -1,0 +1,10 @@
+---
+# ansible-lint of the Arch layer (ADR 0012): production profile. One rule is skipped on purpose:
+#   var-naming[no-role-prefix] - the six roles share ONE site-wide variable namespace (xavier_hostname, xavier_user, xavier_eth_mac,
+#   xavier_lib_dir, xavier_os_dir, xavier_in_container, ...) that group_vars/all.yml sets once; per-role prefixes would force the same
+#   fact to be repeated six times. Role-local variables still carry the role name (xavier_boot_labels, xavier_cuda_packages, ...).
+profile: production
+skip_list:
+  - var-naming[no-role-prefix]
+exclude_paths:
+  - .cache/

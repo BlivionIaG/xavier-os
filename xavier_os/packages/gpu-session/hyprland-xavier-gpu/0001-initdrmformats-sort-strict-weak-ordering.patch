@@ -1,0 +1,31 @@
+From: Xavier OS <noreply@invalid>
+Subject: [PATCH] OpenGL: sort the EGL modifiers with a strict weak ordering (crash with more than 16 modifiers)
+
+PROPOSED for upstream hyprwm/Hyprland (0.57.2, src/render/OpenGL.cpp CHyprOpenGLImpl::initDRMFormats). Measured on the Jetson AGX Xavier
+(report 33 §11.4): with NVIDIA's 24 renderable + LINEAR + INVALID modifiers for one format libstdc++'s std::sort leaves its guarded
+insertion-sort path (> 16 elements) and, because the comparator below returns true for every pair that is not (0 | DCC), i.e. comp(a, a)
+== true and comp(a, b) == comp(b, a) == true, it runs off the array: SIGSEGV in memchr() on the std::string of a garbage element
+(`a.second.contains("DCC")`), in CHyprOpenGLImpl::CHyprOpenGLImpl() at compositor start. Mesa GPUs expose fewer than 17 modifiers.
+
+The intent of the old code is "keep modifiers that are neither LINEAR nor DCC first, LINEAR / DCC last"; this states exactly that.
+With the fix the session no longer needs HYPRLAND_EGL_NO_MODIFIERS=1, and clients can negotiate NVIDIA's block-linear modifiers.
+---
+--- a/src/render/OpenGL.cpp
++++ b/src/render/OpenGL.cpp
+@@ -602,12 +602,10 @@
+         free(fmtName); // NOLINT(cppcoreguidelines-no-malloc)
+ 
+         mods.clear();
+-        std::ranges::sort(modifierData, [](const auto& a, const auto& b) {
+-            if (a.first == 0)
+-                return false;
+-            if (a.second.contains("DCC"))
+-                return false;
+-            return true;
++        // LINEAR and DCC modifiers go last; strict weak ordering: comp(a, b) is true only if a is "first-class" and b is not
++        const auto isLast = [](const auto& e) { return e.first == 0 || e.second.contains("DCC"); };
++        std::ranges::stable_sort(modifierData, [&isLast](const auto& a, const auto& b) {
++            return !isLast(a) && isLast(b);
+         });
+ 
+         for (auto const& [m, name] : modifierData) {

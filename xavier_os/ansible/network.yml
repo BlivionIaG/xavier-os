@@ -1,0 +1,9 @@
+---
+# network.yml - apply role xavier_network alone (ADR 0012). Check first:  ansible-playbook network.yml --check --diff
+- name: Xavier OS - xavier_network
+  hosts: "{{ xavier_hosts | default('xavier_os') }}"
+  become: true
+  gather_facts: true
+  roles:
+    - role: xavier_network
+      tags: [network]

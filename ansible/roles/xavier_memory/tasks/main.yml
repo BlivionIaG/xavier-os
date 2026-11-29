@@ -1,0 +1,69 @@
+---
+# xavier_memory — disable zram, create NVMe swap file, set swappiness.
+# Idempotent.
+
+- name: disable zram
+  ansible.builtin.systemd:
+    name: nvzramconfig
+    enabled: false
+    state: stopped
+  failed_when: false  # service may not exist on some images
+
+- name: check NVMe presence
+  ansible.builtin.stat:
+    path: /dev/nvme0n1
+  register: nvme_present
+
+- name: create swap directory
+  ansible.builtin.file:
+    path: "{{ swap_file_path | dirname }}"
+    state: directory
+    mode: "0755"
+  when: nvme_present.stat.exists
+
+- name: allocate swap file
+  ansible.builtin.command: "fallocate -l {{ swap_file_size }} {{ swap_file_path }}"
+  args:
+    creates: "{{ swap_file_path }}"
+  when: nvme_present.stat.exists
+
+- name: set swap permissions
+  ansible.builtin.file:
+    path: "{{ swap_file_path }}"
+    mode: "0600"
+  when: nvme_present.stat.exists
+
+- name: format swap
+  ansible.builtin.command: "mkswap {{ swap_file_path }}"
+  when: nvme_present.stat.exists
+  changed_when: false  # mkswap is idempotent if the file is unchanged
+
+- name: enable swap
+  ansible.builtin.command: "swapon {{ swap_file_path }}"
+  when: nvme_present.stat.exists
+  changed_when: false
+  failed_when: false  # already-on is fine
+
+- name: persist swap in fstab
+  ansible.builtin.lineinfile:
+    path: /etc/fstab
+    line: "{{ swap_file_path }}  none  swap  sw  0  0"
+    state: present
+  when: nvme_present.stat.exists
+
+- name: set vm.swappiness to {{ vm_swappiness }}
+  ansible.posix.sysctl:
+    name: vm.swappiness
+    value: "{{ vm_swappiness }}"
+    state: present
+    sysctl_set: true
+    reload: true
+
+- name: show memory + swap
+  ansible.builtin.command: free -h
+  register: meminfo
+  changed_when: false
+
+- name: debug memory
+  ansible.builtin.debug:
+    msg: "{{ meminfo.stdout_lines }}"

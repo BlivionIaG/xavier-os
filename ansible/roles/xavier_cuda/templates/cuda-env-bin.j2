@@ -1,0 +1,11 @@
+#!/bin/sh
+# {{ ansible_managed }}
+# Usage: cuda{{ xavier_cuda_version.split('.')[0] }}-env <command...>   run a command with CUDA {{ xavier_cuda_version }} + compat active
+#        eval "$(cuda{{ xavier_cuda_version.split('.')[0] }}-env --print)"  enable in the current shell
+CUDA_HOME=/usr/local/cuda-{{ xavier_cuda_version }}
+if [ "$1" = "--print" ]; then
+  echo "export CUDA_HOME=$CUDA_HOME PATH=$CUDA_HOME/bin:\$PATH LD_LIBRARY_PATH=$CUDA_HOME/compat:$CUDA_HOME/lib64\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
+  exit 0
+fi
+export CUDA_HOME PATH="$CUDA_HOME/bin:$PATH" LD_LIBRARY_PATH="$CUDA_HOME/compat:$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+exec "$@"

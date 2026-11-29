@@ -1,0 +1,15 @@
+[Unit]
+Description=NVIDIA nvpmodel (apply the default power mode from /etc/nvpmodel.conf)
+After=nvpower.service
+Requires=nvpower.service
+Before=network.target
+ConditionVirtualization=!container
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=LD_LIBRARY_PATH=/usr/lib/aarch64-linux-gnu/tegra
+ExecStart=/usr/bin/nvpmodel -f /etc/nvpmodel.conf
+
+[Install]
+WantedBy=multi-user.target

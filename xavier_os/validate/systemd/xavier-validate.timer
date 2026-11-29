@@ -1,0 +1,14 @@
+# xavier-validate.timer - run xavier-validate.service a few minutes after every boot (see the service file for install/undo).
+# Disabled by default: nothing in this repo enables it and it is not installed on the board. Owner: BaseValidation.
+
+[Unit]
+Description=Run the Xavier base-system validation after boot
+
+[Timer]
+# late enough that the desktop, networking and the EMC pin are settled; the service is Type=oneshot and cheap (no GPU work)
+OnBootSec=3min
+AccuracySec=30s
+Unit=xavier-validate.service
+
+[Install]
+WantedBy=timers.target

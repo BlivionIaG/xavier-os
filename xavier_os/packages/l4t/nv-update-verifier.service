@@ -1,0 +1,20 @@
+[Unit]
+Description=Mark this boot as good (nvbootctrl verify: resets the UEFI RootfsStatus retry counter)
+Documentation=https://github.com/OE4T/meta-tegra (nv_update_verifier), docs/decisions/0003-uefi-rootfs-status-unbootable.md
+After=local-fs.target nvpower.service
+# nvbootctrl talks to /dev/mem + efivars; meaningless inside a container.
+ConditionVirtualization=!container
+ConditionPathExists=/etc/nv_boot_control.conf
+ConditionPathExists=/sys/firmware/efi/efivars
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/nvbootctrl verify
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

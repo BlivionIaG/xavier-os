@@ -1,0 +1,41 @@
+---
+# xavier_cuda - pure CUDA 12.6.85 on the R36.5.2 userland (`*-gpu` mainline kernels, ADR 0024).
+# The packages come from the board's local [xavier-os] repo (built by `make packages`); this role verifies the set,
+# removes legacy cuda-*-12-2 packages if present, and checks environment files. It never changes the power mode (no MAXN, no nvpmodel, no jetson_clocks).
+
+xavier_cuda_packages:
+  - l4t-r36-jetson-cuda-runtime
+  - xavier-userland-select
+  - cuda-host-headers-2-35
+  - cuda-toolkit-12-6
+  - cuda-toolkit-12-6-extra
+  - cudnn-9-cuda-12-6
+  - cuda-debugger-12-6
+  - nsight-compute-12-6
+  - nsight-systems-12-6
+  - gcc12
+xavier_cuda_install_missing: true
+
+xavier_cuda_legacy_packages:
+  - cuda-toolkit-12-2
+  - cuda-compat-12-2
+  - cuda-runtime-12-2
+  - cuda-cublas-12-2
+  - cuda-cublas-dev-12-2
+  - cuda-math-libs-12-2
+  - cuda-math-libs-dev-12-2
+  - cuda-nvcc-12-2
+  - cuda-dev-12-2
+  - cuda-tools-12-2
+xavier_cuda_remove_legacy_122: true
+
+# files that must exist when the packages are installed (path -> owning package, for the message)
+xavier_cuda_files:
+  - { path: /etc/profile.d/xavier-userland.sh, pkg: xavier-userland-select }
+  - { path: /usr/bin/xavier-cuda-env, pkg: xavier-userland-select }
+  - { path: /usr/bin/xavier-cuda-12.6-env, pkg: cuda-toolkit-12-6 }
+  - { path: /usr/local/cuda-12.6/bin/nvcc, pkg: cuda-toolkit-12-6 }
+  - { path: /usr/local/cuda-host-headers-2.35/usr/include/features.h, pkg: cuda-host-headers-2-35 }
+  - { path: /usr/lib/aarch64-linux-gnu/nvidia/libcuda.so.1, pkg: l4t-r36-cuda }
+
+xavier_in_container: false

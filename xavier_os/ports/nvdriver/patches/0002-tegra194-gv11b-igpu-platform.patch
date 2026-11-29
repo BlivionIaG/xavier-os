@@ -1,0 +1,1718 @@
+diff --git i/kernel-open/Kbuild w/kernel-open/Kbuild
+index f7ec02f..8c96315 100644
+--- i/kernel-open/Kbuild
++++ w/kernel-open/Kbuild
+@@ -1,6 +1,6 @@
+ # Diagnostic module only. Deliberately does not produce NVIDIA driver names.
+ obj-m += nvidia_rs.o
+-nvidia_rs-y := nvidia/diagnostic.o nvidia/rmapi_node.o nvidia/uvm_node.o nvidia/uvm_iface_exports.o nvidia/modeset_iface_exports.o nvidia/pci_driver.o nvidia/gpu_owner.o nvidia/pci_adapter.o nvidia/dma_adapter.o nvidia/irq_adapter.o nvidia/clock_adapter.o nvidia/clock_store_adapter.o nvidia/registry_adapter.o nvidia/software_manager_adapter.o nvidia/nano_timer_adapter.o nvidia/event_work_adapter.o nvidia/scheduling_adapter.o nvidia/thread_adapter.o nvidia/thread_state_adapter.o nvidia/memory_copy.o nvidia/rom_buffer.o nvidia/rom_fw_adapter.o nvidia/rom_acpi_adapter.o nvidia/rust-core.o
++nvidia_rs-y := nvidia/diagnostic.o nvidia/rmapi_node.o nvidia/uvm_node.o nvidia/uvm_iface_exports.o nvidia/modeset_iface_exports.o nvidia/pci_driver.o nvidia/platform_driver.o nvidia/gpu_owner.o nvidia/pci_adapter.o nvidia/dma_adapter.o nvidia/irq_adapter.o nvidia/clock_adapter.o nvidia/clock_store_adapter.o nvidia/registry_adapter.o nvidia/software_manager_adapter.o nvidia/nano_timer_adapter.o nvidia/event_work_adapter.o nvidia/scheduling_adapter.o nvidia/thread_adapter.o nvidia/thread_state_adapter.o nvidia/memory_copy.o nvidia/rom_buffer.o nvidia/rom_fw_adapter.o nvidia/rom_acpi_adapter.o nvidia/rust-core.o
+ # Record Kbuild command metadata for modpost, as with shipped binary objects.
+ quiet_cmd_rustcopy = RUSTOBJ $@
+       cmd_rustcopy = cp $< $@
+diff --git i/kernel-open/nvidia/pci_driver.c w/kernel-open/nvidia/pci_driver.c
+index 620f933..8caddc3 100644
+--- i/kernel-open/nvidia/pci_driver.c
++++ w/kernel-open/nvidia/pci_driver.c
+@@ -8,6 +8,7 @@
+ #include <linux/string.h>
+ #include "pci_adapter.h"
+ #include "pci_driver.h"
++#include "platform_driver.h"
+ #include "gpu_owner.h"
+ #include "rmapi_node.h"
+ extern bool nv_rs_pci_admitted(u8 class, u32 subclass, u16 vendor, u16 device,
+@@ -340,11 +341,20 @@ int nv_rs_pci_driver_register(void)
+     error = nv_rs_gpu_owner_queue_init();
+     if (error) return error;
+     error = pci_register_driver(&nv_rs_driver);
+-    if (error) nv_rs_gpu_owner_queue_destroy();
++    if (error) {
++        nv_rs_gpu_owner_queue_destroy();
++        return error;
++    }
++    error = nv_rs_platform_driver_register();
++    if (error) {
++        pci_unregister_driver(&nv_rs_driver);
++        nv_rs_gpu_owner_queue_destroy();
++    }
+     return error;
+ }
+ void nv_rs_pci_driver_unregister(void)
+ {
++    nv_rs_platform_driver_unregister();
+     pci_unregister_driver(&nv_rs_driver);
+     /* External GPU leases pin the module. Base-only removal may queue cleanup
+      * during exit; the owner queue waits for every pending timer/worker owner. */
+diff --git i/kernel-open/nvidia/platform_driver.c w/kernel-open/nvidia/platform_driver.c
+new file mode 100644
+index 0000000..931826e
+--- /dev/null
++++ w/kernel-open/nvidia/platform_driver.c
+@@ -0,0 +1,678 @@
++// SPDX-License-Identifier: GPL-2.0
++/* Opt-in Tegra194 internal GV11B (0x15b, nvidia,gv11b) platform driver shim. */
++#ifdef NV_RS_PLATFORM_HOST_FIXTURE
++#include <limits.h>
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++typedef uint32_t u32;
++typedef uint64_t u64;
++typedef uint64_t resource_size_t;
++#define __iomem
++#define __init
++#define __exit
++#ifndef ENOENT
++#define ENOENT 2
++#endif
++#ifndef EIO
++#define EIO 5
++#endif
++#ifndef ENXIO
++#define ENXIO 6
++#endif
++#ifndef ENOMEM
++#define ENOMEM 12
++#endif
++#ifndef ENODEV
++#define ENODEV 19
++#endif
++#ifndef EINVAL
++#define EINVAL 22
++#endif
++#ifndef ERANGE
++#define ERANGE 34
++#endif
++#ifndef U32_MAX
++#define U32_MAX UINT32_MAX
++#endif
++#ifndef GFP_KERNEL
++#define GFP_KERNEL 0
++#endif
++#ifndef IORESOURCE_MEM
++#define IORESOURCE_MEM 0x00000200U
++#endif
++#define DMA_BIT_MASK(bits) ((bits) == 64 ? UINT64_MAX : ((1ULL << (bits)) - 1ULL))
++#define READ_ONCE(v) (v)
++#define WRITE_ONCE(v, n) ((v) = (n))
++#define IS_ERR(ptr) ((uintptr_t)(ptr) >= (uintptr_t)-4095L)
++#define PTR_ERR(ptr) ((int)(intptr_t)(ptr))
++#define ERR_PTR(err) ((void *)(intptr_t)(err))
++#ifndef container_of
++#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
++#endif
++#define of_match_ptr(x) (x)
++#define module_param(name, type, perm)
++#define MODULE_PARM_DESC(name, desc)
++#define dev_info(dev, fmt, ...) ((void)(dev))
++#define dev_warn(dev, fmt, ...) ((void)(dev))
++#define dev_err(dev, fmt, ...) ((void)(dev))
++#define pr_info(fmt, ...) ((void)0)
++#define LINUX_VERSION_CODE 0x070306
++#define KERNEL_VERSION(a, b, c) (((a) << 16) + ((b) << 8) + (c))
++typedef uint8_t u8;
++typedef uint16_t u16;
++#include "platform_driver.h"
++#include "rmapi_node.h"
++
++struct kref { unsigned int count; };
++static inline void kref_init(struct kref *k) { k->count = 1; }
++static inline void kref_get(struct kref *k) { k->count++; }
++static inline int kref_put(struct kref *k, void (*release)(struct kref *))
++{
++    if (k->count > 0 && --k->count == 0) {
++        release(k);
++        return 1;
++    }
++    return 0;
++}
++
++struct mutex { int locked; };
++static inline void mutex_init(struct mutex *m) { m->locked = 0; }
++static inline void mutex_lock(struct mutex *m) { m->locked = 1; }
++static inline void mutex_unlock(struct mutex *m) { m->locked = 0; }
++
++struct of_device_id { const char *compatible; };
++struct resource { resource_size_t start; resource_size_t end; unsigned long flags; };
++static inline resource_size_t resource_size(const struct resource *r)
++{
++    return (r && r->end >= r->start) ? (r->end - r->start + 1) : 0;
++}
++struct device { u64 dma_mask; bool pm_enabled; int pm_usage; };
++struct clk { int enabled; };
++struct reset_control { int deasserted; };
++struct platform_device {
++    const char *name;
++    struct device dev;
++    struct resource res[2];
++    int num_resources;
++    int irqs[2];
++    int num_irqs;
++    void *drvdata;
++    struct clk *clk_gpu;
++    struct clk *clk_pwr;
++    struct clk *clk_fuse;
++    struct reset_control *rst_gpu;
++    void *mmio_bar0;
++    void *mmio_bar1;
++    int fail_dma_bits_gt;
++};
++struct device_driver {
++    const char *name;
++    const struct of_device_id *of_match_table;
++};
++struct platform_driver {
++    int (*probe)(struct platform_device *);
++    void (*remove)(struct platform_device *);
++    struct device_driver driver;
++};
++
++static struct nv_rs_platform_gpu nv_rs_mock_gpu_slot;
++static bool nv_rs_mock_gpu_in_use;
++static void *nv_rs_mock_alloc(size_t sz)
++{
++    (void)sz;
++    if (nv_rs_mock_gpu_in_use)
++        return NULL;
++    nv_rs_mock_gpu_in_use = true;
++    return &nv_rs_mock_gpu_slot;
++}
++static void nv_rs_mock_free(void *p)
++{
++    if (p == &nv_rs_mock_gpu_slot)
++        nv_rs_mock_gpu_in_use = false;
++}
++#define kzalloc(sz, flags) ((void)(flags), nv_rs_mock_alloc(sz))
++#define kfree(p) nv_rs_mock_free(p)
++static inline void *platform_get_drvdata(const struct platform_device *pdev) { return pdev->drvdata; }
++static inline void platform_set_drvdata(struct platform_device *pdev, void *d) { pdev->drvdata = d; }
++static inline struct resource *platform_get_resource(struct platform_device *pdev,
++                                                     unsigned int type, unsigned int num)
++{
++    if ((int)num >= pdev->num_resources)
++        return NULL;
++    if ((pdev->res[num].flags & type) != type)
++        return NULL;
++    return &pdev->res[num];
++}
++static inline void __iomem *devm_ioremap_resource(struct device *dev, const struct resource *r)
++{
++    struct platform_device *pdev = (struct platform_device *)((char *)dev - offsetof(struct platform_device, dev));
++    if (!r)
++        return ERR_PTR(-EINVAL);
++    if (r == &pdev->res[0])
++        return pdev->mmio_bar0 ? pdev->mmio_bar0 : ERR_PTR(-ENOMEM);
++    if (r == &pdev->res[1])
++        return pdev->mmio_bar1 ? pdev->mmio_bar1 : ERR_PTR(-ENOMEM);
++    return ERR_PTR(-EINVAL);
++}
++static inline int dma_set_mask_and_coherent(struct device *dev, u64 mask)
++{
++    struct platform_device *pdev = (struct platform_device *)((char *)dev - offsetof(struct platform_device, dev));
++    if (pdev->fail_dma_bits_gt > 0 && mask > DMA_BIT_MASK(pdev->fail_dma_bits_gt))
++        return -EIO;
++    dev->dma_mask = mask;
++    return 0;
++}
++static inline struct clk *devm_clk_get_optional(struct device *dev, const char *id)
++{
++    struct platform_device *pdev = (struct platform_device *)((char *)dev - offsetof(struct platform_device, dev));
++    if (!id)
++        return NULL;
++    if (id[0] == 'g') return pdev->clk_gpu;
++    if (id[0] == 'p') return pdev->clk_pwr;
++    if (id[0] == 'f') return pdev->clk_fuse;
++    return NULL;
++}
++static inline int clk_prepare_enable(struct clk *c) { if (c) c->enabled++; return 0; }
++static inline void clk_disable_unprepare(struct clk *c) { if (c && c->enabled > 0) c->enabled--; }
++static inline struct reset_control *devm_reset_control_get_optional(struct device *dev, const char *id)
++{
++    struct platform_device *pdev = (struct platform_device *)((char *)dev - offsetof(struct platform_device, dev));
++    (void)id;
++    return pdev->rst_gpu;
++}
++static inline int reset_control_deassert(struct reset_control *r) { if (r) r->deasserted = 1; return 0; }
++static inline int reset_control_assert(struct reset_control *r) { if (r) r->deasserted = 0; return 0; }
++static inline void pm_runtime_enable(struct device *dev) { dev->pm_enabled = true; }
++static inline void pm_runtime_disable(struct device *dev) { dev->pm_enabled = false; }
++static inline int pm_runtime_resume_and_get(struct device *dev) { dev->pm_usage++; return 0; }
++static inline void pm_runtime_put_sync(struct device *dev) { if (dev->pm_usage > 0) dev->pm_usage--; }
++static inline int platform_get_irq(struct platform_device *pdev, unsigned int num)
++{
++    if ((int)num >= pdev->num_irqs) return -ENXIO;
++    return pdev->irqs[num];
++}
++static inline int platform_get_irq_optional(struct platform_device *pdev, unsigned int num)
++{
++    if ((int)num >= pdev->num_irqs) return -ENXIO;
++    return pdev->irqs[num];
++}
++static inline u32 readl(const volatile void __iomem *addr)
++{
++    return *(const volatile u32 *)addr;
++}
++static inline void writel(u32 val, volatile void __iomem *addr)
++{
++    *(volatile u32 *)addr = val;
++}
++static int nv_rs_mock_plat_registered;
++static inline int platform_driver_register(struct platform_driver *drv)
++{
++    (void)drv;
++    nv_rs_mock_plat_registered++;
++    return 0;
++}
++static inline void platform_driver_unregister(struct platform_driver *drv)
++{
++    (void)drv;
++    if (nv_rs_mock_plat_registered > 0)
++        nv_rs_mock_plat_registered--;
++}
++static int nv_rs_mock_rmapi_registered;
++static struct nv_rs_rmapi_gpu_desc nv_rs_mock_rmapi_desc;
++static int (*nv_rs_mock_rmapi_read32)(void *cookie, u64 offset, u32 *value);
++static void (*nv_rs_mock_rmapi_release)(void *cookie);
++static void *nv_rs_mock_rmapi_cookie;
++int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
++{
++    if (!desc)
++        return -EINVAL;
++    nv_rs_mock_rmapi_desc = *desc;
++    nv_rs_mock_rmapi_registered++;
++    return 0;
++}
++int nv_rs_rmapi_node_gpu_reader_by_bdf(u32 domain, u8 bus, u8 slot,
++                                       int (*read32)(void *cookie, u64 offset, u32 *value),
++                                       void (*release)(void *cookie), void *cookie)
++{
++    if (!nv_rs_mock_rmapi_registered || domain != NV_RS_PLAT_DOMAIN ||
++        bus != NV_RS_PLAT_BUS || slot != NV_RS_PLAT_SLOT)
++        return -ENOENT;
++    nv_rs_mock_rmapi_read32 = read32;
++    nv_rs_mock_rmapi_release = release;
++    nv_rs_mock_rmapi_cookie = cookie;
++    return 0;
++}
++void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot)
++{
++    void (*rel)(void *) = nv_rs_mock_rmapi_release;
++    void *cookie = nv_rs_mock_rmapi_cookie;
++    if (domain != NV_RS_PLAT_DOMAIN || bus != NV_RS_PLAT_BUS || slot != NV_RS_PLAT_SLOT)
++        return;
++    nv_rs_mock_rmapi_read32 = NULL;
++    nv_rs_mock_rmapi_release = NULL;
++    nv_rs_mock_rmapi_cookie = NULL;
++    if (nv_rs_mock_rmapi_registered > 0)
++        nv_rs_mock_rmapi_registered--;
++    if (rel)
++        rel(cookie);
++}
++#else
++#include <linux/clk.h>
++#include <linux/container_of.h>
++#include <linux/dma-mapping.h>
++#include <linux/io.h>
++#include <linux/ioport.h>
++#include <linux/kref.h>
++#include <linux/module.h>
++#include <linux/moduleparam.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
++#include <linux/reset.h>
++#include <linux/slab.h>
++#include <linux/version.h>
++#include "platform_driver.h"
++#include "rmapi_node.h"
++#endif
++
++#define NV_RS_PMC_BOOT_0_OFF  0x0U
++#define NV_RS_PMC_BOOT_42_OFF 0xa00U
++#define NV_RS_PLAT_MIN_BAR0   0xa04U
++
++static bool tegra_gv11b = false;
++module_param(tegra_gv11b, bool, 0400);
++MODULE_PARM_DESC(tegra_gv11b,
++                 "Opt-in Tegra194 internal GV11B (nvidia,gv11b) platform device binding (default: 0)");
++
++struct nv_rs_platform_gpu {
++    struct kref refcount;
++    struct platform_device *pdev;
++    void __iomem *bar0;
++    resource_size_t bar0_phys;
++    resource_size_t bar0_len;
++    void __iomem *bar1;
++    resource_size_t bar1_phys;
++    resource_size_t bar1_len;
++    struct clk *clk_gpu;
++    struct clk *clk_pwr;
++    struct clk *clk_fuse;
++    struct reset_control *rst_gpu;
++    int irq_stall;
++    int irq_nonstall;
++    unsigned int dma_bits;
++    u32 boot0;
++    u32 boot42;
++    struct mutex access;
++    bool pm_active;
++    bool clk_gpu_on;
++    bool clk_pwr_on;
++    bool clk_fuse_on;
++    bool reset_deasserted;
++    bool rmapi_registered;
++    bool removed;
++};
++
++static bool platform_driver_registered;
++
++static void nv_rs_platform_free(struct kref *ref)
++{
++    struct nv_rs_platform_gpu *g = container_of(ref, struct nv_rs_platform_gpu, refcount);
++    kfree(g);
++}
++
++static int nv_rs_platform_rmapi_read32(void *cookie, u64 offset, u32 *value)
++{
++    return nv_rs_platform_read32((struct nv_rs_platform_gpu *)cookie, offset, value);
++}
++
++static void nv_rs_platform_rmapi_release(void *cookie)
++{
++    struct nv_rs_platform_gpu *g = (struct nv_rs_platform_gpu *)cookie;
++    if (g)
++        kref_put(&g->refcount, nv_rs_platform_free);
++}
++
++static void nv_rs_platform_quiesce(struct nv_rs_platform_gpu *g)
++{
++    struct device *dev;
++
++    if (!g || !g->pdev)
++        return;
++    dev = &g->pdev->dev;
++
++    if (g->reset_deasserted && g->rst_gpu) {
++        reset_control_assert(g->rst_gpu);
++        g->reset_deasserted = false;
++    }
++    if (g->clk_fuse_on) {
++        clk_disable_unprepare(g->clk_fuse);
++        g->clk_fuse_on = false;
++    }
++    if (g->clk_pwr_on) {
++        clk_disable_unprepare(g->clk_pwr);
++        g->clk_pwr_on = false;
++    }
++    if (g->clk_gpu_on) {
++        clk_disable_unprepare(g->clk_gpu);
++        g->clk_gpu_on = false;
++    }
++    if (g->pm_active) {
++        pm_runtime_put_sync(dev);
++        pm_runtime_disable(dev);
++        g->pm_active = false;
++    }
++}
++
++bool nv_rs_platform_is_removed(struct nv_rs_platform_gpu *g)
++{
++    return !g || READ_ONCE(g->removed);
++}
++
++int nv_rs_platform_read32(struct nv_rs_platform_gpu *g, u64 offset, u32 *value)
++{
++    int err = 0;
++
++    if (!g || !value)
++        return -EINVAL;
++    if ((offset & 3ULL) != 0)
++        return -EINVAL;
++    if (g->bar0_len < 4 || offset > (u64)(g->bar0_len - 4))
++        return -ERANGE;
++
++    mutex_lock(&g->access);
++    if (nv_rs_platform_is_removed(g))
++        err = -ENODEV;
++    else
++        *value = readl((const volatile char __iomem *)g->bar0 + offset);
++    mutex_unlock(&g->access);
++    return err;
++}
++
++int nv_rs_platform_write32(struct nv_rs_platform_gpu *g, u64 offset, u32 value)
++{
++    int err = 0;
++
++    if (!g)
++        return -EINVAL;
++    if ((offset & 3ULL) != 0)
++        return -EINVAL;
++    if (g->bar0_len < 4 || offset > (u64)(g->bar0_len - 4))
++        return -ERANGE;
++
++    mutex_lock(&g->access);
++    if (nv_rs_platform_is_removed(g))
++        err = -ENODEV;
++    else
++        writel(value, (volatile char __iomem *)g->bar0 + offset);
++    mutex_unlock(&g->access);
++    return err;
++}
++
++int nv_rs_platform_bar0_info(struct nv_rs_platform_gpu *g, u64 *physical, u64 *bytes)
++{
++    if (!g || !physical || !bytes)
++        return -EINVAL;
++    if (nv_rs_platform_is_removed(g))
++        return -ENODEV;
++    *physical = (u64)g->bar0_phys;
++    *bytes = (u64)g->bar0_len;
++    return 0;
++}
++
++u32 nv_rs_platform_boot0(const struct nv_rs_platform_gpu *g)
++{
++    return g ? g->boot0 : 0U;
++}
++
++u32 nv_rs_platform_boot42(const struct nv_rs_platform_gpu *g)
++{
++    return g ? g->boot42 : 0U;
++}
++
++int nv_rs_platform_irq_stall(const struct nv_rs_platform_gpu *g)
++{
++    return g ? g->irq_stall : -ENODEV;
++}
++
++int nv_rs_platform_irq_nonstall(const struct nv_rs_platform_gpu *g)
++{
++    return g ? g->irq_nonstall : -ENODEV;
++}
++
++unsigned int nv_rs_platform_dma_bits(const struct nv_rs_platform_gpu *g)
++{
++    return g ? g->dma_bits : 0U;
++}
++
++static int nv_rs_platform_probe(struct platform_device *pdev)
++{
++    struct device *dev = &pdev->dev;
++    struct nv_rs_platform_gpu *g;
++    struct resource *res0;
++    struct resource *res1;
++    int err;
++
++    if (!tegra_gv11b)
++        return -ENODEV;
++
++    res0 = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++    if (!res0 || resource_size(res0) < NV_RS_PLAT_MIN_BAR0)
++        return -ENXIO;
++
++    g = kzalloc(sizeof(*g), GFP_KERNEL);
++    if (!g)
++        return -ENOMEM;
++
++    kref_init(&g->refcount);
++    g->pdev = pdev;
++    mutex_init(&g->access);
++    g->bar0_phys = res0->start;
++    g->bar0_len = resource_size(res0);
++    g->bar0 = devm_ioremap_resource(dev, res0);
++    if (IS_ERR(g->bar0)) {
++        err = PTR_ERR(g->bar0);
++        goto fail_alloc;
++    }
++
++    res1 = platform_get_resource(pdev, IORESOURCE_MEM, 1);
++    if (res1 && resource_size(res1) > 0) {
++        g->bar1_phys = res1->start;
++        g->bar1_len = resource_size(res1);
++        g->bar1 = devm_ioremap_resource(dev, res1);
++        if (IS_ERR(g->bar1)) {
++            err = PTR_ERR(g->bar1);
++            goto fail_alloc;
++        }
++    }
++
++    if (!dma_set_mask_and_coherent(dev, DMA_BIT_MASK(40)))
++        g->dma_bits = 40;
++    else if (!dma_set_mask_and_coherent(dev, DMA_BIT_MASK(36)))
++        g->dma_bits = 36;
++    else if (!dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32)))
++        g->dma_bits = 32;
++    else {
++        err = -EIO;
++        goto fail_alloc;
++    }
++
++    g->clk_gpu = devm_clk_get_optional(dev, "gpu");
++    if (IS_ERR(g->clk_gpu)) {
++        err = PTR_ERR(g->clk_gpu);
++        goto fail_alloc;
++    }
++    g->clk_pwr = devm_clk_get_optional(dev, "pwr");
++    if (IS_ERR(g->clk_pwr)) {
++        err = PTR_ERR(g->clk_pwr);
++        goto fail_alloc;
++    }
++    g->clk_fuse = devm_clk_get_optional(dev, "fuse");
++    if (IS_ERR(g->clk_fuse)) {
++        err = PTR_ERR(g->clk_fuse);
++        goto fail_alloc;
++    }
++    g->rst_gpu = devm_reset_control_get_optional(dev, "gpu");
++    if (IS_ERR(g->rst_gpu)) {
++        err = PTR_ERR(g->rst_gpu);
++        goto fail_alloc;
++    }
++
++    pm_runtime_enable(dev);
++    err = pm_runtime_resume_and_get(dev);
++    if (err < 0) {
++        pm_runtime_disable(dev);
++        goto fail_alloc;
++    }
++    g->pm_active = true;
++
++    if (g->clk_gpu) {
++        err = clk_prepare_enable(g->clk_gpu);
++        if (err)
++            goto fail_power;
++        g->clk_gpu_on = true;
++    }
++    if (g->clk_pwr) {
++        err = clk_prepare_enable(g->clk_pwr);
++        if (err)
++            goto fail_power;
++        g->clk_pwr_on = true;
++    }
++    if (g->clk_fuse) {
++        err = clk_prepare_enable(g->clk_fuse);
++        if (err)
++            goto fail_power;
++        g->clk_fuse_on = true;
++    }
++    if (g->rst_gpu) {
++        err = reset_control_deassert(g->rst_gpu);
++        if (err)
++            goto fail_power;
++        g->reset_deasserted = true;
++    }
++
++    g->irq_stall = platform_get_irq(pdev, 0);
++    if (g->irq_stall < 0) {
++        err = g->irq_stall;
++        goto fail_power;
++    }
++    g->irq_nonstall = platform_get_irq_optional(pdev, 1);
++
++    g->boot0 = readl((const volatile char __iomem *)g->bar0 + NV_RS_PMC_BOOT_0_OFF);
++    g->boot42 = readl((const volatile char __iomem *)g->bar0 + NV_RS_PMC_BOOT_42_OFF);
++    if ((g->boot0 & g->boot42) == U32_MAX || !nv_rs_platform_is_gv11b(g->boot42)) {
++        dev_err(dev, "unexpected platform GPU identity boot0=0x%08x boot42=0x%08x\n",
++                g->boot0, g->boot42);
++        err = -ENODEV;
++        goto fail_power;
++    }
++
++    platform_set_drvdata(pdev, g);
++    {
++        u16 chip_dev = (u16)((g->boot42 >> 20) & NV_RS_GV11B_BOOT42_CHIP_MASK);
++        struct nv_rs_rmapi_gpu_desc rmapi_desc = {
++            .dev = dev,
++            .domain = NV_RS_PLAT_DOMAIN,
++            .bus = NV_RS_PLAT_BUS,
++            .slot = NV_RS_PLAT_SLOT,
++            .function = NV_RS_PLAT_FUNC,
++            .vendor = NV_RS_GV11B_PCI_VENDOR,
++            .device = chip_dev ? chip_dev : NV_RS_GV11B_PCI_DEVICE,
++            .subsystem_vendor = NV_RS_GV11B_PCI_VENDOR,
++            .subsystem = chip_dev ? chip_dev : NV_RS_GV11B_PCI_DEVICE,
++            .revision = (u8)(g->boot0 & 0xffU),
++            .irq = (g->irq_stall > 0) ? (u32)g->irq_stall : 0U,
++            .bar0 = (u64)g->bar0_phys,
++            .bar0_size = (u64)g->bar0_len,
++            .bar1 = (u64)g->bar1_phys,
++            .bar1_size = (u64)g->bar1_len,
++            .boot0 = g->boot0,
++        };
++        int rmapi_err = nv_rs_rmapi_node_gpu_add_desc(&rmapi_desc);
++        if (rmapi_err < 0) {
++            dev_warn(dev, "nvidia_rs: GV11B not listed on RM API control node (%d)\n",
++                     rmapi_err);
++        } else {
++            g->rmapi_registered = true;
++            kref_get(&g->refcount);
++            if (nv_rs_rmapi_node_gpu_reader_by_bdf(NV_RS_PLAT_DOMAIN, NV_RS_PLAT_BUS,
++                                                   NV_RS_PLAT_SLOT,
++                                                   nv_rs_platform_rmapi_read32,
++                                                   nv_rs_platform_rmapi_release, g) != 0) {
++                kref_put(&g->refcount, nv_rs_platform_free);
++            }
++        }
++    }
++    dev_info(dev,
++             "nvidia_rs: GV11B platform probe boot0=0x%08x boot42=0x%08x dma=%u-bit irq=%d\n",
++             g->boot0, g->boot42, g->dma_bits, g->irq_stall);
++    return 0;
++
++fail_power:
++    nv_rs_platform_quiesce(g);
++fail_alloc:
++    kref_put(&g->refcount, nv_rs_platform_free);
++    return err;
++}
++
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0)
++static void nv_rs_platform_remove(struct platform_device *pdev)
++#else
++static int nv_rs_platform_remove(struct platform_device *pdev)
++#endif
++{
++    struct nv_rs_platform_gpu *g = platform_get_drvdata(pdev);
++
++    if (g) {
++        mutex_lock(&g->access);
++        WRITE_ONCE(g->removed, true);
++        mutex_unlock(&g->access);
++        platform_set_drvdata(pdev, NULL);
++        if (g->rmapi_registered)
++            nv_rs_rmapi_node_gpu_remove_by_bdf(NV_RS_PLAT_DOMAIN, NV_RS_PLAT_BUS,
++                                               NV_RS_PLAT_SLOT);
++        nv_rs_platform_quiesce(g);
++        kref_put(&g->refcount, nv_rs_platform_free);
++    }
++#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 11, 0)
++    return 0;
++#endif
++}
++
++static const struct of_device_id nv_rs_platform_of_match[] = {
++    { .compatible = "nvidia,gv11b" },
++    { /* sentinel */ }
++};
++/* No MODULE_DEVICE_TABLE(of, ...): opt-in only (tegra_gv11b=1), never competes with nvgpu. */
++
++static struct platform_driver nv_rs_platform_driver = {
++    .probe = nv_rs_platform_probe,
++    .remove = nv_rs_platform_remove,
++    .driver = {
++        .name = "nvidia_rs_gv11b",
++        .of_match_table = of_match_ptr(nv_rs_platform_of_match),
++    },
++};
++
++int nv_rs_platform_driver_register(void)
++{
++    int err;
++
++    if (!tegra_gv11b)
++        return 0;
++
++    err = platform_driver_register(&nv_rs_platform_driver);
++    if (!err)
++        platform_driver_registered = true;
++    return err;
++}
++
++void nv_rs_platform_driver_unregister(void)
++{
++    if (!platform_driver_registered)
++        return;
++
++    platform_driver_unregister(&nv_rs_platform_driver);
++    platform_driver_registered = false;
++}
+diff --git i/kernel-open/nvidia/platform_driver.h w/kernel-open/nvidia/platform_driver.h
+new file mode 100644
+index 0000000..3c536a9
+--- /dev/null
++++ w/kernel-open/nvidia/platform_driver.h
+@@ -0,0 +1,39 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef NV_RS_PLATFORM_DRIVER_H
++#define NV_RS_PLATFORM_DRIVER_H
++#ifndef NV_RS_PLATFORM_HOST_FIXTURE
++#include <linux/types.h>
++#else
++#include <stdbool.h>
++#include <stdint.h>
++#endif
++
++#define NV_RS_GV11B_BOOT42_CHIP_MASK 0x3ffU
++#define NV_RS_GV11B_BOOT42_CHIP_ID   0x15bU
++#define NV_RS_PLAT_DOMAIN            0xffffU
++#define NV_RS_PLAT_BUS               0U
++#define NV_RS_PLAT_SLOT              0U
++#define NV_RS_PLAT_FUNC              0U
++#define NV_RS_GV11B_PCI_VENDOR       0x10deU
++#define NV_RS_GV11B_PCI_DEVICE       0x015bU
++
++struct nv_rs_platform_gpu;
++
++int nv_rs_platform_driver_register(void);
++void nv_rs_platform_driver_unregister(void);
++
++static inline bool nv_rs_platform_is_gv11b(u32 boot42)
++{
++    return ((boot42 >> 20) & NV_RS_GV11B_BOOT42_CHIP_MASK) == NV_RS_GV11B_BOOT42_CHIP_ID;
++}
++
++bool nv_rs_platform_is_removed(struct nv_rs_platform_gpu *g);
++int nv_rs_platform_read32(struct nv_rs_platform_gpu *g, u64 offset, u32 *value);
++int nv_rs_platform_write32(struct nv_rs_platform_gpu *g, u64 offset, u32 value);
++int nv_rs_platform_bar0_info(struct nv_rs_platform_gpu *g, u64 *physical, u64 *bytes);
++u32 nv_rs_platform_boot0(const struct nv_rs_platform_gpu *g);
++u32 nv_rs_platform_boot42(const struct nv_rs_platform_gpu *g);
++int nv_rs_platform_irq_stall(const struct nv_rs_platform_gpu *g);
++int nv_rs_platform_irq_nonstall(const struct nv_rs_platform_gpu *g);
++unsigned int nv_rs_platform_dma_bits(const struct nv_rs_platform_gpu *g);
++#endif
+diff --git i/kernel-open/nvidia/rmapi_node.c w/kernel-open/nvidia/rmapi_node.c
+index fd92f75..1dc009c 100644
+--- i/kernel-open/nvidia/rmapi_node.c
++++ w/kernel-open/nvidia/rmapi_node.c
+@@ -1156,22 +1156,25 @@ static struct miscdevice nv_rs_rmapi_device = {
+ 
+ /* Lists the GPU on the control node and creates its device node
+  * /dev/nvidia-rs-rmapi-gpu<minor>. Returns the minor number or a negative errno. */
+-int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
++int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
+ {
+-    struct nv_rs_rmapi_gpu gpu = {
+-        .domain = pci_domain_nr(pdev->bus), .bus = pdev->bus->number,
+-        .slot = PCI_SLOT(pdev->devfn), .function = PCI_FUNC(pdev->devfn),
+-        .vendor = pdev->vendor, .device = pdev->device, .irq = pdev->irq,
+-        .bar0 = pci_resource_start(pdev, 0), .bar0_size = pci_resource_len(pdev, 0),
+-        .bar1 = pci_resource_start(pdev, 1), .bar1_size = pci_resource_len(pdev, 1),
+-        .bar2 = pci_resource_start(pdev, 3), .bar2_size = pci_resource_len(pdev, 3),
+-        .subsystem_vendor = pdev->subsystem_vendor, .subsystem = pdev->subsystem_device,
+-        .revision = pdev->revision, .boot0 = boot0,
+-    };
++    struct nv_rs_rmapi_gpu gpu;
+     struct nv_rs_rmapi_gpu_node *node;
+     int minor, result;
+     if (!nv_rs_rmapi_state)
+         return -ENODEV;
++    if (!desc)
++        return -EINVAL;
++    gpu = (struct nv_rs_rmapi_gpu){
++        .domain = desc->domain, .bus = desc->bus,
++        .slot = desc->slot, .function = desc->function,
++        .vendor = desc->vendor, .device = desc->device, .irq = desc->irq,
++        .bar0 = desc->bar0, .bar0_size = desc->bar0_size,
++        .bar1 = desc->bar1, .bar1_size = desc->bar1_size,
++        .bar2 = desc->bar2, .bar2_size = desc->bar2_size,
++        .subsystem_vendor = desc->subsystem_vendor, .subsystem = desc->subsystem,
++        .revision = desc->revision, .boot0 = desc->boot0,
++    };
+     mutex_lock(&nv_rs_rmapi_lock);
+     minor = nv_rs_rmapi_gpu_add(nv_rs_rmapi_state, &gpu);
+     if (minor >= NV_RS_RMAPI_MAX_GPUS || (minor >= 0 && nv_rs_rmapi_gpu_nodes[minor].live)) {
+@@ -1208,7 +1211,7 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
+         return result;
+     }
+     nv_rs_modeset_register_gpu(((gpu.domain & 0xffffU) << 16) | ((u32)gpu.bus << 8) | (u32)gpu.slot,
+-                               gpu.domain, gpu.bus, gpu.slot, gpu.function, &pdev->dev);
++                               gpu.domain, gpu.bus, gpu.slot, gpu.function, desc->dev);
+ #ifdef CONFIG_PROC_FS
+     if (nv_rs_proc_gpus) {
+         snprintf(node->bdf, sizeof(node->bdf), "%04x:%02x:%02x.%u",
+@@ -1219,16 +1222,40 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
+     return minor;
+ }
+ 
+-int nv_rs_rmapi_node_gpu_reader(struct pci_dev *pdev,
+-                                int (*read32)(void *cookie, u64 offset, u32 *value),
+-                                void (*release)(void *cookie), void *cookie)
++int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
++{
++    struct nv_rs_rmapi_gpu_desc desc = {
++        .dev = &pdev->dev,
++        .domain = pci_domain_nr(pdev->bus),
++        .bus = pdev->bus->number,
++        .slot = PCI_SLOT(pdev->devfn),
++        .function = PCI_FUNC(pdev->devfn),
++        .vendor = pdev->vendor,
++        .device = pdev->device,
++        .subsystem_vendor = pdev->subsystem_vendor,
++        .subsystem = pdev->subsystem_device,
++        .revision = pdev->revision,
++        .irq = pdev->irq,
++        .bar0 = pci_resource_start(pdev, 0),
++        .bar0_size = pci_resource_len(pdev, 0),
++        .bar1 = pci_resource_start(pdev, 1),
++        .bar1_size = pci_resource_len(pdev, 1),
++        .bar2 = pci_resource_start(pdev, 3),
++        .bar2_size = pci_resource_len(pdev, 3),
++        .boot0 = boot0,
++    };
++    return nv_rs_rmapi_node_gpu_add_desc(&desc);
++}
++
++int nv_rs_rmapi_node_gpu_reader_by_bdf(u32 domain, u8 bus, u8 slot,
++                                       int (*read32)(void *cookie, u64 offset, u32 *value),
++                                       void (*release)(void *cookie), void *cookie)
+ {
+     int minor;
+     if (!nv_rs_rmapi_state)
+         return -ENODEV;
+     mutex_lock(&nv_rs_rmapi_lock);
+-    minor = nv_rs_rmapi_gpu_minor(nv_rs_rmapi_state, pci_domain_nr(pdev->bus),
+-                                  pdev->bus->number, PCI_SLOT(pdev->devfn));
++    minor = nv_rs_rmapi_gpu_minor(nv_rs_rmapi_state, domain, bus, slot);
+     if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS && nv_rs_rmapi_gpu_nodes[minor].live) {
+         nv_rs_rmapi_gpu_nodes[minor].read32 = read32;
+         nv_rs_rmapi_gpu_nodes[minor].release = release;
+@@ -1241,6 +1268,16 @@ int nv_rs_rmapi_node_gpu_reader(struct pci_dev *pdev,
+     return minor;
+ }
+ 
++int nv_rs_rmapi_node_gpu_reader(struct pci_dev *pdev,
++                                int (*read32)(void *cookie, u64 offset, u32 *value),
++                                void (*release)(void *cookie), void *cookie)
++{
++    return nv_rs_rmapi_node_gpu_reader_by_bdf(pci_domain_nr(pdev->bus),
++                                              pdev->bus->number,
++                                              PCI_SLOT(pdev->devfn),
++                                              read32, release, cookie);
++}
++
+ int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)
+ {
+     int minor;
+@@ -1259,10 +1296,10 @@ int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *o
+     return minor;
+ }
+ 
+-/* The PCI function is leaving. Files of its device node may still be open: they keep
++/* The GPU is leaving. Files of its device node may still be open: they keep
+  * working as files (their clients are freed at release), but the GPU is gone from the
+  * table, its devices are freed here and new opens fail. */
+-void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
++void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot)
+ {
+     void (*release)(void *cookie) = NULL;
+     void *cookie = NULL;
+@@ -1271,10 +1308,8 @@ void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
+     if (!nv_rs_rmapi_state)
+         return;
+     mutex_lock(&nv_rs_rmapi_lock);
+-    minor = nv_rs_rmapi_gpu_minor(nv_rs_rmapi_state, pci_domain_nr(pdev->bus),
+-                                  pdev->bus->number, PCI_SLOT(pdev->devfn));
+-    nv_rs_rmapi_gpu_remove(nv_rs_rmapi_state, pci_domain_nr(pdev->bus), pdev->bus->number,
+-                           PCI_SLOT(pdev->devfn));
++    minor = nv_rs_rmapi_gpu_minor(nv_rs_rmapi_state, domain, bus, slot);
++    nv_rs_rmapi_gpu_remove(nv_rs_rmapi_state, domain, bus, slot);
+     if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS && nv_rs_rmapi_gpu_nodes[minor].live) {
+         nv_rs_rmapi_gpu_nodes[minor].live = false;
+         nv_rs_rmapi_gpu_nodes[minor].generation++;
+@@ -1300,12 +1335,18 @@ void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
+ #endif
+         misc_deregister(&nv_rs_rmapi_gpu_nodes[minor].misc);
+     }
+-    nv_rs_modeset_unregister_gpu((((u32)pci_domain_nr(pdev->bus) & 0xffffU) << 16) |
+-                                 ((u32)pdev->bus->number << 8) | (u32)PCI_SLOT(pdev->devfn));
++    nv_rs_modeset_unregister_gpu(((domain & 0xffffU) << 16) | ((u32)bus << 8) | (u32)slot);
+     if (release)
+         release(cookie);
+ }
+ 
++void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
++{
++    nv_rs_rmapi_node_gpu_remove_by_bdf(pci_domain_nr(pdev->bus),
++                                       pdev->bus->number,
++                                       PCI_SLOT(pdev->devfn));
++}
++
+ int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id)
+ {
+     u32 domain = (gpu_id >> 16) & 0xffffU;
+diff --git i/kernel-open/nvidia/rmapi_node.h w/kernel-open/nvidia/rmapi_node.h
+index a5de029..b53cf14 100644
+--- i/kernel-open/nvidia/rmapi_node.h
++++ w/kernel-open/nvidia/rmapi_node.h
+@@ -1,8 +1,31 @@
+ /* SPDX-License-Identifier: GPL-2.0 */
+ #ifndef NV_RS_RMAPI_NODE_H
+ #define NV_RS_RMAPI_NODE_H
++struct device;
+ struct pci_dev;
+ struct nv_rs_gpu_owner;
++
++/* Bus-agnostic GPU identity and BAR/IRQ descriptor for PCIe or SoC platform GPUs. */
++struct nv_rs_rmapi_gpu_desc {
++    struct device *dev;
++    u32 domain;
++    u8 bus;
++    u8 slot;
++    u8 function;
++    u16 vendor;
++    u16 device;
++    u16 subsystem_vendor;
++    u16 subsystem;
++    u8 revision;
++    u32 irq;
++    u64 bar0;
++    u64 bar0_size;
++    u64 bar1;
++    u64 bar1_size;
++    u64 bar2;
++    u64 bar2_size;
++    u32 boot0;
++};
+ /* RM API nodes of the Rust driver: the control node /dev/nvidia-rs-rmapi-ctl and one device
+  * node /dev/nvidia-rs-rmapi-gpu<minor> per listed GPU. They speak the escape protocol of the
+  * original's nodes as far as the implementation notes say; they do not use the original's
+@@ -21,7 +44,12 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0);
+ int nv_rs_rmapi_node_gpu_reader(struct pci_dev *pdev,
+                                 int (*read32)(void *cookie, u64 offset, u32 *value),
+                                 void (*release)(void *cookie), void *cookie);
++int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc);
++int nv_rs_rmapi_node_gpu_reader_by_bdf(u32 domain, u8 bus, u8 slot,
++                                       int (*read32)(void *cookie, u64 offset, u32 *value),
++                                       void (*release)(void *cookie), void *cookie);
+ int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner);
++void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot);
+ void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev);
+ u32 nv_rs_rmapi_handle_rc_fault(u32 gpu_id, u64 inst_ptr, u64 fault_va, u32 xid_code);
+ #endif
+diff --git i/src/nvidia/src/gpu.rs w/src/nvidia/src/gpu.rs
+index eb4d2a2..c544613 100644
+--- i/src/nvidia/src/gpu.rs
++++ w/src/nvidia/src/gpu.rs
+@@ -584,3 +584,4 @@ pub mod registers;
+ 
+ pub mod gpu_arch;
+ pub mod gv100;
++pub mod gv11b_fw;
+diff --git i/src/nvidia/src/gpu/chip_arch.rs w/src/nvidia/src/gpu/chip_arch.rs
+index d83a25d..630c4d4 100644
+--- i/src/nvidia/src/gpu/chip_arch.rs
++++ w/src/nvidia/src/gpu/chip_arch.rs
+@@ -94,7 +94,7 @@ impl ArchFamily {
+             0x11 => Some(Self::Maxwell1),
+             0x12 => Some(Self::Maxwell2),
+             0x13 => Some(Self::Pascal),
+-            0x14 => Some(Self::Volta),
++            0x14 | 0x15 => Some(Self::Volta),
+             0x16 => Some(Self::Turing),
+             0x17 => Some(Self::Ampere),
+             0x18 => Some(Self::Hopper),
+@@ -325,7 +325,7 @@ pub const TEGRA_SOC_PROFILES: [TegraSocProfile; 3] = [
+         soc_key: 0x194,
+         hidrev_chip_id: 0x19,
+         gpu_family: ArchFamily::Volta,
+-        boot42_arch: 0x14,
++        boot42_arch: 0x15,
+         boot42_impl: 0xb,
+         mmu_format: MmuFormat::Ver2,
+         integrated_sysmem_only: true,
+@@ -336,7 +336,7 @@ pub const TEGRA_SOC_PROFILES: [TegraSocProfile; 3] = [
+         channel_class: 0xc36f,
+         copy_engine_class: 0xc3b5,
+         usermode_class: 0xc361,
+-        gsp_supported: true,
++        gsp_supported: false,
+         gsp_default: false,
+     },
+     TegraSocProfile {
+@@ -468,6 +468,38 @@ mod tests {
+         assert!(gb20b.gsp_supported && !gb20b.gsp_default);
+     }
+ 
++    #[test]
++    fn gv11b_boot_decode_and_profile_match_xavier_hardware() {
++        let id = BootId::decode(0x15b0_00a2, 0x15b0_00a2);
++        assert_eq!(id.architecture, 0x150);
++        assert_eq!(id.implementation, 0xb);
++        assert_eq!(id.chip_id, 0x15b);
++        assert_eq!(id.major_rev, 0x0);
++        assert_eq!(id.minor_rev, 0x0);
++        assert_eq!(id.minor_ext_rev, 0x0);
++        assert_eq!(id.boot0_arch, 0x150);
++        assert_eq!(id.boot0_impl, 0xb);
++        assert_eq!(id.boot0_major, 0xa);
++        assert_eq!(id.boot0_minor, 0x2);
++        assert_eq!(id.boot42_arch(), 0x15);
++        assert_eq!(id.arch_family(), Some(ArchFamily::Volta));
++
++        let prof = profile_for(0x15, 0xb).expect("GV11B (0x15, 0xb) must resolve to Volta profile");
++        assert_eq!(prof.family, ArchFamily::Volta);
++        assert_eq!(prof.boot42_arch, 0x15);
++        assert_eq!(prof.boot42_impl, 0xb);
++        assert_eq!(prof.mmu_format, MmuFormat::Ver2);
++        assert_eq!(prof.compute_class, 0xc3c0);
++        assert_eq!(prof.three_d_class, 0xc397);
++        assert_eq!(prof.channel_class, 0xc36f);
++        assert_eq!(prof.copy_engine_class, 0xc3b5);
++        assert_eq!(prof.usermode_class, Some(0xc361));
++        assert_eq!(prof.gsp_firmware, None);
++        assert!(!prof.gsp_supported);
++        assert!(!prof.gsp_default);
++        assert_eq!(id.profile(), Some(prof));
++    }
++
+     #[test]
+     fn tegra_soc_descriptors_match_580_classes_and_gsp_policy() {
+         for prof in &TEGRA_SOC_PROFILES {
+@@ -478,15 +510,26 @@ mod tests {
+             assert!(prof.integrated_sysmem_only);
+             assert!(prof.has_soc_display);
+             assert!(prof.supports_railgating);
+-            let boot42 = (u32::from(prof.boot42_arch) << 24) | (u32::from(prof.boot42_impl) << 20);
+-            let cap = hardware::firmware_capability(boot42, prof.has_soc_display, false);
+-            assert_eq!(prof.gsp_supported, cap.supported);
+-            assert_eq!(prof.gsp_default, cap.default_enabled);
++            if prof.soc_id == TegraSocId::T194 {
++                // T194 (GV11B, arch=0x15) is pre-GSP Volta: never supports GSP-RM.
++                assert!(!prof.gsp_supported);
++                assert!(!prof.gsp_default);
++            } else {
++                let boot42 =
++                    (u32::from(prof.boot42_arch) << 24) | (u32::from(prof.boot42_impl) << 20);
++                let cap = hardware::firmware_capability(boot42, prof.has_soc_display, false);
++                assert_eq!(prof.gsp_supported, cap.supported);
++                assert_eq!(prof.gsp_default, cap.default_enabled);
++            }
+         }
+         // T194 (Xavier)
+         let t194 = tegra_soc_profile_for_boot0(0x0000_1940).unwrap();
+         assert_eq!(t194.soc_id, TegraSocId::T194);
++        assert_eq!(t194.boot42_arch, 0x15);
++        assert_eq!(t194.boot42_impl, 0xb);
+         assert_eq!(t194.mmu_format, MmuFormat::Ver2);
++        assert!(!t194.gsp_supported);
++        assert!(!t194.gsp_default);
+         // T234 (Orin) direct and 0x23a -> 0x234 alias from hardware::soc_key
+         let t234 = tegra_soc_profile_for_boot0(0x0000_2340).unwrap();
+         assert_eq!(t234.soc_id, TegraSocId::T234);
+diff --git i/src/nvidia/src/gpu/gv11b_fw.rs w/src/nvidia/src/gpu/gv11b_fw.rs
+new file mode 100644
+index 0000000..25e125d
+--- /dev/null
++++ w/src/nvidia/src/gpu/gv11b_fw.rs
+@@ -0,0 +1,454 @@
++//! Tegra194 (Xavier / `GV11B`, `0x15b`) `#![no_std]` firmware header validators
++//! and bring-up capability policy.
++//!
++//! Pure bounds-checked parsing only: no firmware bytes are embedded, signed, or
++//! authenticated by this module.
++use super::gr_netlist::{self, Limits, Netlist};
++
++/// NVIDIA Tegra/nvgpu firmware binary header magic (`nvfw_bin_hdr::bin_magic`).
++pub const NVFW_BIN_MAGIC: u32 = 0x10de;
++/// Expected size in bytes of `nvfw_bin_hdr`.
++pub const NVFW_BIN_HDR_BYTES: usize = 24;
++/// Expected size in bytes of `fecs.bin` / `gpccs.bin` (`16 B ctxsw desc + 512 B BL`).
++pub const FALCON_CTXSW_DESC_FILE_BYTES: usize = 528;
++/// Size in bytes of the `nvgpu_ctxsw_bootloader_desc` header prefix.
++pub const FALCON_CTXSW_DESC_HDR_BYTES: usize = 16;
++/// Expected size in bytes of `gpmu_ucode_desc.bin` (`nvfw_ls_desc_v1`).
++pub const PMU_UCODE_DESC_BYTES: usize = 0x290;
++/// Maximum number of IMEM/DMEM overlays in `gpmu_ucode_desc.bin`.
++pub const PMU_MAX_OVERLAYS: u32 = 64;
++
++/// Bounded GR netlist limits for `GV11B` (`NETA_img.bin`..`NETD_img.bin`).
++pub const GV11B_NETLIST_LIMITS: Limits = Limits {
++    max_bytes: 256 * 1024,
++    max_regions: 64,
++};
++
++/// Hardware/platform bring-up capabilities for Tegra194 internal `GV11B`.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Gv11bBringupPolicy {
++    pub has_sec2: bool,
++    pub has_vbios: bool,
++    pub has_vram: bool,
++    pub has_nvlink: bool,
++    pub has_rebar: bool,
++    pub uses_xve_eoi: bool,
++    pub compute_cap: (u8, u8),
++}
++
++/// Static policy for Xavier `GV11B` (`sm_72`, unified `SYSMEM`, no SEC2/VBIOS/VRAM/NVLink/ReBAR/XVE).
++pub const GV11B_POLICY: Gv11bBringupPolicy = Gv11bBringupPolicy {
++    has_sec2: false,
++    has_vbios: false,
++    has_vram: false,
++    has_nvlink: false,
++    has_rebar: false,
++    uses_xve_eoi: false,
++    compute_cap: (7, 2),
++};
++
++/// Errors returned by `GV11B` firmware descriptor parsers.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Error {
++    Truncated,
++    InvalidMagic,
++    UnsupportedVersion,
++    InvalidSize,
++    InvalidBounds,
++}
++
++/// Validated `acr_ucode_prod.bin` / `acr_ucode_dbg.bin` (`nvfw_bin_hdr`).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct AcrHeader {
++    pub magic: u32,
++    pub version: u32,
++    pub bin_size: u32,
++    pub header_offset: u32,
++    pub data_offset: u32,
++    pub data_size: u32,
++}
++
++impl AcrHeader {
++    /// Returns the validated header sub-slice from `bytes`.
++    pub fn header<'a>(&self, bytes: &'a [u8]) -> Option<&'a [u8]> {
++        bytes.get(self.header_offset as usize..self.data_offset as usize)
++    }
++
++    /// Returns the validated payload sub-slice from `bytes`.
++    pub fn data<'a>(&self, bytes: &'a [u8]) -> Option<&'a [u8]> {
++        let start = self.data_offset as usize;
++        let end = start.checked_add(self.data_size as usize)?;
++        bytes.get(start..end)
++    }
++}
++
++/// Validated `fecs.bin` / `gpccs.bin` `nvgpu_ctxsw_bootloader_desc` header.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct FalconCtxswDesc {
++    pub start_offset: u32,
++    pub size: u32,
++    pub imem_offset: u32,
++    pub entry_point: u32,
++}
++
++impl FalconCtxswDesc {
++    /// Returns the validated bootloader payload sub-slice after the 16-byte header.
++    pub fn bootloader<'a>(&self, bytes: &'a [u8]) -> Option<&'a [u8]> {
++        let start = FALCON_CTXSW_DESC_HDR_BYTES.checked_add(self.start_offset as usize)?;
++        let end = start.checked_add(self.size as usize)?;
++        bytes.get(start..end)
++    }
++}
++
++/// Validated `gpmu_ucode_desc.bin` (`nvfw_ls_desc_v1`, `desc_size == 0x290`).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct PmuUcodeDesc {
++    pub desc_size: u32,
++    pub image_size: u32,
++    pub tools_version: u32,
++    pub app_version: u32,
++    pub bootloader_start_offset: u32,
++    pub bootloader_size: u32,
++    pub bootloader_imem_offset: u32,
++    pub bootloader_entry_point: u32,
++    pub app_start_offset: u32,
++    pub app_size: u32,
++    pub app_imem_offset: u32,
++    pub app_imem_entry: u32,
++    pub app_dmem_offset: u32,
++    pub app_resident_code_offset: u32,
++    pub app_resident_code_size: u32,
++    pub app_resident_data_offset: u32,
++    pub app_resident_data_size: u32,
++    pub nb_imem_overlays: u32,
++    pub nb_dmem_overlays: u32,
++    pub compressed: u32,
++}
++
++fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
++    let slice = bytes.get(offset..offset.checked_add(4)?)?;
++    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
++}
++
++/// Parses and bounds-checks a `GV11B` GR netlist (`NETA_img.bin`..`NETD_img.bin`).
++pub fn parse_netlist(bytes: &[u8]) -> Result<Netlist<'_>, gr_netlist::Error> {
++    Netlist::parse(bytes, GV11B_NETLIST_LIMITS)
++}
++
++/// Validates an `acr_ucode_prod.bin` / `acr_ucode_dbg.bin` container header.
++pub fn parse_acr_header(bytes: &[u8]) -> Result<AcrHeader, Error> {
++    if bytes.len() < NVFW_BIN_HDR_BYTES {
++        return Err(Error::Truncated);
++    }
++    let magic = read_u32_le(bytes, 0x00).ok_or(Error::Truncated)?;
++    if magic != NVFW_BIN_MAGIC {
++        return Err(Error::InvalidMagic);
++    }
++    let version = read_u32_le(bytes, 0x04).ok_or(Error::Truncated)?;
++    if version == 0 || version > 1 {
++        return Err(Error::UnsupportedVersion);
++    }
++    let bin_size = read_u32_le(bytes, 0x08).ok_or(Error::Truncated)?;
++    let header_offset = read_u32_le(bytes, 0x0c).ok_or(Error::Truncated)?;
++    let data_offset = read_u32_le(bytes, 0x10).ok_or(Error::Truncated)?;
++    let data_size = read_u32_le(bytes, 0x14).ok_or(Error::Truncated)?;
++
++    if (bin_size as usize) < NVFW_BIN_HDR_BYTES || (bin_size as usize) > bytes.len() {
++        return Err(Error::InvalidSize);
++    }
++    if (header_offset as usize) < NVFW_BIN_HDR_BYTES || header_offset > data_offset {
++        return Err(Error::InvalidBounds);
++    }
++    let data_end = data_offset
++        .checked_add(data_size)
++        .ok_or(Error::InvalidBounds)?;
++    if data_size == 0 || data_end > bin_size {
++        return Err(Error::InvalidBounds);
++    }
++
++    Ok(AcrHeader {
++        magic,
++        version,
++        bin_size,
++        header_offset,
++        data_offset,
++        data_size,
++    })
++}
++
++/// Validates a `fecs.bin` or `gpccs.bin` 528-byte context-switch bootloader descriptor.
++pub fn parse_falcon_desc(bytes: &[u8]) -> Result<FalconCtxswDesc, Error> {
++    if bytes.len() < FALCON_CTXSW_DESC_FILE_BYTES {
++        return Err(Error::Truncated);
++    }
++    let start_offset = read_u32_le(bytes, 0x00).ok_or(Error::Truncated)?;
++    let size = read_u32_le(bytes, 0x04).ok_or(Error::Truncated)?;
++    let imem_offset = read_u32_le(bytes, 0x08).ok_or(Error::Truncated)?;
++    let entry_point = read_u32_le(bytes, 0x0c).ok_or(Error::Truncated)?;
++
++    if size == 0 || (size & 3) != 0 {
++        return Err(Error::InvalidSize);
++    }
++    let end = FALCON_CTXSW_DESC_HDR_BYTES
++        .checked_add(start_offset as usize)
++        .and_then(|n| n.checked_add(size as usize))
++        .ok_or(Error::InvalidBounds)?;
++    if end > bytes.len() || entry_point < imem_offset {
++        return Err(Error::InvalidBounds);
++    }
++
++    Ok(FalconCtxswDesc {
++        start_offset,
++        size,
++        imem_offset,
++        entry_point,
++    })
++}
++
++/// Validates a `gpmu_ucode_desc.bin` (`desc_size == 0x290`) descriptor.
++pub fn parse_pmu_desc(bytes: &[u8]) -> Result<PmuUcodeDesc, Error> {
++    if bytes.len() < PMU_UCODE_DESC_BYTES {
++        return Err(Error::Truncated);
++    }
++    let desc_size = read_u32_le(bytes, 0x00).ok_or(Error::Truncated)?;
++    if desc_size as usize != PMU_UCODE_DESC_BYTES {
++        return Err(Error::InvalidSize);
++    }
++    let image_size = read_u32_le(bytes, 0x04).ok_or(Error::Truncated)?;
++    let tools_version = read_u32_le(bytes, 0x08).ok_or(Error::Truncated)?;
++    let app_version = read_u32_le(bytes, 0x0c).ok_or(Error::Truncated)?;
++    let bootloader_start_offset = read_u32_le(bytes, 0x50).ok_or(Error::Truncated)?;
++    let bootloader_size = read_u32_le(bytes, 0x54).ok_or(Error::Truncated)?;
++    let bootloader_imem_offset = read_u32_le(bytes, 0x58).ok_or(Error::Truncated)?;
++    let bootloader_entry_point = read_u32_le(bytes, 0x5c).ok_or(Error::Truncated)?;
++    let app_start_offset = read_u32_le(bytes, 0x60).ok_or(Error::Truncated)?;
++    let app_size = read_u32_le(bytes, 0x64).ok_or(Error::Truncated)?;
++    let app_imem_offset = read_u32_le(bytes, 0x68).ok_or(Error::Truncated)?;
++    let app_imem_entry = read_u32_le(bytes, 0x6c).ok_or(Error::Truncated)?;
++    let app_dmem_offset = read_u32_le(bytes, 0x70).ok_or(Error::Truncated)?;
++    let app_resident_code_offset = read_u32_le(bytes, 0x74).ok_or(Error::Truncated)?;
++    let app_resident_code_size = read_u32_le(bytes, 0x78).ok_or(Error::Truncated)?;
++    let app_resident_data_offset = read_u32_le(bytes, 0x7c).ok_or(Error::Truncated)?;
++    let app_resident_data_size = read_u32_le(bytes, 0x80).ok_or(Error::Truncated)?;
++    let nb_imem_overlays = read_u32_le(bytes, 0x84).ok_or(Error::Truncated)?;
++    let nb_dmem_overlays = read_u32_le(bytes, 0x88).ok_or(Error::Truncated)?;
++    let compressed = read_u32_le(bytes, 0x28c).ok_or(Error::Truncated)?;
++
++    if image_size == 0 || bootloader_size == 0 || app_size == 0 {
++        return Err(Error::InvalidSize);
++    }
++    let total_overlays = nb_imem_overlays
++        .checked_add(nb_dmem_overlays)
++        .ok_or(Error::InvalidBounds)?;
++    if total_overlays > PMU_MAX_OVERLAYS {
++        return Err(Error::InvalidBounds);
++    }
++    if bootloader_start_offset
++        .checked_add(bootloader_size)
++        .is_none()
++        || bootloader_entry_point < bootloader_imem_offset
++        || app_start_offset.checked_add(app_size).is_none()
++    {
++        return Err(Error::InvalidBounds);
++    }
++    let code_end = app_resident_code_offset
++        .checked_add(app_resident_code_size)
++        .ok_or(Error::InvalidBounds)?;
++    let data_end = app_resident_data_offset
++        .checked_add(app_resident_data_size)
++        .ok_or(Error::InvalidBounds)?;
++    if code_end > app_size || data_end > app_size {
++        return Err(Error::InvalidBounds);
++    }
++
++    Ok(PmuUcodeDesc {
++        desc_size,
++        image_size,
++        tools_version,
++        app_version,
++        bootloader_start_offset,
++        bootloader_size,
++        bootloader_imem_offset,
++        bootloader_entry_point,
++        app_start_offset,
++        app_size,
++        app_imem_offset,
++        app_imem_entry,
++        app_dmem_offset,
++        app_resident_code_offset,
++        app_resident_code_size,
++        app_resident_data_offset,
++        app_resident_data_size,
++        nb_imem_overlays,
++        nb_dmem_overlays,
++        compressed,
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn put_u32(buf: &mut [u8], offset: usize, value: u32) {
++        buf[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
++    }
++
++    #[test]
++    fn gv11b_policy_constants() {
++        let policy = core::hint::black_box(GV11B_POLICY);
++        assert!(!policy.has_sec2);
++        assert!(!policy.has_vbios);
++        assert!(!policy.has_vram);
++        assert!(!policy.has_nvlink);
++        assert!(!policy.has_rebar);
++        assert!(!policy.uses_xve_eoi);
++        assert_eq!(policy.compute_cap, (7, 2));
++    }
++
++    #[test]
++    fn acr_header_accepts_live_layout_and_rejects_malformed() {
++        let mut buf = [0u8; 24832];
++        for (i, word) in [0x10de, 0x1, 0x6100, 0x100, 0x200, 0x5f00]
++            .into_iter()
++            .enumerate()
++        {
++            put_u32(&mut buf, i * 4, word);
++        }
++        let hdr = parse_acr_header(&buf).unwrap();
++        assert_eq!(hdr.magic, 0x10de);
++        assert_eq!(hdr.version, 1);
++        assert_eq!(hdr.bin_size, 24832);
++        assert_eq!(hdr.header(&buf).unwrap().len(), 0x100);
++        assert_eq!(hdr.data(&buf).unwrap().len(), 0x5f00);
++
++        // Truncated below header.
++        assert_eq!(parse_acr_header(&buf[..20]), Err(Error::Truncated));
++
++        // Bad magic.
++        let mut bad = buf;
++        put_u32(&mut bad, 0, 0xdead_beef);
++        assert_eq!(parse_acr_header(&bad), Err(Error::InvalidMagic));
++
++        // Unsupported version.
++        let mut bad = buf;
++        put_u32(&mut bad, 4, 0);
++        assert_eq!(parse_acr_header(&bad), Err(Error::UnsupportedVersion));
++
++        // bin_size exceeds buffer.
++        let mut bad = buf;
++        put_u32(&mut bad, 8, 0x6200);
++        assert_eq!(parse_acr_header(&bad), Err(Error::InvalidSize));
++
++        // data_offset + data_size overflows bin_size.
++        let mut bad = buf;
++        put_u32(&mut bad, 0x14, 0x5f04);
++        assert_eq!(parse_acr_header(&bad), Err(Error::InvalidBounds));
++
++        // header_offset inside bin_hdr.
++        let mut bad = buf;
++        put_u32(&mut bad, 0x0c, 16);
++        assert_eq!(parse_acr_header(&bad), Err(Error::InvalidBounds));
++    }
++
++    #[test]
++    fn falcon_desc_accepts_fecs_gpccs_and_rejects_malformed() {
++        let mut fecs = [0u8; FALCON_CTXSW_DESC_FILE_BYTES];
++        put_u32(&mut fecs, 0x00, 0);
++        put_u32(&mut fecs, 0x04, 0x100);
++        put_u32(&mut fecs, 0x08, 0x7e00);
++        put_u32(&mut fecs, 0x0c, 0x7e00);
++        let parsed = parse_falcon_desc(&fecs).unwrap();
++        assert_eq!(parsed.size, 0x100);
++        assert_eq!(parsed.imem_offset, 0x7e00);
++        assert_eq!(parsed.bootloader(&fecs).unwrap().len(), 0x100);
++
++        let mut gpccs = [0u8; FALCON_CTXSW_DESC_FILE_BYTES];
++        put_u32(&mut gpccs, 0x00, 0);
++        put_u32(&mut gpccs, 0x04, 0x100);
++        put_u32(&mut gpccs, 0x08, 0x3400);
++        put_u32(&mut gpccs, 0x0c, 0x3400);
++        assert_eq!(parse_falcon_desc(&gpccs).unwrap().entry_point, 0x3400);
++
++        // Short file.
++        assert_eq!(parse_falcon_desc(&fecs[..527]), Err(Error::Truncated));
++
++        // Unaligned size.
++        let mut bad = fecs;
++        put_u32(&mut bad, 0x04, 0x101);
++        assert_eq!(parse_falcon_desc(&bad), Err(Error::InvalidSize));
++
++        // Bounds past end of 528 B file.
++        let mut bad = fecs;
++        put_u32(&mut bad, 0x04, 0x300);
++        assert_eq!(parse_falcon_desc(&bad), Err(Error::InvalidBounds));
++
++        // Entry point below IMEM offset.
++        let mut bad = fecs;
++        put_u32(&mut bad, 0x0c, 0x7d00);
++        assert_eq!(parse_falcon_desc(&bad), Err(Error::InvalidBounds));
++    }
++
++    #[test]
++    fn pmu_desc_accepts_live_layout_and_rejects_malformed() {
++        let mut desc = [0u8; PMU_UCODE_DESC_BYTES];
++        put_u32(&mut desc, 0x00, 0x290);
++        put_u32(&mut desc, 0x04, 0xc600);
++        put_u32(&mut desc, 0x08, 2);
++        put_u32(&mut desc, 0x0c, 0x17d_8e8f);
++        put_u32(&mut desc, 0x50, 0);
++        put_u32(&mut desc, 0x54, 0x109);
++        put_u32(&mut desc, 0x58, 0x5e00);
++        put_u32(&mut desc, 0x5c, 0x5e00);
++        put_u32(&mut desc, 0x60, 0x200);
++        put_u32(&mut desc, 0x64, 0x17700);
++        put_u32(&mut desc, 0x74, 0);
++        put_u32(&mut desc, 0x78, 0x1c9c);
++        put_u32(&mut desc, 0x7c, 0x7600);
++        put_u32(&mut desc, 0x80, 0x1124);
++        put_u32(&mut desc, 0x84, 14);
++        put_u32(&mut desc, 0x88, 20);
++
++        let parsed = parse_pmu_desc(&desc).unwrap();
++        assert_eq!(parsed.desc_size, 0x290);
++        assert_eq!(parsed.app_version, 0x17d_8e8f);
++        assert_eq!(parsed.nb_imem_overlays, 14);
++        assert_eq!(parsed.nb_dmem_overlays, 20);
++
++        assert_eq!(parse_pmu_desc(&desc[..0x28f]), Err(Error::Truncated));
++
++        let mut bad = desc;
++        put_u32(&mut bad, 0x00, 0x280);
++        assert_eq!(parse_pmu_desc(&bad), Err(Error::InvalidSize));
++
++        let mut bad = desc;
++        put_u32(&mut bad, 0x84, 45);
++        put_u32(&mut bad, 0x88, 20);
++        assert_eq!(parse_pmu_desc(&bad), Err(Error::InvalidBounds));
++
++        let mut bad = desc;
++        put_u32(&mut bad, 0x7c, 0x17700);
++        put_u32(&mut bad, 0x80, 4);
++        assert_eq!(parse_pmu_desc(&bad), Err(Error::InvalidBounds));
++    }
++
++    #[test]
++    fn netlist_parser_delegates_with_gv11b_limits() {
++        // Synthetic 1-region netlist: header(8) + entry(12) + 4B payload = 24 bytes.
++        let mut net = [0u8; 24];
++        put_u32(&mut net, 0, 0);
++        put_u32(&mut net, 4, 1);
++        put_u32(&mut net, 8, 1);
++        put_u32(&mut net, 12, 4);
++        put_u32(&mut net, 16, 20);
++        put_u32(&mut net, 20, 0x1234_5678);
++
++        let parsed = parse_netlist(&net).unwrap();
++        assert_eq!(parsed.region_count(), 1);
++        assert_eq!(parsed.get(1).unwrap().bytes, &0x1234_5678u32.to_le_bytes());
++
++        // Over-region-count rejected by GV11B_NETLIST_LIMITS.
++        let mut bad = [0u8; 8];
++        put_u32(&mut bad, 4, 65);
++        assert_eq!(parse_netlist(&bad).err(), Some(gr_netlist::Error::Budget));
++    }
++}
+diff --git i/src/nvidia/src/mmu.rs w/src/nvidia/src/mmu.rs
+index 9730536..0cec480 100644
+--- i/src/nvidia/src/mmu.rs
++++ w/src/nvidia/src/mmu.rs
+@@ -5,6 +5,7 @@ pub enum Architecture {
+     Maxwell,
+     Pascal,
+     Volta,
++    VoltaIntegrated,
+     Turing,
+     Ampere,
+     Hopper,
+@@ -31,7 +32,7 @@ impl Architecture {
+                 page_sizes: &[K4, K64, K128],
+                 format: 1,
+             },
+-            Self::Pascal | Self::Volta | Self::Turing => Capability {
++            Self::Pascal | Self::Volta | Self::VoltaIntegrated | Self::Turing => Capability {
+                 va_bits: 49,
+                 page_sizes: &[K4, K64, M2],
+                 format: 2,
+@@ -108,6 +109,7 @@ fn address_bits(arch: Architecture, ap: Aperture) -> u8 {
+             Architecture::Volta | Architecture::Turing | Architecture::Ampere,
+             Aperture::Video | Aperture::Peer(_),
+         ) => 47,
++        (Architecture::VoltaIntegrated, _) => 40,
+         (
+             Architecture::Hopper | Architecture::Blackwell | Architecture::BlackwellIntegrated,
+             Aperture::Video,
+@@ -132,7 +134,8 @@ pub fn encode_pte(arch: Architecture, p: Pte, page: u64) -> Result<u64, Error> {
+         return Err(Error::InvalidAperture);
+     }
+     if arch.capability().format != 3
+-        && (p.access_counters_disabled || p.aperture == Aperture::SystemNonCoherent)
++        && (p.access_counters_disabled
++            || (p.aperture == Aperture::SystemNonCoherent && arch != Architecture::VoltaIntegrated))
+     {
+         return Err(Error::UnsupportedFlags);
+     }
+@@ -158,7 +161,7 @@ pub fn encode_pte(arch: Architecture, p: Pte, page: u64) -> Result<u64, Error> {
+                 | ((ro as u64) << 63)
+         }
+         2 => {
+-            let address = if ap == 2 {
++            let address = if ap >= 2 {
+                 a << 8
+             } else {
+                 ((a & mask(25)) << 8) | ((a >> 25) << 36) | (peer << 33)
+diff --git i/src/nvidia/src/mmu/arena_tables.rs w/src/nvidia/src/mmu/arena_tables.rs
+index c3d429f..7dcb9a0 100644
+--- i/src/nvidia/src/mmu/arena_tables.rs
++++ w/src/nvidia/src/mmu/arena_tables.rs
+@@ -129,6 +129,7 @@ impl<'a, B: Pool> Tree<'a, B> {
+             arch,
+             Architecture::Pascal
+                 | Architecture::Volta
++                | Architecture::VoltaIntegrated
+                 | Architecture::Turing
+                 | Architecture::Ampere
+         ) || nodes.is_empty()
+diff --git i/src/nvidia/src/mmu/table_store.rs w/src/nvidia/src/mmu/table_store.rs
+index cd386dd..1ae4b6e 100644
+--- i/src/nvidia/src/mmu/table_store.rs
++++ w/src/nvidia/src/mmu/table_store.rs
+@@ -155,6 +155,7 @@ impl<B: CpuAccessBackend, const N: usize> TableStore<B, N> {
+             self.arch,
+             Architecture::Pascal
+                 | Architecture::Volta
++                | Architecture::VoltaIntegrated
+                 | Architecture::Turing
+                 | Architecture::Ampere
+         )
+diff --git i/src/nvidia/src/mmu/tests.rs w/src/nvidia/src/mmu/tests.rs
+index b1f3984..7ba586c 100644
+--- i/src/nvidia/src/mmu/tests.rs
++++ w/src/nvidia/src/mmu/tests.rs
+@@ -222,3 +222,87 @@ fn inherited_encoders() {
+         .page_sizes
+         .contains(&G256));
+ }
++
++#[test]
++fn volta_integrated_sysmem_coherent_and_non_coherent_ptes() {
++    let cap = Architecture::VoltaIntegrated.capability();
++    assert_eq!(cap.va_bits, 49);
++    assert_eq!(cap.page_sizes, &[K4, K64, M2]);
++    assert_eq!(cap.format, 2);
++
++    // Both SystemCoherent (ap=2) and SystemNonCoherent (ap=3) must encode/decode
++    // cleanly up to the 40-bit SMMU/PA ceiling across 4K, 64K, and 2M pages.
++    for page in [K4, K64, M2] {
++        let addr = ((1u64 << 40) - page) & !(page - 1);
++        for aperture in [Aperture::SystemCoherent, Aperture::SystemNonCoherent] {
++            for (protection, cached) in [
++                (Protection::ReadOnly, false),
++                (Protection::ReadWrite, true),
++                (Protection::ReadWriteAtomic, true),
++            ] {
++                let pte = Pte {
++                    address: addr,
++                    aperture,
++                    protection,
++                    cached,
++                    access_counters_disabled: false,
++                };
++                let raw = encode_pte(Architecture::VoltaIntegrated, pte, page).unwrap();
++                let expected_ap = match aperture {
++                    Aperture::SystemCoherent => 2,
++                    Aperture::SystemNonCoherent => 3,
++                    _ => unreachable!(),
++                };
++                assert_eq!((raw >> 1) & 3, expected_ap);
++                assert_eq!(raw & 1, 1);
++                assert_eq!(
++                    decode_pte(Architecture::VoltaIntegrated, raw, page).unwrap(),
++                    pte
++                );
++            }
++        }
++        // Above 40-bit SMMU/physical width must fail AddressWidth.
++        assert_eq!(
++            encode_pte(
++                Architecture::VoltaIntegrated,
++                Pte {
++                    address: 1u64 << 40,
++                    aperture: Aperture::SystemNonCoherent,
++                    protection: Protection::ReadWrite,
++                    cached: false,
++                    access_counters_disabled: false,
++                },
++                page,
++            ),
++            Err(Error::AddressWidth)
++        );
++    }
++
++    // Discrete Volta must continue rejecting SystemNonCoherent and >47b Video.
++    let sys_ncoh = Pte {
++        address: 0x80_0000_0000,
++        aperture: Aperture::SystemNonCoherent,
++        protection: Protection::ReadWrite,
++        cached: false,
++        access_counters_disabled: false,
++    };
++    assert_eq!(
++        encode_pte(Architecture::Volta, sys_ncoh, K4),
++        Err(Error::UnsupportedFlags)
++    );
++    assert_eq!(
++        encode_pte(
++            Architecture::VoltaIntegrated,
++            Pte {
++                access_counters_disabled: true,
++                ..sys_ncoh
++            },
++            K4,
++        ),
++        Err(Error::UnsupportedFlags)
++    );
++    assert_eq!(
++        encode_pte(Architecture::VoltaIntegrated, sys_ncoh, M512),
++        Err(Error::UnsupportedPage)
++    );
++}

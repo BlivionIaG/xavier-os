@@ -1,0 +1,14 @@
+post_install() {
+  # The extra SDDM session entry "Omarchy (GPU compositing, experimental)". Needs aquamarine-xavier-gpu and a stock Wayland session entry;
+  # when either is missing the installer says so and the package stays installed (re-run it as root after installing them).
+  /opt/xavier-gpu/session/install-session.sh --apply || echo 'xavier-gpu-session: no session entry written yet (run /opt/xavier-gpu/session/install-session.sh --apply)'
+  echo 'xavier-gpu-session: everything is OFF until its switch file exists in ~/.local/share/xavier-gpu/ (modlimit, xwayland-glamor, chromium-gpu; with chromium-gpu add chromium-gpu-sandbox to keep the Chromium GPU sandbox on; chromium-no-gpu-sandbox is a security trade-off).'
+}
+
+post_upgrade() {
+  post_install
+}
+
+pre_remove() {
+  rm -f /usr/share/wayland-sessions/omarchy-gpu.desktop
+}

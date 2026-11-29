@@ -1,0 +1,201 @@
+nv-p2p: map physical runs, publish one DMA address per page
+
+nvidia_p2p_dma_map_pages() called dma_map_sg() once over the whole page table
+and stored the merged ranges: a physically contiguous 1 MiB pinned buffer has
+one entry while the page table has 16 pages. GDS nvfs 2.31.5 indexes the mapping
+by GPU page (nvfs_get_dma() -> hw_address[gpu_page_index]), so every page past
+the first failed; larger reads handed the NVMe controller an unmapped address,
+which raised data transfer errors and aborted the root filesystem journal.
+
+Mapping page by page is not the answer either: nvfs rejects the mapping when the
+DMA chunks no longer match the GPU physical chunks
+("DMA Address chunks 4 != GPU Physical address chunks 1").
+
+Build the scatterlist from the page table's physically contiguous runs (one
+entry per run), map exactly those runs with one dma_map_sg() call each, and
+publish one entry per page (run base + page offset, host page length). One DMA
+mapping per GPU physical run is the invariant nvfs checks, and hw_address[] now
+really has page_table->entries entries.
+
+page_table->page_size is an enum index (4KB=0, 64KB=1, 128KB=2), not a byte
+count, so the byte size comes from PAGE_SIZE - the table is filled with
+get_user_pages() pages - and a label that contradicts it is refused.
+
+Signed-off-by: xavier-os <noreply@example.invalid>
+---
+--- a/drivers/nv-p2p/nvidia-p2p.c
++++ b/drivers/nv-p2p/nvidia-p2p.c
+@@ -256,9 +256,11 @@
+ 	struct sg_table *sgt = NULL;
+ 	struct scatterlist *sg;
+ 	struct page **pages = NULL;
+-	u32 nr_pages = 0;
++	u32 nr_pages = 0, page = 0, runs = 0, start;
++	u64 pg = PAGE_SIZE;
+ 	int ret = 0;
+-	int i, count;
++	int i;
++	u32 k;
+ 
+ 	if (!page_table) {
+ 		return -EINVAL;
+@@ -269,10 +271,32 @@
+ 	pages = page_table->pages;
+ 	nr_pages = page_table->entries;
+ 	if (nr_pages <= 0) {
++		mutex_unlock(&page_table->lock);
++		return -EINVAL;
++	}
++	/*
++	 * page_table->page_size is an enum (4KB=0, 64KB=1, 128KB=2), not a byte
++	 * count, and the table itself is filled with get_user_pages() pages, i.e.
++	 * host pages (nv-p2p reports the same size since 0408). Refuse a table
++	 * whose label contradicts that instead of mis-sizing every mapping.
++	 */
++	if (page_table->page_size != (PAGE_SIZE == SZ_4K ? NVIDIA_P2P_PAGE_SIZE_4KB :
++				      PAGE_SIZE == SZ_64K ? NVIDIA_P2P_PAGE_SIZE_64KB :
++				      NVIDIA_P2P_PAGE_SIZE_COUNT)) {
+ 		mutex_unlock(&page_table->lock);
+ 		return -EINVAL;
+ 	}
+ 
++	/* count the physically contiguous runs of the page table */
++	for (start = 0; start < nr_pages; start = page) {
++		page = start + 1;
++		while (page < nr_pages &&
++		       page_to_phys(pages[page]) ==
++		       page_to_phys(pages[page - 1]) + pg)
++			page++;
++		runs++;
++	}
++
+ 	*dma_mapping = kzalloc(sizeof(**dma_mapping), GFP_KERNEL);
+ 	if (!*dma_mapping) {
+ 		mutex_unlock(&page_table->lock);
+@@ -283,49 +307,86 @@
+ 		ret = -ENOMEM;
+ 		goto free_dma_mapping;
+ 	}
+-	ret = sg_alloc_table_from_pages(sgt, pages,
+-				nr_pages, 0, page_table->size, GFP_KERNEL);
++	ret = sg_alloc_table(sgt, runs, GFP_KERNEL);
+ 	if (ret) {
+ 		goto free_sgt;
+ 	}
+ 
++	/* one scatterlist entry per run; its length is an exact multiple of the page size */
++	i = 0;
++	for (start = 0; start < nr_pages; start = page) {
++		page = start + 1;
++		while (page < nr_pages &&
++		       page_to_phys(pages[page]) ==
++		       page_to_phys(pages[page - 1]) + pg)
++			page++;
++		sg_set_page(sgt->sgl + i, pages[start],
++			    (page - start) * pg, 0);
++		i++;
++	}
++	sgt->nents = runs;
++	sgt->orig_nents = runs;
++
+ 	(*dma_mapping)->version = NVIDIA_P2P_DMA_MAPPING_VERSION;
+ 	(*dma_mapping)->sgt = sgt;
+ 	(*dma_mapping)->dev = dev;
+ 	(*dma_mapping)->direction = direction;
+ 	(*dma_mapping)->page_table = page_table;
++	(*dma_mapping)->entries = nr_pages;
+ 
+-	count = dma_map_sg(dev, sgt->sgl, sgt->nents, direction);
+-	if (count < 1) {
+-		goto free_sg_table;
+-	}
+-
+-	(*dma_mapping)->entries = count;
+-
+-	(*dma_mapping)->hw_address = kcalloc(count, sizeof(u64), GFP_KERNEL);
++	(*dma_mapping)->hw_address = kcalloc(nr_pages, sizeof(u64), GFP_KERNEL);
+ 	if (!((*dma_mapping)->hw_address)) {
+ 		ret = -ENOMEM;
+-		goto unmap_sg;
++		goto free_sg_table;
+ 	}
+-	(*dma_mapping)->hw_len = kcalloc(count, sizeof(u64), GFP_KERNEL);
++	(*dma_mapping)->hw_len = kcalloc(nr_pages, sizeof(u64), GFP_KERNEL);
+ 	if (!((*dma_mapping)->hw_len)) {
+ 		ret = -ENOMEM;
+ 		goto free_hw_address;
+ 	}
+ 
+-	for_each_sg(sgt->sgl, sg, count, i) {
+-		(*dma_mapping)->hw_address[i] = sg_dma_address(sg);
+-		(*dma_mapping)->hw_len[i] = sg_dma_len(sg);
++	/*
++	 * Map one run per dma_map_sg() call and publish one entry per page.
++	 *
++	 * A single dma_map_sg() over the whole table lets the DMA layer merge
++	 * contiguous pages into one range, so hw_address[] ends up shorter than the
++	 * page table; GDS nvfs 2.31.5 indexes it by GPU page and fails every page
++	 * past the first. Mapping page by page instead makes the DMA chunks stop
++	 * matching the GPU physical chunks, which nvfs rejects as well ("DMA
++	 * Address chunks 4 != GPU Physical address chunks 1"). Mapping exactly the
++	 * physical runs keeps both invariants: one DMA mapping per run, one address
++	 * per page (run base + page offset).
++	 */
++	page = 0;
++	for_each_sg(sgt->sgl, sg, runs, i) {
++		u32 chunk_pages = sg->length / pg;
++
++		if (!chunk_pages || page + chunk_pages > nr_pages) {
++			ret = -EINVAL;
++			goto unmap_runs;
++		}
++		if (dma_map_sg(dev, sg, 1, direction) != 1) {
++			ret = -EIO;
++			goto unmap_runs;
++		}
++		for (k = 0; k < chunk_pages; k++) {
++			(*dma_mapping)->hw_address[page] =
++				sg_dma_address(sg) + (u64)k * pg;
++			(*dma_mapping)->hw_len[page] = pg;
++			page++;
++		}
+ 	}
++
+ 	(*dma_mapping)->page_table->mapped |= NVIDIA_P2P_MAPPED;
+ 	mutex_unlock(&page_table->lock);
+ 
+ 	return 0;
++unmap_runs:
++	for_each_sg(sgt->sgl, sg, i, k)
++		dma_unmap_sg(dev, sg, 1, direction);
++	kfree((*dma_mapping)->hw_len);
+ free_hw_address:
+ 	kfree((*dma_mapping)->hw_address);
+-unmap_sg:
+-	dma_unmap_sg(dev, sgt->sgl,
+-		safe_cast_u32_to_s32(sgt->nents), direction);
+ free_sg_table:
+ 	sg_free_table(sgt);
+ free_sgt:
+@@ -354,13 +415,16 @@
+ 
+ 	mutex_lock(&page_table->lock);
+ 	if (page_table->mapped & NVIDIA_P2P_MAPPED) {
++		struct scatterlist *sg;
++		int i;
++
++		/* one dma_map_sg(..., 1, ...) per run at map time */
++		for_each_sg(dma_mapping->sgt->sgl, sg,
++			    dma_mapping->sgt->nents, i)
++			dma_unmap_sg(dma_mapping->dev, sg, 1,
++				     dma_mapping->direction);
+ 		kfree(dma_mapping->hw_len);
+ 		kfree(dma_mapping->hw_address);
+-		if (dma_mapping->entries)
+-			dma_unmap_sg(dma_mapping->dev,
+-				dma_mapping->sgt->sgl,
+-				safe_cast_u32_to_s32(dma_mapping->sgt->nents),
+-				dma_mapping->direction);
+ 		sg_free_table(dma_mapping->sgt);
+ 		kfree(dma_mapping->sgt);
+ 		kfree(dma_mapping);

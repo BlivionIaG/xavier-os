@@ -1,0 +1,4 @@
+---
+- name: log nvpmodel change
+  ansible.builtin.debug:
+    msg: "nvpmodel mode set to {{ nvpmodel_mode }}"

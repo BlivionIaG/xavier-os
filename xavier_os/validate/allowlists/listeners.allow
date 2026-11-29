@@ -1,0 +1,13 @@
+# listeners.allow - network listeners NET-08 accepts. Columns (TAB): profiles  proto  port  scope  reason
+#   scope: any = any bind address; lo = loopback only (127.x, ::1); a listener on a wider address than the scope is reported.
+# Baseline = `ss -ltnup` of post-ubuntu-exit-20261112.txt (the NVMe Arch before Omarchy) plus what the Omarchy desktop services open
+# (units listed in omarchy-desktop's 80-omarchy-desktop.preset: avahi, cups, ufw, NetworkManager/networkd DHCP). Anything else is a WARN.
+all	tcp	22	any	sshd (key auth, password auth still on: SEC-05)
+all	tcp	5355	any	systemd-resolved LLMNR (post-ubuntu-exit snapshot)
+all	udp	5355	any	systemd-resolved LLMNR
+all	tcp	53	lo	systemd-resolved stub 127.0.0.53 / 127.0.0.54
+all	udp	53	lo	systemd-resolved stub
+all	udp	68	any	DHCP client (systemd-networkd / NetworkManager)
+all	udp	5353	any	mDNS (systemd-resolved, avahi-daemon from the Omarchy preset)
+all	tcp	631	lo	cups (Omarchy preset)
+all	udp	546	any	DHCPv6 client

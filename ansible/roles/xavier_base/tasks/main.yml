@@ -1,0 +1,16 @@
+---
+# xavier_base — baseline admin tooling that the stock L4T rootfs lacks.
+# Idempotent; installs from the Ubuntu 20.04 (focal) repos.
+#
+#   smartmontools / nvme-cli : NVMe health (docs/research/hardware-nvme.md).
+#                              smartctl 7.1 reads the KIOXIA EXCERIA G2 fine.
+#   curl, build-essential,
+#   xz-utils                 : needed by scripts/post-install/grow_rootfs.sh
+#                              (it builds e2fsprogs 1.47 from source).
+
+- name: install baseline admin packages
+  ansible.builtin.apt:
+    name: "{{ xavier_base_packages }}"
+    state: present
+    update_cache: true
+    cache_valid_time: 3600

@@ -1,0 +1,2 @@
+# The "debug" group owns the Tegra profiling/trace device nodes (see the udev rules).
+g debug -

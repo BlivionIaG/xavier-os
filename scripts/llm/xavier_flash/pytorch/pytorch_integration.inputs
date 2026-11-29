@@ -1,0 +1,9 @@
+# Inputs pinned by apply_pytorch_integration.sh. upstream_sha256 = SHA-256 of the file content at the pinned commit as served by
+# https://raw.githubusercontent.com/pytorch/pytorch/<pytorch_commit>/<path> (fetched 2026-11-16).
+pytorch_commit=5c4886908584029761b579af026dcfb627c84070
+pytorch_version=2.14.1a0
+patch_sha256=3e84aecdc4145b5bb4eb447e374ab177516b4fe2bb3dab47d292cf225cfb74a6
+upstream_sha256 c7d5527163a92dcf68a8b096d029e59a3007267eaaffec13301511cfe336b3d6  aten/src/ATen/CMakeLists.txt
+upstream_sha256 b6e580d7a02f662b1c77b57482af53c85e64f5b031714b10d0d38b9b3f94e847  aten/src/ATen/native/transformers/cuda/attention.cu
+upstream_sha256 69a49ec7beb0a41a4fb14535a8586098835b2d683de0cfe6a36280fd6480cefa  aten/src/ATen/native/transformers/cuda/attention_backward.cu
+upstream_sha256 f1cdb8800a7ff2ecb1b61a3e9edaa9e674edb7679465b365afc588843c96cc96  caffe2/CMakeLists.txt

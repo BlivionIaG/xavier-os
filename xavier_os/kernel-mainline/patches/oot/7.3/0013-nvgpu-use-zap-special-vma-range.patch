@@ -1,0 +1,35 @@
+Subject: [PATCH] nvgpu: use exported zap_special_vma_range() on Linux 7.x
+
+Linux 7.3 does not export zap_vma_range() to modules; EXPORT_SYMBOL_GPL(zap_special_vma_range)
+is the exported replacement for zap_vma_ptes() on VM_PFNMAP/VM_MIXEDMAP VMAs.
+Fixes modpost ERROR: nvgpu.ko: symbol 'zap_vma_range' undefined.
+
+--- a/nvgpu/drivers/gpu/nvgpu/os/linux/ioctl_ctrl.c
++++ b/nvgpu/drivers/gpu/nvgpu/os/linux/ioctl_ctrl.c
+@@ -2919,10 +2919,10 @@
+ 
+ 	if (poweroff) {
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 18, 0)
+-		zap_vma_range(vma, vma->vm_start, vma->vm_end - vma->vm_start);
++		zap_special_vma_range(vma, vma->vm_start, vma->vm_end - vma->vm_start);
+ 		err = 0;
+ #else
+-		zap_vma_range(vma, vma->vm_start,
++		zap_special_vma_range(vma, vma->vm_start,
+ 				   vma->vm_end - vma->vm_start);
+ 		err = 0;
+ #endif
+--- a/nvgpu/drivers/gpu/nvgpu/os/linux/dmabuf_nvs.c
++++ b/nvgpu/drivers/gpu/nvgpu/os/linux/dmabuf_nvs.c
+@@ -49,9 +49,9 @@
+ 	#endif
+ 
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 18, 0)
+-		zap_vma_range(vma, vma->vm_start, vma->vm_end - vma->vm_start);
++		zap_special_vma_range(vma, vma->vm_start, vma->vm_end - vma->vm_start);
+ #else
+-		zap_vma_range(vma, vma->vm_start,
++		zap_special_vma_range(vma, vma->vm_start,
+ 				   vma->vm_end - vma->vm_start);
+ 		err = 0;
+ #endif

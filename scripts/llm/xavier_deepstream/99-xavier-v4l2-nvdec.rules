@@ -1,0 +1,2 @@
+# Create /dev/v4l2-nvdec character node matching /dev/v4l2-nvenc (c 1 3) when OOT tegra-nvdec binds
+KERNEL=="15480000.nvdec", DRIVER=="tegra-nvdec", ACTION=="bind", RUN+="/bin/mknod -m 666 /dev/v4l2-nvdec c 1 3"

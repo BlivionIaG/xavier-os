@@ -1,0 +1,48 @@
+# Maintainer: xavier_os <local>
+#
+# Per-boot choice between the two L4T userlands that share this rootfs: R35.6.5 (`l4t-*`, /usr/lib/aarch64-linux-gnu/tegra; the stock
+# 5.10.216-tegra `primary` entry) and R36.5.2 (`l4t-r36-*`, .../nvidia; the mainline *-gpu kernel with out-of-tree nvgpu, E3).
+# Contains no NVIDIA binary. Nothing changes on a boot of a kernel that does not match R36_KERNEL_GLOB (default '*-gpu'): the primary entry
+# keeps its R35 userland, ld.so cache, profile and CUDA environment exactly as without this package. See ../README.md and report 21.
+# 1.1.0 (E4, report 24): xavier-gpu-cap(.service, udev rule, /etc/xavier/gpu-cap.conf) holds the OOT nvgpu devfreq range to the stock
+# MODE_15W_DESKTOP limits (min 318750000, max 675750000) on every *-gpu kernel; inert elsewhere.
+# 1.2.0 (ADR 0024): CUDA 12.6.85 is the default on R36 boots. The profile and xavier-cuda-env prefer 12.6 when cuda-toolkit-12-6 and
+# the 2.35 host headers are installed; /usr/local/cuda follows. 12.2 stays installed and selectable (xavier-cuda-env --cuda 12.2).
+pkgname=xavier-userland-select
+pkgver=1.2.0
+pkgrel=1
+pkgdesc='Selects the R35 or R36 L4T userland (ld.so.conf.d symlink by uname -r) at boot; xavier-cuda-env; GPU clock cap (15W) for *-gpu kernels'
+arch=(aarch64)
+url='https://example.invalid/xavier'
+license=(Apache-2.0)
+depends=(glibc sh)
+backup=(etc/xavier/userland.conf etc/xavier/gpu-cap.conf)
+install=$pkgname.install
+source=(xavier-userland-select xavier-userland-select.service r36.conf userland.conf xavier-userland.sh xavier-cuda-env
+        xavier-userland-select.install xavier-gpu-cap xavier-gpu-cap.service 62-xavier-gpu-cap.rules gpu-cap.conf)
+sha256sums=('4a4e6b486e5b905666555eddec7a4789a099624b6b2a06ce7633b2d4dd4c9d8c'  # xavier-userland-select
+            'dfb832215343542b2fcb7e2c8be50153cd9bdb9f21a23af613ab092a6a1618da'  # service
+            '07dbe4998453371396be0f61368d9acd1d46ad82da79c72b4fa0c669468b310b'  # r36.conf
+            'c9a6243c5083f605f1702e2ff5f02927ea7a25fce6a635093ca387cf37c4b172'  # userland.conf
+            '05d779bc6ef688bd1caa1cb46966d26b04565a6357d8e93c12e93ffc0d5d5e15'  # profile.d
+            'f0c46dbf28acae70b286c71202ce2fe61ad71b9965d01d8810df4e6ce6599ca6'  # xavier-cuda-env
+            'b564b035af56334ab583a21bd231f9f1ea4bdba5c8fe721ec9a96003c8636353'  # .install
+            'fbcae75fe8f3c02c1582dace0e4aeb7e479e4fd06e39dff4c36ea9632a4e76ac'  # xavier-gpu-cap
+            '27a0745d88c9a0026ed2215aeca93482c58dd9268a25300addc62aa54f6e6d27'  # xavier-gpu-cap.service
+            '417ffa4d46bda7e0b6afaf36bc5d6647cc9c03d148b2362aa7a968208c1bc4f1'  # 62-xavier-gpu-cap.rules
+            '56a809ab1c2771b2fe9763f5bbe5ffa18ca025ef9b5395397c448b8d2d7dd738') # gpu-cap.conf
+
+package() {
+  install -Dm755 "$srcdir/xavier-userland-select" "$pkgdir/usr/bin/xavier-userland-select"
+  install -Dm755 "$srcdir/xavier-cuda-env" "$pkgdir/usr/bin/xavier-cuda-env"
+  install -Dm644 "$srcdir/xavier-userland-select.service" "$pkgdir/usr/lib/systemd/system/xavier-userland-select.service"
+  install -d "$pkgdir/usr/lib/systemd/system/sysinit.target.wants"
+  ln -s ../xavier-userland-select.service "$pkgdir/usr/lib/systemd/system/sysinit.target.wants/xavier-userland-select.service"
+  install -Dm644 "$srcdir/r36.conf" "$pkgdir/usr/share/xavier/userland/r36.conf"
+  install -Dm644 "$srcdir/userland.conf" "$pkgdir/etc/xavier/userland.conf"
+  install -Dm644 "$srcdir/xavier-userland.sh" "$pkgdir/etc/profile.d/xavier-userland.sh"
+  install -Dm755 "$srcdir/xavier-gpu-cap" "$pkgdir/usr/bin/xavier-gpu-cap"
+  install -Dm644 "$srcdir/xavier-gpu-cap.service" "$pkgdir/usr/lib/systemd/system/xavier-gpu-cap.service"
+  install -Dm644 "$srcdir/62-xavier-gpu-cap.rules" "$pkgdir/usr/lib/udev/rules.d/62-xavier-gpu-cap.rules"
+  install -Dm644 "$srcdir/gpu-cap.conf" "$pkgdir/etc/xavier/gpu-cap.conf"
+}

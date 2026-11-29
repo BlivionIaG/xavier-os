@@ -1,0 +1,76 @@
+# Maintainer: xavier_os <local>
+#
+# aquamarine 0.16.0 + the xavier-gpu patches (xavier_os/gpu-composite/patches/aquamarine, report 33):
+#   AQ_SCANOUT_COPY   render in NVIDIA's GL on render-only buffers, copy into a KMS dumb buffer for the plane
+#   AQ_SCOPE_*        NVIDIA's EGL vendor / GBM backend environment, only while aquamarine initialises EGL/GBM
+#   AQ_GBM_RENDER_NODE, AQ_GBM_QUERY_MODIFIER, tegra driver id, EGL-GBM platform fallback
+# With none of those variables set the library behaves like upstream 0.16.0.
+#
+# OPT-IN, NEVER A REPLACEMENT: installs only libaquamarine.so.15 under /opt/xavier-gpu/lib (same SONAME as the
+# stock package, so Hyprland 0.57.2 loads it with LD_LIBRARY_PATH=/opt/xavier-gpu/lib), does not `provides` the
+# soname, does not touch /usr. The default (software-rendered) session keeps loading /usr/lib/libaquamarine.so.15.
+# The session wrapper in xavier_os/gpu-composite/session/ sets the path; nothing else does.
+#
+# Build with the whole xavier_os/gpu-composite tree present: prepare() applies ../../patches/aquamarine/*.patch.
+
+pkgname=aquamarine-xavier-gpu
+_upstream=aquamarine
+pkgver=0.16.0
+pkgrel=1
+pkgdesc='aquamarine with the xavier-gpu scanout-copy patches for GPU-composited Hyprland on the Jetson AGX Xavier (opt-in, /opt/xavier-gpu)'
+arch=(aarch64)
+url="https://github.com/hyprwm/$_upstream"
+license=(BSD-3-Clause)
+depends=(libgcc
+         libstdc++
+         glibc
+         hyprutils libhyprutils.so
+         libdisplay-info libdisplay-info.so
+         libdrm
+         libglvnd libEGL.so
+         libinput
+         mesa
+         pixman
+         seatd libseat.so
+         systemd-libs libudev.so
+         wayland libwayland-client.so
+         wayland-protocols)
+makedepends=(cmake
+             ninja
+             hyprwayland-scanner)
+options=(!debug)
+_archive="$_upstream-$pkgver"
+source=("$url/archive/v$pkgver/$_archive.tar.gz")
+sha256sums=('42339c3096c9de6582c0d71bc86b7e63334a3faf6a2b917d385ad093caf66c3c')
+
+prepare() {
+	cd "$_archive"
+	local p
+	for p in "$startdir"/../../patches/aquamarine/*.patch; do
+		echo "applying $(basename "$p")"
+		patch -p1 --no-backup-if-mismatch < "$p"
+	done
+}
+
+build() {
+	cd "$_archive"
+	cmake -B build -G Ninja \
+		-D CMAKE_INSTALL_PREFIX=/opt/xavier-gpu \
+		-D CMAKE_BUILD_TYPE=Release
+	cmake --build build --target aquamarine
+}
+
+check() {
+	cd "$_archive"
+	cmake --build build --target tests
+	( cd tests && ../build/scanoutCopy && ../build/output && ../build/attachments )
+}
+
+package() {
+	cd "$_archive"
+	DESTDIR="$pkgdir" cmake --install build
+	# runtime library only: no headers / pkg-config file that could shadow the stock aquamarine for builds
+	rm -rf "$pkgdir/opt/xavier-gpu/include" "$pkgdir/opt/xavier-gpu/lib/pkgconfig"
+	rm -f "$pkgdir/opt/xavier-gpu/lib/libaquamarine.so"
+	install -Dm0644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE
+}

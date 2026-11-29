@@ -1,0 +1,73 @@
+Subject: [PATCH] nvdisplay: adapt nvidia-drm and nvidia-modeset to Linux 7.x
+
+* nvidia-drm-priv.h: include <drm/drm_print.h> for DRM_ERROR/INFO/WARN/DEBUG*.
+* nvidia-drm-gem-nvkms-memory.h: forward-declare struct drm_mode_create_dumb before
+  nv_drm_dumb_create() so the prototype does not scope-trap the struct tag.
+* nvidia-dma-fence-helper.h: dma_fence_signal[_locked]() return void in Linux 7.x;
+  all callers ignore the return value.
+* nvidia-modeset-linux.c: replace removed strncpy() with strscpy_pad() in nvkms_strncpy().
+
+--- a/nvdisplay/kernel-open/nvidia-drm/nvidia-drm-priv.h
++++ b/nvdisplay/kernel-open/nvidia-drm/nvidia-drm-priv.h
+@@ -39,6 +39,8 @@
+ #include <drm/drm_gem.h>
+ #endif
+ 
++#include <drm/drm_print.h>
++
+ #include "nvidia-drm-os-interface.h"
+ 
+ #include "nvkms-kapi.h"
+--- a/nvdisplay/kernel-open/nvidia-drm/nvidia-drm-gem-nvkms-memory.h
++++ b/nvdisplay/kernel-open/nvidia-drm/nvidia-drm-gem-nvkms-memory.h
+@@ -80,6 +80,8 @@
+     return to_nv_nvkms_memory(nv_gem);
+ }
+ 
++struct drm_mode_create_dumb;
++
+ int nv_drm_dumb_create(
+     struct drm_file *file_priv,
+     struct drm_device *dev, struct drm_mode_create_dumb *args);
+--- a/nvdisplay/kernel-open/nvidia-drm/nvidia-dma-fence-helper.h
++++ b/nvdisplay/kernel-open/nvidia-drm/nvidia-dma-fence-helper.h
+@@ -93,19 +93,19 @@
+ #endif
+ }
+ 
+-static inline int nv_dma_fence_signal(nv_dma_fence_t *fence) {
++static inline void nv_dma_fence_signal(nv_dma_fence_t *fence) {
+ #if defined(NV_LINUX_FENCE_H_PRESENT)
+-    return fence_signal(fence);
++    fence_signal(fence);
+ #else
+-    return dma_fence_signal(fence);
++    dma_fence_signal(fence);
+ #endif
+ }
+ 
+-static inline int nv_dma_fence_signal_locked(nv_dma_fence_t *fence) {
++static inline void nv_dma_fence_signal_locked(nv_dma_fence_t *fence) {
+ #if defined(NV_LINUX_FENCE_H_PRESENT)
+-    return fence_signal_locked(fence);
++    fence_signal_locked(fence);
+ #else
+-    return dma_fence_signal_locked(fence);
++    dma_fence_signal_locked(fence);
+ #endif
+ }
+ 
+--- a/nvdisplay/kernel-open/nvidia-modeset/nvidia-modeset-linux.c
++++ b/nvdisplay/kernel-open/nvidia-modeset/nvidia-modeset-linux.c
+@@ -529,7 +529,10 @@
+ 
+ char* nvkms_strncpy(char *dest, const char *src, size_t n)
+ {
+-    return strncpy(dest, src, n);
++    if (n > 0) {
++        strscpy_pad(dest, src, n);
++    }
++    return dest;
+ }
+ 
+ void nvkms_usleep(NvU64 usec)

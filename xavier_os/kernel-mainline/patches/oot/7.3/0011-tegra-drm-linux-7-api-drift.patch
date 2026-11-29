@@ -1,0 +1,245 @@
+Subject: [PATCH] tegra-drm: adapt to Linux 7.x headers, atomic private obj, and tegra_pmc API
+
+Match the in-tree Linux 7.3 tegra-drm driver for OOT tegra-drm:
+* Include <drm/drm_print.h> directly in dc.c, dsi.c, hdmi.c, hub.c, and sor.c.
+* hub.c: drm_atomic_private_obj_init() dropped the initial state argument and uses
+  .atomic_create_state in drm_private_state_funcs.
+* dc.c: drm_atomic_get_existing_crtc_state() was removed; use drm_atomic_get_new_crtc_state().
+* dc.{h,c}, sor.c, gr3d.c: tegra_powergate_*() and tegra_io_pad_power_*() require an
+  explicit struct tegra_pmc * from devm_tegra_pmc_get().
+
+--- a/nvidia-oot/drivers/gpu/drm/tegra/hub.c
++++ b/nvidia-oot/drivers/gpu/drm/tegra/hub.c
+@@ -22,6 +22,7 @@
+ #include <drm/drm_blend.h>
+ #include <drm/drm_fourcc.h>
+ #include <drm/drm_framebuffer.h>
++#include <drm/drm_print.h>
+ #include <drm/drm_probe_helper.h>
+ 
+ #include "drm.h"
+@@ -843,7 +844,22 @@
+ 	kfree(hub_state);
+ }
+ 
++static struct drm_private_state *
++tegra_display_hub_create_state(struct drm_private_obj *obj)
++{
++	struct tegra_display_hub_state *hub_state;
++
++	hub_state = kzalloc(sizeof(*hub_state), GFP_KERNEL);
++	if (!hub_state)
++		return ERR_PTR(-ENOMEM);
++
++	__drm_atomic_helper_private_obj_create_state(obj, &hub_state->base);
++
++	return &hub_state->base;
++}
++
+ static const struct drm_private_state_funcs tegra_display_hub_state_funcs = {
++	.atomic_create_state = tegra_display_hub_create_state,
+ 	.atomic_duplicate_state = tegra_display_hub_duplicate_state,
+ 	.atomic_destroy_state = tegra_display_hub_destroy_state,
+ };
+@@ -959,13 +975,8 @@
+ 	struct tegra_display_hub *hub = to_tegra_display_hub(client);
+ 	struct drm_device *drm = dev_get_drvdata(client->host);
+ 	struct tegra_drm *tegra = drm->dev_private;
+-	struct tegra_display_hub_state *state;
+-
+-	state = kzalloc(sizeof(*state), GFP_KERNEL);
+-	if (!state)
+-		return -ENOMEM;
+ 
+-	drm_atomic_private_obj_init(drm, &hub->base, &state->base,
++	drm_atomic_private_obj_init(drm, &hub->base,
+ 				    &tegra_display_hub_state_funcs);
+ 
+ 	tegra->hub = hub;
+--- a/nvidia-oot/drivers/gpu/drm/tegra/dc.h
++++ b/nvidia-oot/drivers/gpu/drm/tegra/dc.h
+@@ -94,6 +94,7 @@
+ 	int irq;
+ 
+ 	struct tegra_output *rgb;
++	struct tegra_pmc *pmc;
+ 
+ 	struct tegra_dc_stats stats;
+ 	struct list_head list;
+--- a/nvidia-oot/drivers/gpu/drm/tegra/dc.c
++++ b/nvidia-oot/drivers/gpu/drm/tegra/dc.c
+@@ -31,6 +31,7 @@
+ #include <drm/drm_fourcc.h>
+ #include <drm/drm_framebuffer.h>
+ #include <drm/drm_plane_helper.h>
++#include <drm/drm_print.h>
+ #include <drm/drm_vblank.h>
+ 
+ #include "dc.h"
+@@ -1138,7 +1139,7 @@
+ 	int min_scale, max_scale;
+ 	int err;
+ 
+-	crtc_state = drm_atomic_get_existing_crtc_state(state, new_state->crtc);
++	crtc_state = drm_atomic_get_new_crtc_state(state, new_state->crtc);
+ 	if (WARN_ON(!crtc_state))
+ 		return -EINVAL;
+ 
+@@ -2891,7 +2892,7 @@
+ 	}
+ 
+ 	if (dc->soc->has_powergate)
+-		tegra_powergate_power_off(dc->powergate);
++		tegra_pmc_powergate_power_off(dc->pmc, dc->powergate);
+ 
+ 	clk_disable_unprepare(dc->clk);
+ 	pm_runtime_put_sync(dev);
+@@ -2912,8 +2913,9 @@
+ 	}
+ 
+ 	if (dc->soc->has_powergate) {
+-		err = tegra_powergate_sequence_power_up(dc->powergate, dc->clk,
+-							dc->rst);
++		err = tegra_pmc_powergate_sequence_power_up(dc->pmc,
++							    dc->powergate,
++							    dc->clk, dc->rst);
+ 		if (err < 0) {
+ 			dev_err(dev, "failed to power partition: %d\n", err);
+ 			goto put_rpm;
+@@ -3341,12 +3343,17 @@
+ 	clk_disable_unprepare(dc->clk);
+ 
+ 	if (dc->soc->has_powergate) {
++		dc->pmc = devm_tegra_pmc_get(dc->dev);
++		if (IS_ERR(dc->pmc))
++			return dev_err_probe(dc->dev, PTR_ERR(dc->pmc),
++					     "failed to get PMC\n");
++
+ 		if (dc->pipe == 0)
+ 			dc->powergate = TEGRA_POWERGATE_DIS;
+ 		else
+ 			dc->powergate = TEGRA_POWERGATE_DISB;
+ 
+-		tegra_powergate_power_off(dc->powergate);
++		tegra_pmc_powergate_power_off(dc->pmc, dc->powergate);
+ 	}
+ 
+ 	err = tegra_dc_init_opp_table(dc);
+--- a/nvidia-oot/drivers/gpu/drm/tegra/hdmi.c
++++ b/nvidia-oot/drivers/gpu/drm/tegra/hdmi.c
+@@ -34,6 +34,7 @@
+ #endif
+ #include <drm/drm_file.h>
+ #include <drm/drm_fourcc.h>
++#include <drm/drm_print.h>
+ #include <drm/drm_probe_helper.h>
+ #include <drm/drm_simple_kms_helper.h>
+ 
+--- a/nvidia-oot/drivers/gpu/drm/tegra/dsi.c
++++ b/nvidia-oot/drivers/gpu/drm/tegra/dsi.c
+@@ -24,6 +24,7 @@
+ #include <drm/drm_file.h>
+ #include <drm/drm_mipi_dsi.h>
+ #include <drm/drm_panel.h>
++#include <drm/drm_print.h>
+ #include <drm/drm_simple_kms_helper.h>
+ 
+ #include "dc.h"
+--- a/nvidia-oot/drivers/gpu/drm/tegra/sor.c
++++ b/nvidia-oot/drivers/gpu/drm/tegra/sor.c
+@@ -39,6 +39,7 @@
+ #endif
+ #include <drm/drm_file.h>
+ #include <drm/drm_panel.h>
++#include <drm/drm_print.h>
+ #include <drm/drm_simple_kms_helper.h>
+ 
+ #include "dc.h"
+@@ -440,6 +441,8 @@
+ 	struct clk *clk_dp;
+ 	struct clk *clk;
+ 
++	struct tegra_pmc *pmc;
++
+ 	u8 xbar_cfg[5];
+ 
+ 	struct drm_dp_link link;
+@@ -2309,7 +2312,7 @@
+ 	if (err < 0)
+ 		dev_err(sor->dev, "failed to power down SOR: %d\n", err);
+ 
+-	err = tegra_io_pad_power_disable(sor->pad);
++	err = tegra_pmc_io_pad_power_disable(sor->pmc, sor->pad);
+ 	if (err < 0)
+ 		dev_err(sor->dev, "failed to power off I/O pad: %d\n", err);
+ 
+@@ -2349,7 +2352,7 @@
+ 
+ 	div = clk_get_rate(sor->clk) / 1000000 * 4;
+ 
+-	err = tegra_io_pad_power_enable(sor->pad);
++	err = tegra_pmc_io_pad_power_enable(sor->pmc, sor->pad);
+ 	if (err < 0)
+ 		dev_err(sor->dev, "failed to power on I/O pad: %d\n", err);
+ 
+@@ -2788,7 +2791,7 @@
+ 	if (err < 0)
+ 		dev_err(sor->dev, "failed to power down SOR: %d\n", err);
+ 
+-	err = tegra_io_pad_power_disable(sor->pad);
++	err = tegra_pmc_io_pad_power_disable(sor->pmc, sor->pad);
+ 	if (err < 0)
+ 		dev_err(sor->dev, "failed to power off I/O pad: %d\n", err);
+ 
+@@ -2830,7 +2833,7 @@
+ 	if (err < 0)
+ 		dev_err(sor->dev, "failed to set safe parent clock: %d\n", err);
+ 
+-	err = tegra_io_pad_power_enable(sor->pad);
++	err = tegra_pmc_io_pad_power_enable(sor->pmc, sor->pad);
+ 	if (err < 0)
+ 		dev_err(sor->dev, "failed to power on LVDS rail: %d\n", err);
+ 
+@@ -3835,6 +3838,10 @@
+ 
+ 	sor->num_settings = sor->soc->num_settings;
+ 
++	sor->pmc = devm_tegra_pmc_get(&pdev->dev);
++	if (IS_ERR(sor->pmc))
++		return PTR_ERR(sor->pmc);
++
+ 	np = of_parse_phandle(pdev->dev.of_node, "nvidia,dpaux", 0);
+ 	if (np) {
+ 		sor->aux = drm_dp_aux_find_by_of_node(np);
+--- a/nvidia-oot/drivers/gpu/drm/tegra/gr3d.c
++++ b/nvidia-oot/drivers/gpu/drm/tegra/gr3d.c
+@@ -50,6 +50,7 @@
+ 	unsigned int nclocks;
+ 	struct reset_control_bulk_data resets[RST_GR3D_MAX];
+ 	unsigned int nresets;
++	struct tegra_pmc *pmc;
+ #if defined(NV_DEVM_PM_DOMAIN_ATTACH_LIST_PRESENT) /* Linux v6.13 */
+ 	struct dev_pm_domain_list *pd_list;
+ #endif
+@@ -359,7 +360,8 @@
+ 	if (err) {
+ 		dev_err(dev, "failed to acquire %s reset: %d\n", name, err);
+ 	} else {
+-		err = tegra_powergate_sequence_power_up(id, clk, reset);
++		err = tegra_pmc_powergate_sequence_power_up(gr3d->pmc, id,
++							    clk, reset);
+ 		reset_control_release(reset);
+ 	}
+ 
+@@ -409,6 +411,11 @@
+ 		if (err != -ENOENT)
+ 			return err;
+ 
++		gr3d->pmc = devm_tegra_pmc_get(dev);
++		if (IS_ERR(gr3d->pmc))
++			return dev_err_probe(dev, PTR_ERR(gr3d->pmc),
++					     "failed to get PMC\n");
++
+ 		/*
+ 		 * Older device-trees don't use GENPD. In this case we should
+ 		 * toggle power domain manually.

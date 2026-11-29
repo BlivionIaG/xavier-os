@@ -1,0 +1,103 @@
+---
+- name: Script directory on the target
+  ansible.builtin.file:
+    path: "{{ xavier_lib_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install and remove scripts
+  ansible.builtin.copy:
+    src: "{{ xavier_os_dir }}/scripts/omarchy/{{ item }}"
+    dest: "{{ xavier_lib_dir }}/{{ item }}"
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - install_omarchy_desktop.sh
+    - remove_omarchy_desktop.sh
+
+- name: Package directory on the target
+  ansible.builtin.file:
+    path: "{{ xavier_omarchy_pkg_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  when: xavier_omarchy_pkg_dir | length > 0
+
+- name: Our Omarchy packages (omarchy-desktop, omarchy-jetson-platform, SHA256SUMS)
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "{{ xavier_omarchy_pkg_dir }}/{{ item | basename }}"
+    owner: root
+    group: root
+    mode: "0644"
+  with_fileglob:
+    - "{{ xavier_omarchy_pkg_src }}/omarchy-desktop-*.pkg.tar.*"
+    - "{{ xavier_omarchy_pkg_src }}/omarchy-jetson-platform-*.pkg.tar.*"
+    - "{{ xavier_omarchy_pkg_src }}/SHA256SUMS"
+  when: xavier_omarchy_pkg_dir | length > 0 and xavier_omarchy_pkg_src | length > 0
+
+# check mode: the script's own read-only dry run (real dependency resolution against a COPY of the pacman database; changes nothing)
+# the scratch copy of the script is used because the previous task does not copy in check mode
+- name: Scratch directory for the dry run
+  ansible.builtin.tempfile:
+    state: directory
+    suffix: xavier-omarchy
+  register: xavier_omarchy_tmp
+  check_mode: false
+  changed_when: false
+  when: ansible_check_mode and not xavier_in_container
+
+- name: Script for the dry run
+  ansible.builtin.copy:
+    src: "{{ xavier_os_dir }}/scripts/omarchy/install_omarchy_desktop.sh"
+    dest: "{{ xavier_omarchy_tmp.path }}/install_omarchy_desktop.sh"
+    mode: "0755"
+  check_mode: false
+  changed_when: false
+  when: ansible_check_mode and not xavier_in_container
+
+- name: Preview (install_omarchy_desktop.sh --dry-run)
+  ansible.builtin.command: >-
+    bash {{ xavier_omarchy_tmp.path }}/install_omarchy_desktop.sh --dry-run --user {{ xavier_omarchy_user }}
+    --autostart {{ xavier_omarchy_autostart }} --sync {{ xavier_omarchy_sync }}
+    {{ ('--pkg-dir ' ~ xavier_omarchy_pkg_dir) if xavier_omarchy_pkg_dir | length > 0 else '' }}
+    {{ xavier_omarchy_extra_args | join(' ') }}
+  register: xavier_omarchy_dry
+  changed_when: false
+  check_mode: false
+  when: ansible_check_mode and not xavier_in_container
+
+- name: Preview result (last lines)
+  ansible.builtin.debug:
+    msg: "{{ xavier_omarchy_dry.stdout_lines[-12:] }}"
+  when: xavier_omarchy_dry is defined and xavier_omarchy_dry is not skipped
+
+- name: Remove the scratch directory
+  ansible.builtin.file:
+    path: "{{ xavier_omarchy_tmp.path }}"
+    state: absent
+  check_mode: false
+  changed_when: false
+  when: ansible_check_mode and not xavier_in_container
+
+# real run: changed = the set of installed packages or the managed-file manifest differs afterwards (the script records both in its state dir)
+- name: Install the Omarchy desktop (idempotent; the first run takes ~10-25 min)
+  ansible.builtin.shell:
+    cmd: |
+      set -euo pipefail
+      state=/var/lib/xavier-omarchy
+      before=$({ cat "$state/pkglist-after.txt" "$state/files.manifest" 2>/dev/null || true; } | sha256sum)
+      bash {{ xavier_lib_dir }}/install_omarchy_desktop.sh --user {{ xavier_omarchy_user }} \
+        --autostart {{ xavier_omarchy_autostart }} --sync {{ xavier_omarchy_sync }} \
+        {{ ('--pkg-dir ' ~ xavier_omarchy_pkg_dir) if xavier_omarchy_pkg_dir | length > 0 else '' }} \
+        {{ xavier_omarchy_extra_args | join(' ') }}
+      after=$({ cat "$state/pkglist-after.txt" "$state/files.manifest" 2>/dev/null || true; } | sha256sum)
+      if [ "$before" = "$after" ]; then echo XAVIER_CHANGED=0; else echo XAVIER_CHANGED=1; fi
+    executable: /bin/bash
+  register: xavier_omarchy_run
+  changed_when: "'XAVIER_CHANGED=1' in xavier_omarchy_run.stdout"
+  when: not ansible_check_mode and not xavier_in_container

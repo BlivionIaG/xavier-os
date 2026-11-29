@@ -1,0 +1,93 @@
+# allowlist.txt - intentional placeholders and public constants that scrub_check.sh must NOT report in an export.
+# Format: CLASS KIND PATTERN   (see `scrub_check.sh --help`; KIND = value | prefix | regex | path). One rule per line, '#' comments.
+# Rule of thumb: an entry here must be a PLACEHOLDER, a documentation address or a public constant. A value that identifies a real
+# machine, person, disk or account is NEVER allowlisted: rewrite it in the source instead (docs/ship/SCRUB.md, "Files to rewrite").
+# This file is never scanned by scrub_check.sh itself.
+#
+# Not needed (the scanner does not match them at all): <BOARD_IP> <BOARD_USER> <BOARD_HOST> style placeholders, and the
+# documentation networks 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24 (RFC 5737), 2001:db8::/32 (RFC 3849), loopback 127.0.0.0/8.
+
+# --- private-range addresses that are network masks / examples in firewall and netmask documentation, not hosts -----------------
+PRIVATE_IP value 10.0.0.0
+PRIVATE_IP value 172.16.0.0
+PRIVATE_IP value 192.168.0.0
+PRIVATE_IP value 100.64.0.0
+# QEMU user-mode networking defaults (identical on every machine, identify nobody)
+PRIVATE_IP value 10.0.2.15
+PRIVATE_IP value 10.0.2.2
+PRIVATE_IP value 10.0.2.3
+# a software version that looks like an address: libcurand 10.3.3.141 (CUDA 12.2.2 package versions; appears in deb file names)
+PRIVATE_IP value 10.3.3.141
+# a software version that looks like an address: libcurand-12-6 10.3.7.37 (CUDA 12.6.85 package versions; appears in PKGBUILD/inputs.lock)
+PRIVATE_IP value 10.3.7.37
+# software versions that look like addresses: TensorRT 10.4.0.26 and 10.3.0.26 (appear in scripts/llm/ TensorRT probe scripts)
+PRIVATE_IP value 10.4.0.26
+PRIVATE_IP value 10.3.0.26
+
+# --- MAC addresses that are not a device -------------------------------------------------------------------------------------------
+MAC value 00:00:00:00:00:00
+MAC value ff:ff:ff:ff:ff:ff
+# RFC 7042 documentation range 00-00-5E-00-53-xx
+MAC regex 00:00:5e:00:53:[0-9a-f][0-9a-f]
+
+# --- UUIDs / GUIDs that are public constants ---------------------------------------------------------------------------------------
+UUID value 00000000-0000-0000-0000-000000000000
+# EFI_GLOBAL_VARIABLE (UEFI spec), also the namespace of BootOrder / BootCurrent / SecureBoot
+UUID value 8be4df61-93ca-11d2-aa0d-00e098032b8c
+# EFI image security database GUID (db / dbx / KEK namespace, UEFI spec)
+UUID value d719b2cb-3d3a-4596-a3bc-dad00e67656f
+# EFI system partition type GUID and Linux filesystem data type GUID (GPT partition TYPE codes, same on every disk)
+UUID value c12a7328-f81f-11d2-ba4b-00a0c93ec93b
+UUID value 0fc63daf-8483-4772-8e79-3d69d8477de4
+UUID value 0657fd6d-a4ab-43c4-84e5-0933c84b4f4f
+
+# --- e-mail addresses that are placeholders, systemd unit names or public contact points -----------------------------------------
+EMAIL regex .*@([a-z0-9.-]+\.)?(example\.(com|org|net|invalid)|xavier\.(local|invalid)|invalid|localhost)
+EMAIL regex .*@users\.noreply\.github\.com
+EMAIL regex (noreply|no-reply)@.*
+# getty@tty1.service style unit instances are not addresses
+EMAIL regex .*@[a-z0-9._-]+\.(service|target|socket|timer|mount|path|slice)
+EMAIL value git@github.com
+EMAIL value foundation@omarchy.org
+EMAIL value oss-requests@nvidia.com
+EMAIL value driver-licensing@nvidia.com
+EMAIL value CUDAIssues@nvidia.com
+EMAIL value nvidia-compute-license-questions@nvidia.com
+# author / sign-off / Reported-by lines of third-party kernel and Mesa patches and mail archives: public mailing-list metadata that
+# MUST stay for attribution (GPL, sign-off). Reviewed 2026-11-13: public authors only (nvidia.com, cybrixsystems.com, gmail.com, ...).
+EMAIL path *.patch
+EMAIL path *.eml
+EMAIL path xavier_os/kernel-mainline/patches/oot/third-party/NOTICE.*
+
+# --- NVIDIA-looking file names that are OUR sources / third-party GPL patch mails, not NVIDIA binaries (reviewed 2026-11-13) --------
+NVIDIA_NAME path xavier_os/gpu-open/nouveau-gv11b/*
+NVIDIA_NAME path xavier_os/gpu-open/nvhost-ctrl/*
+
+# --- synthetic fixtures inside tests (reviewed 2026-11-13: no real key / hash) ---------------------------------------------------
+SSH_PUBKEY path xavier_os/ansible/test/container-test.sh
+PASSWORD_HASH regex .*fixturesalt.*
+
+# --- home-directory paths that name no real account --------------------------------------------------------------------------------
+USERNAME value /home/user
+USERNAME value /home/builder
+USERNAME value /home/example
+USERNAME value /Users/example
+USERNAME value /Users/user
+# synthetic test accounts / path fragments in the container and patch tests (reviewed 2026-11-13: no real account)
+USERNAME value /home/tester
+USERNAME value /home/.local
+
+# --- NVIDIA public UEFI vendor GUID of the RootfsStatusSlotA variable (edk2-nvidia constant, identical on every Jetson; reviewed 2026-11-13)
+UUID value 781e084c-a330-417c-b678-38e696380cb9
+# synthetic fixture PARTUUID / UUID family used by the validation fixtures (a0000000-0000-4000-8000-0000000000NN: no disk has these)
+UUID regex a0000000-0000-4000-8000-0000000000[0-9a-f][0-9a-f]
+
+# --- public kernel mailing lists and maintainer contact addresses quoted in the nouveau plan and the kernel fetch recipe (reviewed 2026-11-13)
+EMAIL regex .*@(lists\.freedesktop\.org|vger\.kernel\.org|kernel\.org)
+
+# --- default addresses that are identical on every machine of their kind (reviewed 2026-11-13)
+# Jetson USB-gadget (l4tbr0 / device-mode) default address of the board, documented by NVIDIA; docker0 default bridge gateway
+PRIVATE_IP value 192.168.55.1
+PRIVATE_IP value 172.17.0.1
+# a RANDOM per-boot MAC (locally administered, generated by the kernel) quoted in a kernel patch commit message that cannot be edited (its bytes are hashed into a rebuild stamp)
+MAC value 7a:24:53:88:95:e6

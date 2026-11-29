@@ -1,0 +1,113 @@
+# Maintainer: Xavier OS <xavier-os@invalid>
+# CUDA 12.6 for Xavier, NVIDIA Jetson ARM64 binaries. User fetches under NVIDIA terms.
+# Kept side-by-side with 12.2; the default on R36 boots (ADR 0024) is chosen by xavier-userland-select, not by this package.
+# This package ships the toolkit and xavier-cuda-12.6-env; the loader decision stays in xavier-userland-select.
+# cuBLAS 12.6.1.4 retains sm_72; cuSPARSE 12.5.4.2 passes the SpMM regression.
+pkgname=cuda-toolkit-12-6
+pkgver=12.6.3
+pkgrel=2
+pkgdesc="CUDA 12.6 toolkit for Jetson AGX Xavier (native, side-by-side)"
+arch=(aarch64)
+url='https://developer.nvidia.com/cuda-12-6-3-download-archive'
+license=(LicenseRef-NVIDIA-CUDA)
+depends=(glibc gcc-libs gcc12 cuda-host-headers-2-35)
+makedepends=(libarchive xz)
+options=(!strip !debug !lto !emptydirs staticlibs)
+source=(
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/arm64/cuda-toolkit-12-6-config-common_12.6.77-1_all.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/arm64/cuda-cudart-12-6_12.6.77-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/arm64/cuda-nvtx-12-6_12.6.77-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/arm64/cuda-nvrtc-12-6_12.6.85-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/arm64/libnvjitlink-12-6_12.6.85-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/arm64/libcudla-12-6_12.6.77-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/arm64/libcublas-12-6_12.6.1.4-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/arm64/libcufft-12-6_11.2.6.28-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/arm64/libcurand-12-6_10.3.7.37-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/arm64/libcusolver-12-6_11.6.4.38-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/arm64/libcusparse-12-6_12.5.4.2-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/arm64/libnpp-12-6_12.3.1.54-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/arm64/cuda-nvcc-12-6_12.6.85-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/arm64/cuda-nvvm-12-6_12.6.85-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/arm64/cuda-crt-12-6_12.6.85-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/arm64/cuda-cuobjdump-12-6_12.6.77-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/arm64/cuda-cuxxfilt-12-6_12.6.77-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/arm64/cuda-nvdisasm-12-6_12.6.77-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/arm64/cuda-nvprune-12-6_12.6.77-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/arm64/cuda-cudart-dev-12-6_12.6.77-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/arm64/cuda-cccl-12-6_12.6.77-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/arm64/cuda-driver-dev-12-6_12.6.77-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/arm64/cuda-nvml-dev-12-6_12.6.77-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/arm64/cuda-profiler-api-12-6_12.6.77-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/arm64/cuda-nvrtc-dev-12-6_12.6.85-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/arm64/libnvjitlink-dev-12-6_12.6.85-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/arm64/libcudla-dev-12-6_12.6.77-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/arm64/libcublas-dev-12-6_12.6.1.4-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/arm64/libcufft-dev-12-6_11.2.6.28-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/arm64/libcurand-dev-12-6_10.3.7.37-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/arm64/libcusolver-dev-12-6_11.6.4.38-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/arm64/libcusparse-dev-12-6_12.5.4.2-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/arm64/libnpp-dev-12-6_12.3.1.54-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/arm64/cuda-cupti-12-6_12.6.80-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/arm64/cuda-cupti-dev-12-6_12.6.80-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/arm64/cuda-gdb-12-6_12.6.77-1_arm64.deb"
+  "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/arm64/cuda-sanitizer-12-6_12.6.77-1_arm64.deb"
+  "xavier-cuda-12.6-env"
+)
+sha256sums=(
+  'f6638ac3e3d7423dbf2182266978f86d474f9b88057d5f4e44c79fda8e67b615'  # cuda-toolkit-12-6-config-common 12.6.77-1
+  'e86f78916c669e4bbf801977602f1772ffbe26499f0fd4f918ee2d1af7a7a9e0'  # cuda-cudart-12-6 12.6.77-1
+  '8ce6c24ea387d3d040b1d77610681b404fb96886f21d2cb9327bda9906c56799'  # cuda-nvtx-12-6 12.6.77-1
+  'c95233294659a0945eb78ad12c592946565adfae7d87b38b40073c986805758b'  # cuda-nvrtc-12-6 12.6.85-1
+  'ac50d2f9d54b078f5b4ed4e03dbcecf713ead0efc5776af689508797f3f72e5d'  # libnvjitlink-12-6 12.6.85-1
+  'a90154c5363a0876304c71827c53e5d4b606e74f52d9eb5fb137943d93536644'  # libcudla-12-6 12.6.77-1
+  'fda8cf34f5befaf02a0b2b3af1b08410043da287d91fbf509d75c5c7cf3484fa'  # libcublas-12-6 12.6.1.4-1
+  'bf5bebe51d3fa07077b85153935fb5e14873ad5d4c2cb08cd98e59f3f4342aa9'  # libcufft-12-6 11.2.6.28-1
+  '73af946a25bd898764dc643cb00f83335694c834858a0a1875ed25ec4651f038'  # libcurand-12-6 10.3.7.37-1
+  'dc9e5e69eaeba0e7281dc9d9d0be64cadbbd68d3212028128bd4c500dc9198d5'  # libcusolver-12-6 11.6.4.38-1
+  '9a48405d3912d4224b4a2ece55d1150a00cae02842acaf028cc18477744a2124'  # libcusparse-12-6 12.5.4.2-1
+  'e2b85708ab652fa696b635491fca8831086d667a44df1d1463eabbc7cb88ed25'  # libnpp-12-6 12.3.1.54-1
+  '8845834d2b6481195b6fe5236ee35200fb86a01d916765a6072dacc495288a37'  # cuda-nvcc-12-6 12.6.85-1
+  '89569183f2bb4a55d58ec035753d046602c46f645c786794c9fc9fc3bfe3936a'  # cuda-nvvm-12-6 12.6.85-1
+  '49502e250c5f20d6f0bba36527f203eb415dbb243738687ef3a09e7e18ef7be0'  # cuda-crt-12-6 12.6.85-1
+  'f9b29811184805dd282f4beea414d44ab9fbc9ce480f4195a85fdf68210e0a52'  # cuda-cuobjdump-12-6 12.6.77-1
+  '355ccc83772d69403c4c3fda8700727a310afa3ad2605c2fef78bf9aa90a8530'  # cuda-cuxxfilt-12-6 12.6.77-1
+  '29c106f045d58ef91ecc1445c8a267fecddbe9b976af37c59293500e75779ded'  # cuda-nvdisasm-12-6 12.6.77-1
+  '8918de4a5545d44dc040cad52b80b499f5af5046e5b65b481bcd1d383bd3f7d3'  # cuda-nvprune-12-6 12.6.77-1
+  '218f13370bd1e75a9e835fcd4d0d47502495662a8d647ce6e3498796a799e682'  # cuda-cudart-dev-12-6 12.6.77-1
+  '36b16c551aac92f166f28a9f22cfa5fe4faf4ef1ec717b29fdd71bbb526f3a1c'  # cuda-cccl-12-6 12.6.77-1
+  'da511a179471a320ba995f89ddfdb437c9848971231e2aaa030a2176406f4c67'  # cuda-driver-dev-12-6 12.6.77-1
+  '649c449cadda3f4acf31816d656cdf62b97c6e4e67c9cbbf679eb9a9ada392ca'  # cuda-nvml-dev-12-6 12.6.77-1
+  'dc5c84f9a1657c077b9b27d212dfe33bdc3e93fb139d42d152b4a32ebbe99e00'  # cuda-profiler-api-12-6 12.6.77-1
+  '910bcec7534e518675f6489a5de5d1b2792f16d144f669d9c56f19f96fc23d4d'  # cuda-nvrtc-dev-12-6 12.6.85-1
+  '4c8d9a5b9c1974960e3e593d10cd12847693b7cd0ef502f502cffd0f075bf7c2'  # libnvjitlink-dev-12-6 12.6.85-1
+  '58bf8a7bf2ec8ac6ebc51051db04b8df073b59b39fc18ab2dc5b77930d1f388d'  # libcudla-dev-12-6 12.6.77-1
+  '668369b7c482e7391f6d3d909b3e47dd0e6711c5155259ace282672e5e8850e3'  # libcublas-dev-12-6 12.6.1.4-1
+  '9a83baccf1093f52f1f1c57ceb89dd806599b832230cc6fc632e5cf9fc4161fe'  # libcufft-dev-12-6 11.2.6.28-1
+  '606067d45a0fd5ea7d241dfd17330e832291064eb7d96cbb5c43c674ff89732a'  # libcurand-dev-12-6 10.3.7.37-1
+  '0d64e8bff0bc4b648befb37458addd8fda8bc90b5c52a5f9cc9ff2a20ba49d9c'  # libcusolver-dev-12-6 11.6.4.38-1
+  'c1270785151c760263cf3c4332434cfd09a3344d087d0dd947573fe60cf76460'  # libcusparse-dev-12-6 12.5.4.2-1
+  '4fd3d8f6a3497bfa3bb0d02b0f53f79abe0bed67cdaa92127088d4e06a9fd76c'  # libnpp-dev-12-6 12.3.1.54-1
+  '07afb79ad3dfda274551a8dee5f9cf2fd2d742c35a24d0f9082958fb17c76da1'  # cuda-cupti-12-6 12.6.80-1
+  'ba846021e10ec036eab5efddb81c288d8c93ce4e155b887c53a6fc0a3657ef71'  # cuda-cupti-dev-12-6 12.6.80-1
+  '293d03086c3d5520d58c24e7ecf3887e5deb0e83ca493e0e69c50f30c433d752'  # cuda-gdb-12-6 12.6.77-1
+  'b50412496dbc024223bba14947a719c1b2d01185124dcbc91b3d541d1dc1f86d'  # cuda-sanitizer-12-6 12.6.77-1
+  '6ca3069b32a1a63ae84133a6c4098303aaeebd3191b3c87745c7d4805cce6a13'  # xavier-cuda-12.6-env
+)
+noextract=("${source[@]##*/}")
+
+package() {
+  local d
+  for d in "${noextract[@]}"; do
+    [[ $d == *.deb ]] || continue
+    [[ $d == cuda-toolkit-12-6-config-common_* ]] && continue
+    bsdtar -xOf "$srcdir/$d" data.tar.xz |
+      bsdtar -xpf - --no-same-owner -C "$pkgdir" \
+        --exclude "*/usr/share/doc*" --exclude "*/cuda-12.6/lib64" --exclude "*/cuda-12.6/include"
+  done
+  ln -s targets/aarch64-linux/lib "$pkgdir/usr/local/cuda-12.6/lib64"
+  ln -s targets/aarch64-linux/include "$pkgdir/usr/local/cuda-12.6/include"
+  install -Dm755 "$srcdir/xavier-cuda-12.6-env" "$pkgdir/usr/bin/xavier-cuda-12.6-env"
+  bsdtar -xOf "$srcdir/cuda-toolkit-12-6-config-common_12.6.77-1_all.deb" data.tar.xz |
+    bsdtar -xOf - ./usr/share/doc/cuda-toolkit-12-6-config-common/copyright |
+    install -Dm644 /dev/stdin "$pkgdir/usr/share/licenses/$pkgname/copyright"
+}

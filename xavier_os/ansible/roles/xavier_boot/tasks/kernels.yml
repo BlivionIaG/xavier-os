@@ -1,0 +1,65 @@
+---
+# Stage one mainline kernel build (tarballs from `make kernel-mainline`) on the board: Image + DTB on the extlinux filesystem, modules below /usr/lib/modules.
+# Both tarballs are verified against the sha256 of lock/artifacts.lock BEFORE anything is extracted. Idempotent through `creates`.
+- name: Artifact directory on the target
+  ansible.builtin.file:
+    path: "{{ xavier_boot_stage_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Copy the kernel tarballs from the machine running ansible
+  ansible.builtin.copy:
+    src: "{{ xavier_artifacts_dir }}/{{ xavier_boot_kernel.out_dir }}/{{ item }}"
+    dest: "{{ xavier_boot_stage_dir }}/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - "{{ xavier_boot_kernel.boot_tar }}"
+    - "{{ xavier_boot_kernel.modules_tar }}"
+
+- name: Checksums of the staged tarballs
+  ansible.builtin.stat:
+    path: "{{ xavier_boot_stage_dir }}/{{ item }}"
+    checksum_algorithm: sha256
+  loop:
+    - "{{ xavier_boot_kernel.boot_tar }}"
+    - "{{ xavier_boot_kernel.modules_tar }}"
+  register: xavier_boot_sums
+
+- name: Tarballs are the locked ones
+  ansible.builtin.assert:
+    that:
+      - xavier_boot_sums.results[0].stat.checksum == xavier_boot_kernel.boot_sha256
+      - xavier_boot_sums.results[1].stat.checksum == xavier_boot_kernel.modules_sha256
+    fail_msg: "kernel tarball sha256 differs from lock/artifacts.lock: refusing to extract"
+    quiet: true
+  when: not ansible_check_mode
+
+- name: Kernel directory on the extlinux filesystem
+  ansible.builtin.file:
+    path: "{{ xavier_boot_kernel.kdir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Image and DTB
+  ansible.builtin.unarchive:
+    src: "{{ xavier_boot_stage_dir }}/{{ xavier_boot_kernel.boot_tar }}"
+    dest: "{{ xavier_boot_kernel.kdir }}"
+    remote_src: true
+    extra_opts: ["--zstd", "--strip-components=1", "--wildcards", "boot/Image-{{ xavier_boot_kernel.krel }}", "boot/tegra194-p2972-0000.dtb"]
+    creates: "{{ xavier_boot_kernel.kdir }}/Image-{{ xavier_boot_kernel.krel }}"
+  when: not ansible_check_mode
+
+- name: Kernel modules (the tarball paths are lib/modules/..., /lib is a symlink to usr/lib)
+  ansible.builtin.unarchive:
+    src: "{{ xavier_boot_stage_dir }}/{{ xavier_boot_kernel.modules_tar }}"
+    dest: /usr
+    remote_src: true
+    extra_opts: ["--zstd"]
+    creates: "/usr/lib/modules/{{ xavier_boot_kernel.krel }}/modules.dep"
+  when: not ansible_check_mode

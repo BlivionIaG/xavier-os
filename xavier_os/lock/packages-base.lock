@@ -1,0 +1,265 @@
+# packages-base.lock - every package installed in the reference rootfs tarball, as `pacman -Q` + the sync-database entry it came from.
+#
+# Reference : builder ~/xavier-build/rootfs/rootfs-<hostname>.tar.zst, sha256 64f23df5f68c2aa122b843c45d41957411d2ff6871853964a9bce2dc6706f85b
+#             (build_rootfs.sh 2026-11-11T14:29:13Z, stamp dae71a46e0b3..., ALARM tarball sha256 42a4eeaa038994ffd31fa173256ef2f0ef511358eeb41b9ea1f8626391b9b319).
+# Derived   : read-only from the tarball's ./var/lib/pacman/local (names, versions, reason) and ./var/lib/pacman/sync/{core,extra}.db and
+#             xavier-os.db (%FILENAME% and %SHA256SUM% of the exact package files). Regenerate with `make lock-packages ROOTFS=<tree>`
+#             (xavier_os/lock/mkpkglock.py); `make verify-lock` compares a rootfs against it.
+# Format    : TSV, '#' lines are comments. Columns: name version repo filename sha256 csize reason installed_size
+#             repo core|extra = Arch Linux ARM mirror (files fetched by `make alarm-snapshot`); repo xavier-os = built from xavier_os/packages by `make packages`.
+#             sha256 = sha256 of the package FILE (compressed). csize/installed_size in bytes.
+#
+# Gaps (explicit, nothing is guessed):
+#  1. 20 xavier-os rows carry the hashes of the packages INSIDE the tarball (built 2026-11-11 before 15:03). cuda-nvcc-12-2 and cuda-runtime-12-2 were rebuilt
+#     at 15:38-15:39 with the SAME version 12.2.2-1 (pkgrel not bumped) and now have other hashes in builder ~/xavier-build/rootfs/repo/SHA256SUMS. A rootfs
+#     rebuilt from the current PKGBUILDs therefore differs from the tarball in those two packages by design; artifacts.lock records the current hashes.
+#  2. alarm.db / aur.db were present in the tarball's sync dir but no installed package comes from them (the ALARM kernel, u-boot and firmware packages were
+#     removed by build_rootfs.sh DROP_RE before this inventory).
+#  3. Package files older than the mirror's newest build vanish from the mirror: `make alarm-snapshot` reports every file that is already gone (MISSING)
+#     instead of substituting another version. State of that check: docs/research/omarchy-port/20-reproducibility.md section 3.
+#  4. l4t-3d-core-gl is built by xavier_os/packages/l4t but is not part of l4t-jetson-cuda-runtime, so it is not in this rootfs (and not in this file).
+#  5. 2026-11-13: the nine l4t-* xavier-os rows were moved from the tarball's 35.6.5-1 to the rebuilt 35.6.5-2 (pkgrel bump for l4t-nvfancontrol's ConditionKernelVersion; content of
+#     the other eight packages is identical to -1, checked with lock/pkg-content-diff.sh) and the -2 packages are installed on the board. The reference tarball
+#     64f23df5... itself still contains the -1 files: a rootfs rebuilt now from the pipeline's repo carries -2. The other 11 xavier-os rows keep the tarball's hashes.
+name	version	repo	filename	sha256	csize	reason	installed_size
+acl	2.4.0-1	core	acl-2.4.0-1-aarch64.pkg.tar.xz	8d400d781a3fd765f0f7c98183492850f830da3d3efb05518b5927b446387350	143708	dep	497040
+archlinux-keyring	20260909-1	core	archlinux-keyring-20260909-1-any.pkg.tar.xz	8b4e6726172daa055000e4aead30a0a0e9f72352d5b3c54a61f4c3db25d12465	1280008	dep	1817333
+archlinuxarm-keyring	20240419-2	core	archlinuxarm-keyring-20240419-2-any.pkg.tar.xz	3cb36869edfe413672a6e932cc55d7f8386e1a9d3b38663cfb3bc6fe0d146e21	5160	explicit	3142
+attr	2.6.0-1	core	attr-2.6.0-1-aarch64.pkg.tar.xz	7d0a27bb1761e2b5c329da6fee515af4d174869f303009283fbc6b74497d267c	69708	dep	412510
+audit	4.2.1-1	core	audit-4.2.1-1-aarch64.pkg.tar.xz	f2535b990835b668f1c587586617f3663ef33dd495bef14a9be5d680a58bda43	382336	dep	1586666
+autoconf	2.73-1	core	autoconf-2.73-1-any.pkg.tar.xz	c8acb38a598cff1d5c9c835d3cbdf15c899e9c3491d6bb5b82848142f12775f4	662328	dep	2359671
+automake	1.19-1	core	automake-1.19-1-any.pkg.tar.xz	8617b421ac17d0a8c35aa5a788a1bf36f0a9f934016a57b542b3efb45064d57d	653408	dep	1745103
+base	3-3	core	base-3-3-any.pkg.tar.xz	66af0072b148b2607e3a36b550a20811f1935688c87b807e69297eb585ead483	2384	explicit	
+base-devel	1-2	core	base-devel-1-2-any.pkg.tar.xz	b6c4d21b8fbea0d5c31d4aceefa7e9593f433b702c3e419678065a4856ea0b38	2152	explicit	
+bash	5.3.20-1	core	bash-5.3.20-1-aarch64.pkg.tar.xz	e660aa3506d29ba0284c97467712ca6cbcf261bb5bc5917e14c96462aad186d6	1825508	dep	12156756
+bc	1.08.2-1	extra	bc-1.08.2-1-aarch64.pkg.tar.xz	46eb4cdf9e195db632780ca4185c686dd7acb37699b4b7ee35c3e8244100d354	89340	dep	238637
+binutils	2.46+r70+g155188ea10a7-1	core	binutils-2.46+r70+g155188ea10a7-1-aarch64.pkg.tar.xz	1acb6074f546ee662f29937897ab80bd87b0dcdd66c714381e8488d79cd53fcc	7845808	dep	53968435
+bison	3.8.2-8	core	bison-3.8.2-8-aarch64.pkg.tar.xz	a53f8b72c6d58715a822754311ab20dd4fc8468183bb3ab459cf564503dbbe8c	750384	dep	2812362
+boost-libs	1.92.0-1	extra	boost-libs-1.92.0-1-aarch64.pkg.tar.xz	0a0e6f37821cfd34b077658e6e5ba6a73c648e2094ccd74eb489180ba455fead	5800604	dep	62165879
+brotli	1.2.1-1	core	brotli-1.2.1-1-aarch64.pkg.tar.xz	4ecc05235d5625e9adade827fbf775d28176679048aec072ee70d10f113db693	397120	dep	1258669
+bzip2	1.0.8-6	core	bzip2-1.0.8-6-aarch64.pkg.tar.xz	b11f21c0bc3d1193dd02040644cd604d49cc89184db1b7bc76a623532fcb0dcb	56252	dep	139951
+ca-certificates	20240618-1	core	ca-certificates-20240618-1-any.pkg.tar.xz	09cfa7af79ca8120572e737c34080580ddc50c5e33a03a686c5c55032f02b575	2152	dep	
+ca-certificates-mozilla	3.133-1	core	ca-certificates-mozilla-3.133-1-aarch64.pkg.tar.xz	a8785dbaec559ae39db22032219746b41e0b1c05efaac92ea4c9664386718331	377184	dep	1059359
+ca-certificates-utils	20240618-1	core	ca-certificates-utils-20240618-1-any.pkg.tar.xz	c60483cb5fb3002acfe4cbee8966e9c13936ea9bff3db9db360d8d638f013c8b	10884	dep	13956
+cmake	4.4.5-1	extra	cmake-4.4.5-1-aarch64.pkg.tar.xz	fdfe85c921c291d5fd83c6f8c4c326c7d70607cc78a6138635055cbd36c2ac4e	23320996	explicit	117204790
+coreutils	9.12-2	core	coreutils-9.12-2-aarch64.pkg.tar.xz	855b6439cc94fe5d0a3b1428e63ca785c0fa83135e0c0d59277d704d8f4dd647	2854560	dep	21439994
+cpio	2.15-3	extra	cpio-2.15-3-aarch64.pkg.tar.xz	596b6371550dce4a855b5c14396d291b26848f3493d76dcb3298a83e780a90e0	218048	dep	1087377
+cppdap	1.58.0-3	extra	cppdap-1.58.0-3-aarch64.pkg.tar.xz	daf4c7990af45016ffa92b9af8f995dd816ef9755e181dc634a6aab15452cdab	316428	dep	2175215
+cryptsetup	2.8.8-1	core	cryptsetup-2.8.8-1-aarch64.pkg.tar.xz	e335839706dfc90e99bec38d104382f06ae82bc32b6a098b00b67e535ccf0e95	806768	dep	4035066
+cuda-compat-12-2	12.2.34086590-1	xavier-os	cuda-compat-12-2-12.2.34086590-1-aarch64.pkg.tar.zst	6ca80fa63dfda835f740868d8c172991f0800eb45344c5981fffc9dd9f11f5d2	27736929	dep	87400998
+cuda-cublas-12-2	12.2.2-1	xavier-os	cuda-cublas-12-2-12.2.2-1-aarch64.pkg.tar.zst	faaf66722bfcb6edd07bf546c5d82fdeb149463a2d5b649d459215ae261e2f11	305667046	dep	577916682
+cuda-cublas-dev-12-2	12.2.2-1	xavier-os	cuda-cublas-dev-12-2-12.2.2-1-aarch64.pkg.tar.zst	2481f82857eb7edb150d40f24b83bf313baa16b4461e980f0c01c4d1fda45263	320409850	dep	870293262
+cuda-dev-12-2	12.2.2-1	xavier-os	cuda-dev-12-2-12.2.2-1-aarch64.pkg.tar.zst	2758350c0c75c60afb928312beaabeb82c3322b3582e3d34fa41aa4f0813ce2c	41321915	dep	158001951
+cuda-math-libs-12-2	12.2.2-1	xavier-os	cuda-math-libs-12-2-12.2.2-1-aarch64.pkg.tar.zst	a7ef82a646a084f79b7053b8b31f82186c1979d13a2b6a38a894a60903e71c2f	530423296	dep	1093020697
+cuda-math-libs-dev-12-2	12.2.2-1	xavier-os	cuda-math-libs-dev-12-2-12.2.2-1-aarch64.pkg.tar.zst	9747c5ba976d51a297a3f1271d12a1f6e2dc772cf1cc9d123f93e936474cb7d0	581863452	dep	1312422961
+cuda-nvcc-12-2	12.2.2-1	xavier-os	cuda-nvcc-12-2-12.2.2-1-aarch64.pkg.tar.zst	a1d1c84a91afcd1b8ae8f7f0dcb3eb0012509ea9fb0df8d13ca9b2a07662dfb8	110938065	dep	219355568
+cuda-runtime-12-2	12.2.2-1	xavier-os	cuda-runtime-12-2-12.2.2-1-aarch64.pkg.tar.zst	cbea07df476109eee670578aa68dbe897251be2e79e8c43af000bd1465c8c3d3	43496024	dep	105974164
+cuda-toolkit-12-2	12.2.2-1	xavier-os	cuda-toolkit-12-2-12.2.2-1-aarch64.pkg.tar.zst	a06e2ac774d85f32469eac292afff0ac61486ebb11aa9cbce9a01d782e488598	19361	explicit	61498
+cuda-tools-12-2	12.2.2-1	xavier-os	cuda-tools-12-2-12.2.2-1-aarch64.pkg.tar.zst	16eeb9edef2d03be44cb9314c2873c4c9e6205e9469e4edea38530a9a58257a6	23742165	dep	79085945
+curl	8.23.0-1	core	curl-8.23.0-1-aarch64.pkg.tar.xz	55078cc1416504596d5c31fbd7b5fc21c63f333d476cc5907ceecfcb03b99a92	1291964	dep	2511776
+db5.3	5.3.28-7	core	db5.3-5.3.28-7-aarch64.pkg.tar.xz	0a787f952c0f7dd1493db437ab0dc3ffda6053cb6affa4ebf91caff185e586b4	1044852	dep	7524087
+dbus	1.16.2-2	core	dbus-1.16.2-2-aarch64.pkg.tar.xz	a3ed0571e0ea905cb58e184d8291851afe0d35d7b5769b16b75098a1a4cf0165	298516	dep	1477687
+dbus-broker	37-3	core	dbus-broker-37-3-aarch64.pkg.tar.xz	d6784e1adefd64ef5b5a92bc3a8d34e8df09e9ba80ef81d1238073914b6589d5	137404	dep	476931
+dbus-broker-units	37-3	core	dbus-broker-units-37-3-aarch64.pkg.tar.xz	0d7592d10d84e9fccfa808e9e46de39d8cff2ebfc12b33e4d2c58223d0f0912d	2536	dep	
+dbus-units	37-3	core	dbus-units-37-3-aarch64.pkg.tar.xz	5d7444e570219667a9789589e9ccbf8535d78d1dae954c22e487af226237b125	2276	dep	
+debugedit	5.4-1	core	debugedit-5.4-1-aarch64.pkg.tar.xz	fb12458915bd3e7601603342c64cd247bdab5a1404d5afba4028d9f175cef2b0	50372	dep	241342
+default-cursors	3-1	extra	default-cursors-3-1-any.pkg.tar.xz	19a87290af8829271e9670576096b08b9262d8fac1e3deb4167d7cd3d3ae1830	2412	dep	30
+device-mapper	2.03.44-1	core	device-mapper-2.03.44-1-aarch64.pkg.tar.xz	c81af248a59eeefa22c87890f51b7661412d12354a0dd10563f4554de12750ee	286824	dep	1017027
+dhcpcd	10.5.2-1	extra	dhcpcd-10.5.2-1-aarch64.pkg.tar.xz	8ebc266d7b3798d92fc4f0924384aa793baaa567178761d4229b4c42cdad34b2	194608	explicit	593096
+diffutils	3.12-2	core	diffutils-3.12-2-aarch64.pkg.tar.xz	9ad7b66fac2b6094f14d924476fa4efadf81536efde06b29ef5a3e5737e22924	328268	dep	1694864
+e2fsprogs	1.47.4-1	core	e2fsprogs-1.47.4-1-aarch64.pkg.tar.xz	153046071f8abf1caf546a0352c7d268fb07a5b0ba0abd996de382adc8692842	1195448	dep	6537466
+elfutils	0.197-1	core	elfutils-0.197-1-aarch64.pkg.tar.xz	dd2b30b9047f37aa3059c5c314681d00888cc3b31320a4f530b1f13bc7a4f24d	696624	dep	5853012
+ex-vi-compat	3-1	extra	ex-vi-compat-3-1-any.pkg.tar.xz	7d5d99f383a190485a868e61bf6522611f0148f805ab7d7f3cd55c17dc6ce8e5	3480	explicit	1208
+expat	2.10.0-1	core	expat-2.10.0-1-aarch64.pkg.tar.xz	2d3edd455e2c189290e7ab118b943ecb025fa3851f439355896b56aeb3c30548	121980	dep	596417
+fakeroot	2:1.37.2-1	core	fakeroot-2:1.37.2-1-aarch64.pkg.tar.xz	04566092fc250f4117120b241fca461310fcdb96f5681520442731207887c339	77536	dep	190266
+file	5.48-1	core	file-5.48-1-aarch64.pkg.tar.xz	252f52d77890f17c8321d26f9ddefcbb34aef7f4e8b701c6bfea1e81a5f0bc88	431204	dep	11090666
+filesystem	2025.10.12-1	core	filesystem-2025.10.12-1-any.pkg.tar.xz	228b63ef4a88501a68856231a19325a1ad31d92016a692d0a8be181edc70703f	14864	dep	24508
+findutils	4.11.0-1	core	findutils-4.11.0-1-aarch64.pkg.tar.xz	83bacaa55d1b28e5d800adf969221458695f0eb5cf7d300e2cb26a7b78f9c321	509248	dep	2088196
+flex	2.6.4-6	core	flex-2.6.4-6-aarch64.pkg.tar.xz	b640fd86f5334e1e56e102a4ae4ad1080e8971d12caf46fef5279a35fc3a9d76	293964	dep	1113688
+gawk	5.4.1-1	core	gawk-5.4.1-1-aarch64.pkg.tar.xz	340dcceea87ca9274cf7e6597b8c87aa495b4cdcb9470dc9ef4428a27612d6ca	1450720	dep	5114836
+gc	8.2.12-1	core	gc-8.2.12-1-aarch64.pkg.tar.xz	6667e978482949ffc35931f1ef195354e14af47c3783dd62b2646a4d25573aa3	226420	dep	943107
+gcc	16.1.1+r12+g301eb08fa2c5-1	core	gcc-16.1.1+r12+g301eb08fa2c5-1-aarch64.pkg.tar.xz	067a2aa64f5c7e626e3910fed6fd1f173a1fd9eb6bebaebdd7a7f5be58e170c4	46558316	dep	197928515
+gcc-libs	16.1.1+r12+g301eb08fa2c5-1	core	gcc-libs-16.1.1+r12+g301eb08fa2c5-1-aarch64.pkg.tar.xz	28dc936393f6ba45fee433a58fb1c6c0648aa4500131087fded719c22e2fc222	2552	dep	
+gcc12	12.3.0-1	xavier-os	gcc12-12.3.0-1-aarch64.pkg.tar.zst	31cc65e4a1b3f487a159e6f0d1be7005e69cb7b681f889694a3514b841cd5170	53480100	explicit	154124564
+gdb	18.1-1	extra	gdb-18.1-1-aarch64.pkg.tar.xz	189c02d39b130db5e17f28e3c26f2eb21785c9cbc51974410f2ef82e9993582c	7865476	dep	43384093
+gdb-common	18.1-1	extra	gdb-common-18.1-1-aarch64.pkg.tar.xz	da47f5e168fd5476e167042f1f33a6f9c2ae7197957939936d4acf3e537fb10f	118312	dep	1218329
+gdbm	1.26-2	core	gdbm-1.26-2-aarch64.pkg.tar.xz	123df7945d23eb31262dc108bdf057b74cd93f13e782b99dfe077c51daabd222	246820	dep	1014364
+gettext	1.0-2	core	gettext-1.0-2-aarch64.pkg.tar.xz	7669379e3f21f475e1d67122b0b2a401de5fa2c5769b1605df3cf3094e4fd28e	3228328	dep	23978767
+git	2.56.0-1	extra	git-2.56.0-1-aarch64.pkg.tar.xz	b152a20edb215e98cada4b2dfbd02a9e925bda0b2de6ac1441e9e60b6698d3b5	8650624	explicit	51321112
+glib2	2.90.1-1	core	glib2-2.90.1-1-aarch64.pkg.tar.xz	c0beb07e62117bf5adef1561580b7878742521a4caea1227bff76a2f894b9bd0	4972100	dep	43517189
+glibc	2.43+r22+g8362e8ce10b2-2	core	glibc-2.43+r22+g8362e8ce10b2-2-aarch64.pkg.tar.xz	8fac217e98c6e4342326726b2640ac254e8c82032f06f30bfa13ebbcc4fcb25b	9676568	dep	60014558
+gmp	6.3.0-3	core	gmp-6.3.0-3-aarch64.pkg.tar.xz	720607bed2249dd8cd0304b6cf4102884fa2ca24c21444f007bc12af542ea6c5	380364	dep	946243
+gnulib-l10n	20241231-1	core	gnulib-l10n-20241231-1-any.pkg.tar.xz	327f76bf5e7c211ee8b16f9ea29458426bfe18fa153d66dcd2557a38f369f608	109488	dep	644166
+gnupg	2.4.9-4	core	gnupg-2.4.9-4-aarch64.pkg.tar.xz	14b9aed89ac41e33a0045d85198f0263f95d6c328afc5187ce2b59cfeef4b0e2	2764924	dep	14655828
+gnutls	3.8.13-3	core	gnutls-3.8.13-3-aarch64.pkg.tar.xz	aa74e78dc3f954e2b5399e1da8f89e926190aa64ffd57cf30006b3c1e2e037b1	1727672	dep	9622358
+gpgme	2.2.0-1	core	gpgme-2.2.0-1-aarch64.pkg.tar.xz	7e7f7277f8ddc618499cfeb105f67d3f7be1caa32aec561c744b2a3b5063785f	313456	dep	1026472
+gpm	1.20.7.r38.ge82d1a6-7	core	gpm-1.20.7.r38.ge82d1a6-7-aarch64.pkg.tar.xz	bb43865ef5175a607337bbe4d90c3e05a3b7b216c8284c6b5a4625b0caadfaf4	133624	dep	870642
+grep	3.12-2	core	grep-3.12-2-aarch64.pkg.tar.xz	7578277966710eeba59f82665ab6f33984ca11d6c2ab74deccc6f681d61c2027	225556	dep	961145
+groff	1.24.2-1	core	groff-1.24.2-1-aarch64.pkg.tar.xz	a68225c6b46bb72f80e2bf7349588042785fabf32b1c9f60e8e59919085a762c	2403788	dep	11645269
+guile	3.0.11-1	core	guile-3.0.11-1-aarch64.pkg.tar.xz	28fdd4e5d274c0498a8e3026b7ca3694105b880a6143b6114a25fb8e9eda36af	7900976	dep	57340914
+gzip	1.15-1	core	gzip-1.15-1-aarch64.pkg.tar.xz	d92848bfc4994638a500ebb761a9a568017bd0e4104ce80c506a3ee95ad93d0f	88052	dep	199312
+hicolor-icon-theme	0.18-1	extra	hicolor-icon-theme-0.18-1-any.pkg.tar.xz	cdba2a3dba1dc73a10a1e2a4ac0da06deafa92ac243d81e127a1fcdafbe4a588	12320	dep	55627
+htop	3.5.3-1	extra	htop-3.5.3-1-aarch64.pkg.tar.xz	a58899bd2596d55575493509b3a5aa6f53075cb3d88bb6c712088c57068d9eb7	154508	explicit	492703
+hwdata	0.412-1	core	hwdata-0.412-1-any.pkg.tar.xz	1642583ddbfaa08042f2afbf859494b42f0da8d28b3eb2ff21fe209086c0b2c7	1702508	dep	10565629
+iana-etc	20260617-1	core	iana-etc-20260617-1-any.pkg.tar.xz	09fced67d5a7e1e2380fe5aaf0ff257aff8a6866e87f3388f506e379c5ed01b5	394152	dep	4213221
+icu	78.3-1	core	icu-78.3-1-aarch64.pkg.tar.xz	314cb2fecde9fd2a64ca9b6652c4c0e517bec0dceeafaf7e6a0cd578c607357f	10800876	dep	46822662
+iproute2	7.3.0-1	core	iproute2-7.3.0-1-aarch64.pkg.tar.xz	7ba9f8528f9af66aa0f2998f8b8d506f30ea9666b188db0e7c9b550e59a5795a	1149084	dep	5032713
+iptables	1:1.8.13-1	core	iptables-1:1.8.13-1-aarch64.pkg.tar.xz	94b6e7d28d0eff8c19cea84562883a37d0e6baf58552b3d984d63675f3ff9001	417784	dep	8863127
+iputils	20250605-1	core	iputils-20250605-1-aarch64.pkg.tar.xz	fa3b748379ca7e5375350be9d3446c91166ddff45f082f304ccf3bf1f01c5f89	133200	dep	873375
+jansson	2.15.1-1	core	jansson-2.15.1-1-aarch64.pkg.tar.xz	bffe44d5a784c7cac0a478cfb6caefe065fb59c907c1d182f60750d2873f261f	77460	dep	337723
+json-c	0.19-1	core	json-c-0.19-1-aarch64.pkg.tar.xz	233dd80f44789cd2581ea7879593d230b5a322559cdde43ce73c9719cd7e19c6	58664	dep	252370
+jsoncpp	1.9.8-1	extra	jsoncpp-1.9.8-1-aarch64.pkg.tar.xz	d013ab87d21e0cbcf284772523f08c373d14c0a50ad708bdd28e5f727a684395	136220	dep	985410
+kbd	2.10.0-1	core	kbd-2.10.0-1-aarch64.pkg.tar.xz	05072eacf9417bc06c1369f91de46561682ccdd895767248ed8147abe679fe87	1312688	dep	5049233
+keyutils	1.6.3-4	core	keyutils-1.6.3-4-aarch64.pkg.tar.xz	7ee05c67895771b838dc035219290095e79866c61ce63bd726b002df7dfbfdd5	102664	dep	342481
+kmod	34.3-1	core	kmod-34.3-1-aarch64.pkg.tar.xz	118ed6799e4c09ea39fb3de386bdc077f9151ed058b2bb47c3b929960a751650	116844	dep	408867
+krb5	1.22.2-1	core	krb5-1.22.2-1-aarch64.pkg.tar.xz	8b4e743a45590b49ea98a16b3ce339a663908bf67eb3a3965374aabac3c69511	1257028	dep	6924090
+l4t-3d-core	35.6.5-2	xavier-os	l4t-3d-core-35.6.5-2-aarch64.pkg.tar.zst	aab87b55733f725f1f54ddb40b152a8b0b62914078bee14d4e9f10358591dfd6	33173520	dep	80076556
+l4t-core	35.6.5-2	xavier-os	l4t-core-35.6.5-2-aarch64.pkg.tar.zst	0c5650d81e68ed09057a901c99b900eb679f8ac08692d2f6dfa9820b84c84505	6018027	dep	17243310
+l4t-cuda	35.6.5-2	xavier-os	l4t-cuda-35.6.5-2-aarch64.pkg.tar.zst	35167293f87ec6ae910cdae3cfbab7474ae0bbdc910dc933031ea71c87efc5ad	3654075	dep	23337273
+l4t-firmware	35.6.5-2	xavier-os	l4t-firmware-35.6.5-2-aarch64.pkg.tar.zst	fab856cbd0a57a726899b6457096694256ac8165ad3ae5672033ec542668e370	1686888	dep	5365988
+l4t-init	35.6.5-2	xavier-os	l4t-init-35.6.5-2-aarch64.pkg.tar.zst	a16b01a2ea94ae4969b23ae1c5ecf700ed70c86dbe23d3dd3f354f896a3b5e2f	23170	dep	60998
+l4t-jetson-cuda-runtime	35.6.5-2	xavier-os	l4t-jetson-cuda-runtime-35.6.5-2-aarch64.pkg.tar.zst	d059c0815992b640c8baaece47f9fc3f2c29754813d80806c700a5e0e5d4b942	3016	explicit	
+l4t-nvfancontrol	35.6.5-2	xavier-os	l4t-nvfancontrol-35.6.5-2-aarch64.pkg.tar.zst	987a37ee82183838b8f3e4ef6d3d794f93d20f927e74303336b0fe520fd281f4	28512	dep	57968
+l4t-nvpmodel	35.6.5-2	xavier-os	l4t-nvpmodel-35.6.5-2-aarch64.pkg.tar.zst	d7dec4a9b165106fe6aaf44faa32f4250131c74819f57bed1839a31c81f178c3	38118	dep	167620
+l4t-tools	35.6.5-2	xavier-os	l4t-tools-35.6.5-2-aarch64.pkg.tar.zst	bb3b30390fde3692ba906ba3bb27c377a1ab14b9ed832087eed79c7ac764d99a	355857	dep	736678
+leancrypto	1.9.1-1	core	leancrypto-1.9.1-1-aarch64.pkg.tar.xz	dff917183d2a2149c6a698ca3bbf6f645accdcf632b404159ff85d4e4a711fbb	1391096	dep	6731185
+less	1:710-1	core	less-1:710-1-aarch64.pkg.tar.xz	8e1d4cbecf6d2ae734cfc1c5495367c0a9245f92dfd2bc03d4d0ab14f8b26ff2	157172	explicit	464650
+libarchive	3.8.11-1	core	libarchive-3.8.11-1-aarch64.pkg.tar.xz	7670d34047f1b4c12abffa191791c5da8549bb9ee130bf83686e51b98412eb60	518832	dep	1486133
+libasan	16.1.1+r12+g301eb08fa2c5-1	core	libasan-16.1.1+r12+g301eb08fa2c5-1-aarch64.pkg.tar.xz	246617f4696ca770e4b36c7ceac2849517a68e19b5d5875a11d6844e212a1b83	408016	dep	1851004
+libassuan	3.0.0-1	core	libassuan-3.0.0-1-aarch64.pkg.tar.xz	122424f6f1c3c53f04b53af87802eec595290545b31c8fbb8ee22877421b5831	111600	dep	298380
+libatomic	16.1.1+r12+g301eb08fa2c5-1	core	libatomic-16.1.1+r12+g301eb08fa2c5-1-aarch64.pkg.tar.xz	7eae53e2e1a42ebc21d78eb923f9e249a4008098473c61a3d9db1c7fb5de36d3	12944	dep	70772
+libbpf	1.7.0-1	core	libbpf-1.7.0-1-aarch64.pkg.tar.xz	192657eccc1b03e0adb5d5a0403a157af8da624d99a27173d32a7b27418712b6	251032	dep	955038
+libcap	2.78-1	core	libcap-2.78-1-aarch64.pkg.tar.xz	828383fe196cb3bbd4ea0a7cb4385e8184ea8b281b8833eee613837eda507643	715424	dep	2632280
+libcap-ng	0.9.6-1	core	libcap-ng-0.9.6-1-aarch64.pkg.tar.xz	969fcda6dd3b20850288dd7f2a26f22554e2e99dcee5bcff838f7587dc8b15cb	68624	dep	366596
+libdrm	2.4.134-1	extra	libdrm-2.4.134-1-aarch64.pkg.tar.xz	d4173d7adc60d32d389e44e976447962c31bc23ff9a2153539bd8ad766e307b8	400060	dep	3090527
+libedit	20260512_3.1-1	core	libedit-20260512_3.1-1-aarch64.pkg.tar.xz	9900ef2ce4c8bddc1066a89951ff0e0dead005f168a9ac402ac487047961f2e5	107492	dep	317208
+libelf	0.197-1	core	libelf-0.197-1-aarch64.pkg.tar.xz	d089e8549ef4039f4938c61a928162de56a6930eb6538e342091b9e5912a3f1c	579016	dep	3731459
+libevent	2.1.13-2	core	libevent-2.1.13-2-aarch64.pkg.tar.xz	616950e746a507c7371d6643249e7dbb96934612c0cf0df8760acedd94411183	245152	dep	1444882
+libffi	3.8.0-1	core	libffi-3.8.0-1-aarch64.pkg.tar.xz	dfece459e053d53a5a7fdfbb2caf1b0fa662470220f86615a7789eba8571c0ff	51464	dep	131246
+libgcc	16.1.1+r12+g301eb08fa2c5-1	core	libgcc-16.1.1+r12+g301eb08fa2c5-1-aarch64.pkg.tar.xz	0f98bdf94a6e2f6758b9ffe98cbc9391a109326ed23bd264cabe0a81a04d7ae4	55204	dep	136916
+libgcrypt	1.12.4-1	core	libgcrypt-1.12.4-1-aarch64.pkg.tar.xz	f1401f6381963b666109465ccc88dace60af7aa0d912aa04ca8c905e02f57394	598400	dep	1766105
+libgfortran	16.1.1+r12+g301eb08fa2c5-1	core	libgfortran-16.1.1+r12+g301eb08fa2c5-1-aarch64.pkg.tar.xz	08b86638b136c637713115b5de78e04fb25310eaf16fe4db21a16510c591cc12	387916	dep	1906836
+libglvnd	1.7.0-3	extra	libglvnd-1.7.0-3-aarch64.pkg.tar.xz	5a163e41583346b55f25de580e10c2edb31f5c8662667531d0e476b7b1336338	315240	dep	5660929
+libgomp	16.1.1+r12+g301eb08fa2c5-1	core	libgomp-16.1.1+r12+g301eb08fa2c5-1-aarch64.pkg.tar.xz	117e58e103b45888561d7e39b69b5632ee16ac0b2e6e36c6f91f51f70ff85183	212292	dep	480065
+libgpg-error	1.61-1	core	libgpg-error-1.61-1-aarch64.pkg.tar.xz	e6ea4251e2d6919f861a08ac09b2c72a6a687e208a495341893dba5839b00b5d	254104	dep	1268909
+libidn2	2.3.8-1	core	libidn2-2.3.8-1-aarch64.pkg.tar.xz	43224d721d0afb6bc99af5c7a546dd0c7cff44b597224fc5f5f8d6c5a7c14d89	146036	dep	491056
+libisl	0.28-1	core	libisl-0.28-1-aarch64.pkg.tar.xz	09fbdc36a162be970ca6a2bdf95e778b998eeaacfc1655a8d73ae262ad1f9298	1625616	dep	12729512
+libksba	1.8.1-1	core	libksba-1.8.1-1-aarch64.pkg.tar.xz	e776fa6704fd22b2d5dcaaf402dfc705228bbca455027aaad97220699360611e	134672	dep	392571
+libldap	2.7.2-2	core	libldap-2.7.2-2-aarch64.pkg.tar.xz	7eb424d465d9aa8b194f689d455ecf657a0e5dad52b3222b9aeb01a72bd503ed	263956	dep	730490
+liblsan	16.1.1+r12+g301eb08fa2c5-1	core	liblsan-16.1.1+r12+g301eb08fa2c5-1-aarch64.pkg.tar.xz	4e109ab2ab62d922bd3453593f5c8824cadbdf445c4a37000c2636f272e05c78	193756	dep	605748
+libmakepkg-dropins	20-2	core	libmakepkg-dropins-20-2-any.pkg.tar.xz	9dd39ae2962769cd1f97c731833c62f07389ec8fbd2ddb4891a5b25c7ab7d578	6232	dep	11493
+libmnl	1.0.5-2	core	libmnl-1.0.5-2-aarch64.pkg.tar.xz	26ffbdeef8a4a694541bb09e44bf0132c862a36773e1cfbff18ae42511509753	10664	dep	30820
+libmpc	1.4.1-1	core	libmpc-1.4.1-1-aarch64.pkg.tar.xz	91c23ad752247d9784bbd2c3da96f379efd6360a5a88c2316d458bb2ecda093c	91352	dep	249688
+libnetfilter_conntrack	1.1.1-1	core	libnetfilter_conntrack-1.1.1-1-aarch64.pkg.tar.xz	52fc6dbcbf56604b4410ca93c3864d2a176c5b593eee380fe35e3e9fbe5fb0ac	46188	dep	172017
+libnfnetlink	1.0.2-2	core	libnfnetlink-1.0.2-2-aarch64.pkg.tar.xz	1dc20210dccb048867d758a0e7bf34674636472fbbc8c2b1162ba1b5ca0f157b	16012	dep	42932
+libnftnl	1.3.2-1	core	libnftnl-1.3.2-1-aarch64.pkg.tar.xz	ff6d6be54c599807600ba9058b0121d8206691f9b4849774af7eced9924cb1d8	66748	dep	319523
+libnghttp2	1.71.0-1	core	libnghttp2-1.71.0-1-aarch64.pkg.tar.xz	5916f331cc46d309d8268b1a5f48d73405adc6aa57fb52ec1434e16f60e502ff	96872	dep	446263
+libnghttp3	1.19.0-1	core	libnghttp3-1.19.0-1-aarch64.pkg.tar.xz	b77b3a90f89aeffff1ada54d36a09061ba9c3f264dad932376848b907cc25475	79620	dep	331755
+libngtcp2	1.26.0-1	core	libngtcp2-1.26.0-1-aarch64.pkg.tar.xz	56fdaae4b1d80cfa5537491bfbb29d232b21a4836dfbfb0d164b65dd96b15cf5	186200	dep	854794
+libnl	3.12.0-1	core	libnl-3.12.0-1-aarch64.pkg.tar.xz	90940a51b3614f618d5e7e32552745fcf5c2495cbdde207d81737e7b09e875f3	395236	dep	5654805
+libnsl	2.0.1-2	core	libnsl-2.0.1-2-aarch64.pkg.tar.xz	4f37f2ed67a79d76458e3af7b8bcdb0fef0cf35e0ba71569b7fbb0388d592619	21044	dep	108730
+libobjc	16.1.1+r12+g301eb08fa2c5-1	core	libobjc-16.1.1+r12+g301eb08fa2c5-1-aarch64.pkg.tar.xz	61742f90c1cc572aed5c1f0068387a4e860e6a779e89e9fd1b1b3a7e61fb1c1c	33740	dep	138964
+libp11-kit	0.26.5-1	core	libp11-kit-0.26.5-1-aarch64.pkg.tar.xz	0d8da62f6e0fb213858619d928b4b25afb9e783b8285dfdfbef54339584b35ef	416988	dep	4249172
+libpcap	1.11.0-1	core	libpcap-1.11.0-1-aarch64.pkg.tar.xz	66e78bc4093c9d0d4697c917210f24a307f93dcf24141a54e53517df9275a308	297760	dep	718629
+libpciaccess	0.19-1	extra	libpciaccess-0.19-1-aarch64.pkg.tar.xz	d490a86384c25a9258e7eec84f5eaceca072e6ca45c37972e12f6e8a3da3766d	20856	dep	88272
+libpipeline	1.5.8-1	core	libpipeline-1.5.8-1-aarch64.pkg.tar.xz	5f7d3c54a67544ce11bc87727f2b0c2180f26b9afc5b0f7ed9bc2459cc9a0c1a	42844	dep	159989
+libpsl	0.21.5-2	core	libpsl-0.21.5-2-aarch64.pkg.tar.xz	8b565fcb0128be8c4c16ab82b3f9379348db6aeeffc3c639937eeedbe00fa500	84892	dep	330334
+libquadmath	16.1.1+r12+g301eb08fa2c5-1	core	libquadmath-16.1.1+r12+g301eb08fa2c5-1-aarch64.pkg.tar.xz	d97f0d43fe0212774d591a6d43b05da78590e4261af71b7a1b26097e63dc57eb	4168	dep	3324
+libsasl	2.1.28-5	core	libsasl-2.1.28-5-aarch64.pkg.tar.xz	5ec2f2ec119161f9e0f93a91f0f7001f9f401d5eb6dd1d7769988ee0308f92b2	139992	dep	986051
+libseccomp	2.6.0-1	core	libseccomp-2.6.0-1-aarch64.pkg.tar.xz	ebb62cc156a605aa3f024a6d2c9dd99ba66db6f50d9aeb75b8bb336316f0a2f5	91404	dep	390540
+libsecret	0.21.8.2-1	core	libsecret-0.21.8.2-1-aarch64.pkg.tar.xz	90006857bbbaa837cf4482dc16cba37bc20df9d7a8d62768716474f9eb031135	176824	dep	1353865
+libssh2	1.11.1-7	core	libssh2-1.11.1-7-aarch64.pkg.tar.xz	cea0b5138a28b5b4d8eff76e2cc1665f030f109074d88c3962d19aa09921f3b3	242204	dep	526906
+libstdc++	16.1.1+r12+g301eb08fa2c5-1	core	libstdc++-16.1.1+r12+g301eb08fa2c5-1-aarch64.pkg.tar.xz	19832a38b2c4820695d28289f1c4f371955586d39fb893d8cbc0d8dbb09a4383	694148	dep	3021979
+libsysprof-capture	51.0-1	extra	libsysprof-capture-51.0-1-aarch64.pkg.tar.xz	d5c360fd8aa347c781ce96ce53e33e0137ce1bc5ad0a6876dda56c6ef0e93e64	49352	dep	303054
+libtasn1	4.21.0-1	core	libtasn1-4.21.0-1-aarch64.pkg.tar.xz	96ef7088790462586eec0b5ba2aacdcbd1fc71bfd2a6dbe8bd7c20b03ed298a8	132184	dep	476757
+libtirpc	1.3.8-1	core	libtirpc-1.3.8-1-aarch64.pkg.tar.xz	4b233a7e527e4874aa4622166333f13ba1a5da187f3a1d7a347f3895a8c360a4	171572	dep	523572
+libtool	2.6.0+r23+gb08cb0a0-1	core	libtool-2.6.0+r23+gb08cb0a0-1-aarch64.pkg.tar.xz	064e9d5e1dcd6840943e87964ea233694e9911d281e1747b6c7f885199dcaa86	431772	dep	2472810
+libtsan	16.1.1+r12+g301eb08fa2c5-1	core	libtsan-16.1.1+r12+g301eb08fa2c5-1-aarch64.pkg.tar.xz	8ac217aab99e465455309957031c4b058f37560be337a1fe1f2dac3ab9e0218d	380256	dep	1539732
+libubsan	16.1.1+r12+g301eb08fa2c5-1	core	libubsan-16.1.1+r12+g301eb08fa2c5-1-aarch64.pkg.tar.xz	6b0f5501898077d3f9533edf75aded85072890f85c1713fde79ed99230d8e5bb	176464	dep	540516
+libunistring	1.4.2-1	core	libunistring-1.4.2-1-aarch64.pkg.tar.xz	106ac7728ff2cc498ffa49d7623e64cf9002eea15c5026ec54fab8cd6a294134	595644	dep	2907448
+libusb	1.0.30-1	core	libusb-1.0.30-1-aarch64.pkg.tar.xz	111d33e208469750439bbb7b472554784a39a6ee3948632b719fd715a1c5836d	74064	dep	242752
+libuv	1.53.0-1	extra	libuv-1.53.0-1-aarch64.pkg.tar.xz	66febf7c732337930f624bb69b1975b46041353c74d8a23820163a3209689180	264716	dep	736034
+libverto	0.3.2-6	core	libverto-0.3.2-6-aarch64.pkg.tar.xz	6b39f3feb66c1421dd4cfee2bbb339543db112c624a1eb8990ca9c9b36710dbc	18160	dep	164278
+libx11	1.8.14-1	extra	libx11-1.8.14-1-aarch64.pkg.tar.xz	0cdaa6fafbcfddc005d6e30ae1f0a00d1692879f05cc12eb4f002d86a15f6e29	2011296	dep	10387496
+libxau	1.0.12-1	extra	libxau-1.0.12-1-aarch64.pkg.tar.xz	f9abaead8ca4f0d4f9a6e181c3fcad8f96ddb9cf1d75d1d82a81c0ca8ad08a50	11664	dep	76296
+libxcb	1.17.0-1	extra	libxcb-1.17.0-1-aarch64.pkg.tar.xz	329a41249a09b4bb7f9b5f9694c1848c971188243cc1c0a479df4227800214c0	996228	dep	3974793
+libxcrypt	4.5.2-1	core	libxcrypt-4.5.2-1-aarch64.pkg.tar.xz	e699156589561ac0c6bfc7da42891e3945647ecdd178b907f7742696fb01a0c5	89676	dep	224297
+libxdmcp	1.1.5-2	extra	libxdmcp-1.1.5-2-aarch64.pkg.tar.xz	aaf3575b4139a0ee675cbc15c03324d09892ded2188ac7cc326a8b36ef308496	26648	dep	176588
+libxext	1.3.7-1	extra	libxext-1.3.7-1-aarch64.pkg.tar.xz	bff987768ac6bb9ed809d49f3c171c93ccf0c7264c59ec7b0940e844ba4e53ac	103732	dep	372361
+libxml2	2.15.4-1	core	libxml2-2.15.4-1-aarch64.pkg.tar.xz	c86239f383dc47736c4f6851063fb034edcda5ed59c7cafbe694e5f65e2d0da0	694244	dep	3486902
+libxshmfence	1.3.3-1	extra	libxshmfence-1.3.3-1-aarch64.pkg.tar.xz	d137d6cc13a75284267cd56beabfde6094fb1a4f8fb373af555c2e47c0e6b636	6188	dep	70469
+libxxf86vm	1.1.7-1	extra	libxxf86vm-1.1.7-1-aarch64.pkg.tar.xz	9c07efd6fe6040a7e2d19af307c74d5f2235b6313e74710a29ecedb56f9a6ded	15016	dep	81218
+licenses	20240728-1	core	licenses-20240728-1-any.pkg.tar.xz	a5c4e6248f2b733a5def2ea84c885a8a6a538406bacd1ebd0fd241e37cf0b56b	104732	dep	1617309
+linux-api-headers	7.3-1	core	linux-api-headers-7.3-1-aarch64.pkg.tar.xz	134ec46c9c6f5f639a2090d9b2e4b854cdab30444cdc2ba5bc104f84d86c075e	1521832	dep	7281780
+llvm-libs	23.1.4-1.1	extra	llvm-libs-23.1.4-1.1-aarch64.pkg.tar.xz	a9017c93ed68e50f37001c49924b2eaffa8b7c636961285c3c0f375f3b5ba860	37601984	dep	171643709
+lm_sensors	1:3.6.2-1	extra	lm_sensors-1:3.6.2-1-aarch64.pkg.tar.xz	dc855daccb5fe4a7f89702db47bd3c53b3047dee8de92df2de975fe130985eb5	125904	dep	536100
+lmdb	0.9.35-1	extra	lmdb-0.9.35-1-aarch64.pkg.tar.xz	6aff3bd58fbb98dbca71a83554be4b47d39ff01b3dbe4f724ba140416aa8486e	86632	dep	747057
+lz4	1:1.11.0-1	core	lz4-1:1.11.0-1-aarch64.pkg.tar.xz	f9b7ded97f7723880d721fceb338fafaf2eae1269127255c2dfab9ccff1f82b5	147584	dep	646710
+m4	1.4.21-2	core	m4-1.4.21-2-aarch64.pkg.tar.xz	9bb3f7d0c943311c4e0423e4b723a7f4d62b1bd1b955e4b2b95c83fb01434028	275048	dep	826015
+make	4.4.1-3	core	make-4.4.1-3-aarch64.pkg.tar.xz	c5c8b56bfbacd875d72823f10c910747714730c4180994d94a176c89ecea1e06	497124	dep	1794707
+man-db	2.13.1-2	core	man-db-2.13.1-2-aarch64.pkg.tar.xz	67515751f848717e1f6d3470f57ad2ea6900ee07618fd2726b6fcaa695687e80	1155920	explicit	3064379
+mesa	1:26.2.6-1	extra	mesa-1:26.2.6-1-aarch64.pkg.tar.xz	45fdfd9bb9694e79283ea7d1b19f4899a10c2535a7a875ce54feba8898e0e926	12660484	dep	66588838
+mkinitcpio	42.2-1	core	mkinitcpio-42.2-1-any.pkg.tar.xz	78daf64ca633b3d9092dd2a23bfa8ecbfb83540079d0bdfe980fbb26a4625fa2	69932	dep	225590
+mkinitcpio-busybox	1.36.1-1	core	mkinitcpio-busybox-1.36.1-1-aarch64.pkg.tar.xz	04c5c1713d2eea3fc42049a669ca1edf37ef711495e58d189b25536bb5181d63	255352	dep	573672
+mpdecimal	4.0.1-3	core	mpdecimal-4.0.1-3-aarch64.pkg.tar.xz	388611eba7f9b0dddcc03adb4f28bcb8fd2c42fbd8c930ca6b9b0f9e4ece0f1e	93808	dep	363519
+mpfr	4.2.2-1	core	mpfr-4.2.2-1-aarch64.pkg.tar.xz	6ae04b170fe6aed89519f0b2cba2f60a34e8a8ea74963e8f3619b12ddefc5117	392596	dep	1043056
+nano	9.3-1	core	nano-9.3-1-aarch64.pkg.tar.xz	a730826f7a5ba6451196e973bf87257eed70bac83a908048fd3047e93ef209b5	627668	explicit	3156634
+ncurses	6.6-2	core	ncurses-6.6-2-aarch64.pkg.tar.xz	e7b4f3c2190e3ebb559d288b05aba70094efae63738343521a5669e64ab4bfa6	1423256	dep	6495475
+net-tools	2.10-3	core	net-tools-2.10-3-aarch64.pkg.tar.xz	cf58e2500e04424fc622deb9cf788835f485afc66fa82bd5438be9bbadbd3c6a	137436	explicit	978180
+netctl	1.29-2	extra	netctl-1.29-2-any.pkg.tar.xz	5028a8e9697d820f32e37e7c83f2d72658ff77f74978efe54c3734a6595bf1a6	40672	explicit	98665
+nettle	4.0-1	core	nettle-4.0-1-aarch64.pkg.tar.xz	0912dee3f6f20361e607e7101f39345af7ca9fe7bc51a4ba34620468f8949300	450528	dep	1398466
+nftables	1:1.1.7-3	extra	nftables-1:1.1.7-3-aarch64.pkg.tar.xz	5d4a783ce3d7eb2b58b882a5e5ae5463f35af02bb580eaa90255dfbb1ff56c10	396888	dep	1375156
+ninja	1.13.2-3	extra	ninja-1.13.2-3-aarch64.pkg.tar.xz	4455a6c92fb38e8d5d0172176bb19d9ee6e9f2c6acae9aced5d65752fdd47290	173996	explicit	540259
+npth	1.8-1	core	npth-1.8-1-aarch64.pkg.tar.xz	195fb844c1a24b3f38353b4331ce460ddd3fd57ac053ab4ff2567da175f17a98	27372	dep	133165
+nvme-cli	3.2-1	extra	nvme-cli-3.2-1-aarch64.pkg.tar.xz	d3ab3605643b814f06bcaa017948af7b20995e395f8e29898aaf5fb3035ceb9d	2471608	explicit	7237644
+openssh	10.6p1-2	core	openssh-10.6p1-2-aarch64.pkg.tar.xz	1e24b7d33675f3ef40517db4b968ee442c04bb48a731eccfc7d54d18c3b3fb8b	1227516	explicit	10215595
+openssl	3.6.5-1	core	openssl-3.6.5-1-aarch64.pkg.tar.xz	f60b3c69329784d1218ba098a46b092bb42ecc68f0424f01ce2873353a667c20	5895660	dep	14018510
+p11-kit	0.26.5-1	core	p11-kit-0.26.5-1-aarch64.pkg.tar.xz	7e5c2facac3abd9b51709e081e8720dc7ccc0f27d6c9b49bcb3d188fa91e75f1	249124	dep	1532364
+pacman	7.1.0.r9.g54d9411-3	core	pacman-7.1.0.r9.g54d9411-3-aarch64.pkg.tar.xz	29c9db5a05d8db3eb21de495f13ff69c9988a342066ca4acde74b34ee65dd2df	905964	dep	5571493
+pacman-mirrorlist	20260411-2	core	pacman-mirrorlist-20260411-2-any.pkg.tar.xz	b79b0c0117f394085922ec393aa8bc3e264147377ed90448db928d1142e76ad5	2640	dep	1129
+pam	1.7.3-1	core	pam-1.7.3-1-aarch64.pkg.tar.xz	5170b81779f108a305025d10f1f694e8bad8e910f613f318a4965fcafcb03c79	593028	dep	5549907
+pambase	20260616-1	core	pambase-20260616-1-any.pkg.tar.xz	8824b4ddde15770edd4a760901b4c73add68bb18f639ded8316024bc1ab0210f	3360	dep	2794
+patch	2.8.1-1	core	patch-2.8.1-1-aarch64.pkg.tar.xz	7f4463475dec756cab93cdfc678eb612177ea1ffa734d74585aa5b6cc4f4dde9	83488	dep	210683
+pciutils	3.15.0-1	core	pciutils-3.15.0-1-aarch64.pkg.tar.xz	57e4440f20a6ab0ea94a8c8725b569c1beac5d2952a793ddf80fdee1067c5a84	138264	dep	551072
+pcre2	10.49-1	core	pcre2-10.49-1-aarch64.pkg.tar.xz	8334385fdb4ed51807d6345cbe23c961ada160b589855d362c28127f5065a5a6	1260636	dep	6966016
+perl	5.44.0-1	core	perl-5.44.0-1-aarch64.pkg.tar.xz	9b2156550793a373a7a288edc9143d20918bfc0503c78060ef6677926f04f4e2	16314036	dep	67341301
+perl-error	0.17031-1	extra	perl-error-0.17031-1-any.pkg.tar.xz	1856ee056768c3c7b1e7761cbd597b3478bde75f4bd2229990d48404eeb64237	21464	dep	42867
+perl-mailtools	2.22-3	extra	perl-mailtools-2.22-3-any.pkg.tar.xz	71b6383a6dab51efe4be74d14a8ea7bcdb07a34a20da7c2c6f708c4a01257018	59796	dep	106745
+perl-timedate	2.35-1	extra	perl-timedate-2.35-1-any.pkg.tar.xz	d97a4a2b169a88fbb2db3dc5425eba2b31b58ab4123a1a998c2fcc718cd8251b	61796	dep	157825
+pinentry	1.3.3-1	core	pinentry-1.3.3-1-aarch64.pkg.tar.xz	a4e7aea581effe0bcd2c90ad7062597ac83bab88116cf31cda21940ca626a1c1	140248	dep	888419
+pkgconf	3.0.10-1	core	pkgconf-3.0.10-1-aarch64.pkg.tar.xz	402d9162ed197b648b416ba3bef587642fba6bd8e5445929dc6ca91be145a78f	114716	dep	493276
+popt	1.19-2	core	popt-1.19-2-aarch64.pkg.tar.xz	92da201e571426ab38ac690107e97e870862c005be9b1ecb3e1ab699ac20a022	69940	dep	263444
+procps-ng	4.0.7-1	core	procps-ng-4.0.7-1-aarch64.pkg.tar.xz	2041c460f7a25e9c33c52b420c4c0b50dc4652b01a6690397ef3b870b7d89cfc	991768	dep	3494699
+psmisc	23.7-2	core	psmisc-23.7-2-aarch64.pkg.tar.xz	53d210ce6f840aa3c02f1b7ee32effcc1dc3584674cfbc254a1582845a04476c	254984	dep	1053865
+python	3.14.9-1	core	python-3.14.9-1-aarch64.pkg.tar.xz	6546b1488434619a68ea3a0b6cb16a9d578b029b120bc2c0b82491bcc273dcb8	13635560	explicit	82466569
+readline	8.3.6-1	core	readline-8.3.6-1-aarch64.pkg.tar.xz	6e81d2cf14bf0309761d4c65a0a46f181f61c5a6b83aa64928f1ab12cf6f5797	400496	dep	1630849
+rhash	1.4.6-1	extra	rhash-1.4.6-1-aarch64.pkg.tar.xz	ceaaa210a8a222d724971709e928b9a0c1cbb3d7838c94ec8719b14a37280260	173616	dep	420037
+rsync	3.5.2-1	extra	rsync-3.5.2-1-aarch64.pkg.tar.xz	f552124290457480c121dbf95b77483f6b3acc85c9ab398f148fb803dfed9e3a	403912	explicit	1027509
+sed	4.10-2	core	sed-4.10-2-aarch64.pkg.tar.xz	06d68115408b4ab7ca59b9e6f386dcc1015bdb0033686d115d6621711602ed8e	236260	dep	827529
+shadow	4.20.0.arch1-1	core	shadow-4.20.0.arch1-1-aarch64.pkg.tar.xz	66b4175a7dbfcde481a4cbed256f2f36ef18f760f599395efb954fe15564ae19	1218964	dep	5105397
+source-highlight	3.1.9-19	extra	source-highlight-3.1.9-19-aarch64.pkg.tar.xz	a57c75341cead24523eb282a4ba8e739e0a560fdd49325fe5025504f28b42b4d	719272	dep	4077365
+spirv-tools	1:1.4.363.0-1	extra	spirv-tools-1:1.4.363.0-1-aarch64.pkg.tar.xz	d282448db01407a880b50ba5cc03b86bb1e36bf7d5b90ef7d0ab54644aecacfb	1961056	dep	11356438
+sqlite	3.54.1-1	core	sqlite-3.54.1-1-aarch64.pkg.tar.xz	5aab7581983e9a7c3ca65d90af41c33d957604276b8709c39fc1850d7d18c8a5	1854040	dep	21231381
+sudo	1.9.17.p2-6	core	sudo-1.9.17.p2-6-aarch64.pkg.tar.xz	3e90ee7aa3b5526a155396f3baa6305e37eed317db674cc077312cc386d5b0bd	1774712	explicit	9144541
+systemd	262.1-1	core	systemd-262.1-1-aarch64.pkg.tar.xz	a43788abf4442a536ac41757360b00ac0f93c4db7fadec6aa8af7f8f5eb591b4	9746336	dep	50556279
+systemd-libs	262.1-1	core	systemd-libs-262.1-1-aarch64.pkg.tar.xz	d92981141d9ccc2fb50cd409f65441b4aeb24ce99abf7cddcf3b8d1e3410c3ec	1304696	dep	5316010
+systemd-resolvconf	262.1-1	core	systemd-resolvconf-262.1-1-aarch64.pkg.tar.xz	89ff2712552f5a1ea729a922c0963728b0786eca09a8e1890849e08bf047db97	3404	dep	
+systemd-sysvcompat	262.1-1	core	systemd-sysvcompat-262.1-1-aarch64.pkg.tar.xz	3b502612a556d5f874609c94eaf4d8c98918cd1231fd7df3784171feec23df17	6684	dep	2913
+tar	1.35-5	core	tar-1.35-5-aarch64.pkg.tar.xz	8a9a195736b5cdac96c0511b6a6ea8417477552cf1ad24d904bf6476539b0ad3	736708	dep	3051018
+texinfo	7.3-3	core	texinfo-7.3-3-aarch64.pkg.tar.xz	765e7608fd3a15f60f1ed76063bf14b71301073a68c094312f849790fa635791	2073076	dep	14081747
+tpm2-tss	4.2.0-2	core	tpm2-tss-4.2.0-2-aarch64.pkg.tar.xz	90f527d90d490e1436c696a81df7b0c6da5fa18dfdb87fb92813f35ac86c7c1b	877720	dep	4601703
+tzdata	2026f-1	core	tzdata-2026f-1-aarch64.pkg.tar.xz	2483a989770b42669a14b195dca1e75d6cc17d174094582a72ecfc99f3887118	292888	dep	1803223
+util-linux	2.42.4-1	core	util-linux-2.42.4-1-aarch64.pkg.tar.xz	a9ab17512f0f4d1cf7614574e8407561bebd632a50e568111199da0633955046	6848684	dep	30286095
+util-linux-libs	2.42.4-1	core	util-linux-libs-2.42.4-1-aarch64.pkg.tar.xz	fc33959229b44ee81ab4c66177783b65cae4390868552a81493dc94be0cf9c60	505908	dep	2205439
+vim	9.2.1178-1	extra	vim-9.2.1178-1-aarch64.pkg.tar.xz	e6dac872c70975d71550af934402f4e603bb0ebe444310440bc89f4e8c8e76c4	2084600	dep	5723777
+vim-runtime	9.2.1178-1	extra	vim-runtime-9.2.1178-1-aarch64.pkg.tar.xz	340ee0b85995517e50832aea2e69224044ff77b384fc5c8e017959bcdcfc78f8	7703748	dep	40694237
+wayland	1.26.0-1	extra	wayland-1.26.0-1-aarch64.pkg.tar.xz	9382b38f97ee3841597f89aa6ca1fceea3d968ae759151eaab9c4b5373d1ce72	143632	dep	1139079
+which	2.25-1	core	which-2.25-1-aarch64.pkg.tar.xz	f42abbf2990fa1c1dc5bfdf3ea0d14481429e3d913b7fa24a91bad4e0e5da999	16588	explicit	72274
+xcb-proto	1.17.0-4	extra	xcb-proto-1.17.0-4-any.pkg.tar.xz	c494c60bbb63fe42cd68a37710d389818611775fd74dcb228d901003958aa8ee	127676	dep	1076752
+xorgproto	2026.1-1	extra	xorgproto-2026.1-1-any.pkg.tar.xz	8869e139c5f9fd2df006a01f45ec4d2173ef2f7f8e03d54bfcda9ab38370ae81	238996	dep	1541082
+xxhash	0.8.4-1	extra	xxhash-0.8.4-1-aarch64.pkg.tar.xz	28a6488aca21b1ddf92475a08c95c45a80baf5c6ac51fdb7a225cf8ae074a1c6	91556	dep	488196
+xz	5.8.4-1	core	xz-5.8.4-1-aarch64.pkg.tar.xz	0a72061585c62a92d1a38348bc7f160665b0b508ddc92fd289b6b2ca12785150	822656	dep	3174529
+zlib	1:1.3.2-4	core	zlib-1:1.3.2-4-aarch64.pkg.tar.xz	545fe3a3645c098d24bf583481b2259bddb54712c2e6fec633e6f7f94b8fb385	77204	dep	257244
+zlib-ng	2.3.3-1	extra	zlib-ng-2.3.3-1-aarch64.pkg.tar.xz	1ee3a19d58b27a1f63d455177be5301ca474ed20d3699ffc7f0a4f987852e930	90636	dep	256995
+zram-generator	1.2.1-1	extra	zram-generator-1.2.1-1-aarch64.pkg.tar.xz	b9eb8d3b2fd315d9848f33c80a6e84a25d63ee257ff8834762bfaf239df1f5a6	279168	explicit	667080
+zstd	1.5.7-3	core	zstd-1.5.7-3-aarch64.pkg.tar.xz	c3b907c36049b338bda0c6d85260251e48d17e2be6c0e11ddc0dfd4cf9d2e89a	436532	dep	1631101

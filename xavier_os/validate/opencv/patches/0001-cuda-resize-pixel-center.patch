@@ -1,0 +1,85 @@
+OpenCV 4.11 contrib CUDA resize: pixel-centre mapping for LINEAR and CUBIC
+
+Why: `cv::cuda::resize` with INTER_LINEAR / INTER_CUBIC downscaling returned nearest-neighbour samples on this board
+(8U3 1920x1080 -> 960x540: INTER_NEAREST diff 0 against the CPU, INTER_LINEAR diff 186). The kernels sampled at
+`dst_x * inv_scale`, which is an integer for an integer downscale, so the bilinear weights were (1, 0). INTER_AREA was
+unaffected. After the patch the 4x4 -> 2x2 probe gives cpu=25 45 105 125 / gpu=25 45 105 125 for LINEAR (CUBIC within 2)
+and the 1080p check is within 1.
+
+Apply in an opencv_contrib-4.11.0 tree (from its root):
+
+    patch -p1 < 0001-cuda-resize-pixel-center.patch
+
+Then rebuild opencv_cudawarping and reinstall. Upstream's texture path (upscaling) and the INTER_AREA path are
+untouched; the nearest path keeps its original `dst * inv_scale` mapping, which matches the CPU.
+
+--- a/modules/cudawarping/src/cuda/resize.cu
++++ b/modules/cudawarping/src/cuda/resize.cu
+@@ -78,8 +78,8 @@
+ 
+         if (dst_x < dst.cols && dst_y < dst.rows)
+         {
+-            const float src_x = dst_x * fx;
+-            const float src_y = dst_y * fy;
++            const float src_x = ::max((dst_x + 0.5f) * fx - 0.5f, 0.f);
++            const float src_y = ::max((dst_y + 0.5f) * fy - 0.5f, 0.f);
+ 
+             work_type out = VecTraits<work_type>::all(0);
+ 
+@@ -120,6 +120,20 @@
+         }
+     }
+ 
++    template <class Ptr2D, typename T> __global__ void resize_center(Ptr2D src, PtrStepSz<T> dst, const float fy, const float fx)
++    {
++        const int dst_x = blockDim.x * blockIdx.x + threadIdx.x;
++        const int dst_y = blockDim.y * blockIdx.y + threadIdx.y;
++
++        if (dst_x < dst.cols && dst_y < dst.rows)
++        {
++            const float src_x = ::max((dst_x + 0.5f) * fx - 0.5f, 0.f);
++            const float src_y = ::max((dst_y + 0.5f) * fy - 0.5f, 0.f);
++
++            dst(dst_y, dst_x) = src(src_y, src_x);
++        }
++    }
++
+     template <typename Ptr2D, typename T> __global__ void resize_area(const Ptr2D src, PtrStepSz<T> dst)
+     {
+         const int x = blockDim.x * blockIdx.x + threadIdx.x;
+@@ -187,7 +201,7 @@
+         {
+             cudev::Texture<T> texSrc(src);
+             LinearFilter<cudev::TexturePtr<T>> filteredSrc(texSrc);
+-            resize<<<grid, block>>>(filteredSrc, dst, fy, fx);
++            resize_center<<<grid, block>>>(filteredSrc, dst, fy, fx);
+         }
+         else
+         {
+@@ -195,7 +209,7 @@
+             BrdReplicate<T> brd(src.rows, src.cols);
+             BorderReader<cudev::TextureOffPtr<T>, BrdReplicate<T>> brdSrc(texSrcWhole, brd);
+             LinearFilter<BorderReader<cudev::TextureOffPtr<T>, BrdReplicate<T>>> filteredSrc(brdSrc);
+-            resize<<<grid, block>>>(filteredSrc, dst, fy, fx);
++            resize_center<<<grid, block>>>(filteredSrc, dst, fy, fx);
+         }
+         cudaSafeCall( cudaGetLastError() );
+         cudaSafeCall( cudaDeviceSynchronize() );
+@@ -229,7 +243,7 @@
+         {
+             cudev::Texture<T> texSrc(src);
+             CubicFilter<cudev::TexturePtr<T>> filteredSrc(texSrc);
+-            resize<<<grid, block>>>(filteredSrc, dst, fy, fx);
++            resize_center<<<grid, block>>>(filteredSrc, dst, fy, fx);
+         }
+         else
+         {
+@@ -237,7 +251,7 @@
+             BrdReplicate<T> brd(src.rows, src.cols);
+             BorderReader<cudev::TextureOffPtr<T>, BrdReplicate<T>> brdSrc(texSrcWhole, brd);
+             CubicFilter<BorderReader<cudev::TextureOffPtr<T>, BrdReplicate<T>>> filteredSrc(brdSrc);
+-            resize<<<grid, block>>>(filteredSrc, dst, fy, fx);
++            resize_center<<<grid, block>>>(filteredSrc, dst, fy, fx);
+         }
+         cudaSafeCall( cudaGetLastError() );
+         cudaSafeCall( cudaDeviceSynchronize() );

@@ -1,0 +1,955 @@
+From f425b21fbed2758d0bcdf12adea6f92b6e6947e2 Mon Sep 17 00:00:00 2001
+From: Scott Jones <scottajones@gmail.com>
+Date: Wed, 4 Nov 2026 03:04:16 -0500
+Subject: [PATCH] Turn off animations when Hyprland renders on the CPU (#17035)
+
+* Turn off animations when Hyprland renders on the CPU
+
+When Mesa has no driver for the GPU behind the display, Hyprland draws every frame with llvmpipe or softpipe, and animations stutter and keep a core busy. Hyprland knows this (#16343) but tells neither its config nor hyprctl, so at session start omarchy-hyprland-software-rendering asks Mesa on the DRM device Hyprland holds (omarchy-hw-software-rendering), marks the session in its runtime dir and reloads.
+
+default/hypr/software-rendering.lua then applies Animations Off: no animations, blur or shadows. It loads after the theme and before ~/.config/hypr, so looknfeel.lua still wins, and the Glassy toggles leave blur off on the CPU. The session logs one journal line and shows one notice once the notification server is up.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+* Only claim the effects the CPU session actually turned off
+
+The notice and journal said animations, blur and shadows were off after
+checking only animations. Check all three after the reload: announce only
+when all are off, and otherwise log which ones ~/.config/hypr kept on.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+* Probe the GPU Aquamarine renders on, not only the boot GPU
+
+Aquamarine puts the GPU with the most connected built-in panels first when
+AQ_DRM_DEVICES is unset, ahead of the one firmware booted on, and skips
+AQ_DRM_DEVICES entries that don't exist. The detector only looked at the
+first entry and boot_vga, so on a laptop whose panel hangs off the other GPU
+it asked Mesa about the wrong device.
+
+Co-Authored-By: Codex (gpt-6.1-sol) <noreply@openai.com>
+
+* Let the animations toggle turn them back on without a GPU
+
+The CPU-session defaults loaded no matter what the toggle said, so in a VM or
+on a Mac without GPU support, Appearance > Animations On did nothing and still
+said "Animations enabled". VM installs had it worse: their installer turns
+animations off and promises the toggle brings them back.
+
+Turning animations on in a CPU session now leaves a flag that lifts the
+defaults for that session and later ones, and turning them off clears it. The
+menu rows and the toggle read the state the session is actually in.
+
+The notice now shows once per machine, and not at all where animations were
+already off by choice, since a VM install already turned them off.
+
+* Trim the software-rendering tests
+
+Drop the load-order trace (it never compared against the user's config, so
+it passed with the order backwards), the looknfeel replay whose precedence
+came from the test's own merge, the notification-server cases that test
+omarchy-notification-wait, and the exact retry counts.
+
+* Expect the no-GPU notice without --transient
+
+* Ask Hyprland whether animations are on in a CPU session
+
+A looknfeel.lua that turns animations back on left the CPU-session check
+saying they were off, so the menu offered Animations On and the first toggle
+kept them on. Without a saved choice, the check now reads animations:enabled
+from Hyprland in those sessions; GPU sessions still only look at the flag.
+
+---------
+
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+Co-authored-by: Ryan Hughes <ryan@heyoodle.com>
+Co-authored-by: Codex (gpt-6.1-sol) <noreply@openai.com>
+---
+ bin/omarchy-hw-software-rendering             | 228 +++++++++++++
+ bin/omarchy-hyprland-animations-off           |  14 +
+ bin/omarchy-hyprland-software-rendering       |  83 +++++
+ bin/omarchy-toggle-animations                 |  31 +-
+ default/hypr/autostart.lua                    |   1 +
+ default/hypr/glass.lua                        |   7 +
+ default/hypr/helpers.lua                      |  15 +
+ default/hypr/omarchy.lua                      |   3 +
+ default/hypr/software-rendering.lua           |  13 +
+ default/i18n/en/cli.json                      |   2 +
+ default/omarchy/omarchy-menu.jsonc            |   4 +-
+ manual/13-toggles-idle-screensaver.md         |   2 +
+ .../hyprland-software-rendering-test.sh       | 306 ++++++++++++++++++
+ test/shell.d/toggle-test.sh                   |  22 ++
+ 14 files changed, 724 insertions(+), 7 deletions(-)
+ create mode 100755 bin/omarchy-hw-software-rendering
+ create mode 100755 bin/omarchy-hyprland-animations-off
+ create mode 100755 bin/omarchy-hyprland-software-rendering
+ create mode 100644 default/hypr/software-rendering.lua
+ create mode 100644 test/shell.d/hyprland-software-rendering-test.sh
+
+diff --git a/bin/omarchy-hw-software-rendering b/bin/omarchy-hw-software-rendering
+new file mode 100755
+index 0000000..afd7974
+--- /dev/null
++++ b/bin/omarchy-hw-software-rendering
+@@ -0,0 +1,228 @@
++#!/usr/bin/python3
++# omarchy:summary=Detect whether Hyprland renders on the CPU (llvmpipe or softpipe) instead of a GPU
++# omarchy:args=[--print]
++"""Exit 0 when the session's GL renderer is a software rasterizer, 1 when it
++is a GPU, and 2 when the renderer can't be read. --print also writes the GL
++renderer's name.
++
++Mesa falls back to llvmpipe when it has no driver for the GPU behind the
++display: Macs whose GPU Asahi doesn't drive, most VMs, or a GPU driver that
++failed to load. Hyprland classifies its own renderer the same way (the names
++below are the ones it matches since hyprwm/Hyprland#16343) but exposes that to
++neither config nor hyprctl, so ask Mesa directly, on the DRM device the running
++compositor holds open, which makes Mesa pick the same driver Hyprland got.
++"""
++
++import ctypes
++import glob
++import os
++import re
++import sys
++
++SOFTWARE_RENDERERS = ("llvmpipe", "softpipe", "software rasterizer")
++BUILTIN_CONNECTORS = ("eDP", "LVDS", "DSI")
++
++EGL_PLATFORM_GBM_KHR = 0x31D7
++EGL_OPENGL_ES_API = 0x30A0
++EGL_CONTEXT_MAJOR_VERSION = 0x3098
++EGL_NONE = 0x3038
++GL_RENDERER = 0x1F01
++
++
++def is_software(renderer):
++    lowered = renderer.lower()
++    return any(name in lowered for name in SOFTWARE_RENDERERS)
++
++
++def node_number(node):
++    digits = re.search(r"(\d+)$", os.path.basename(node))
++    return int(digits.group(1)) if digits else sys.maxsize
++
++
++def builtin_panels(card, sysfs):
++    count = 0
++    for status in glob.glob(f"{sysfs}/{os.path.basename(card)}-*/status"):
++        connector = os.path.basename(os.path.dirname(status)).split("-")[1]
++        if connector not in BUILTIN_CONNECTORS:
++            continue
++        try:
++            with open(status) as state:
++                if state.read().strip() == "connected":
++                    count += 1
++        except OSError:
++            continue
++    return count
++
++
++def primary_card(cards, sysfs, environ):
++    # Aquamarine's primary GPU (scanGPUs): the first AQ_DRM_DEVICES entry that
++    # exists when that is set, otherwise the GPU with the most connected
++    # built-in panels, otherwise the card firmware booted on (boot_vga).
++    configured = [entry for entry in environ.get("AQ_DRM_DEVICES", "").split(":") if entry]
++    for entry in configured:
++        for card in cards:
++            if os.path.realpath(card) == os.path.realpath(entry):
++                return card
++
++    panels, panel_card = 0, None
++    for card in cards:
++        count = builtin_panels(card, sysfs)
++        if count > panels:
++            panels, panel_card = count, card
++    if panel_card:
++        return panel_card
++
++    for card in cards:
++        try:
++            with open(f"{sysfs}/{os.path.basename(card)}/device/boot_vga") as boot_vga:
++                if boot_vga.read().strip() == "1":
++                    return card
++        except OSError:
++            continue
++    return None
++
++
++def render_node_of(card, sysfs):
++    try:
++        entries = os.listdir(f"{sysfs}/{os.path.basename(card)}/device/drm")
++    except OSError:
++        return None
++    render_nodes = sorted((entry for entry in entries if entry.startswith("renderD")), key=node_number)
++    return f"/dev/dri/{render_nodes[0]}" if render_nodes else None
++
++
++def pick_node(nodes, sysfs="/sys/class/drm", environ=os.environ):
++    # Hyprland renders on its primary GPU's render node when it has one, and on
++    # the display node when it doesn't (a display-only KMS driver). A
++    # display-only primary, as on Apple Silicon, renders on the one render
++    # node there is.
++    render_nodes = sorted((node for node in nodes if os.path.basename(node).startswith("renderD")), key=node_number)
++    cards = sorted((node for node in nodes if os.path.basename(node).startswith("card")), key=node_number)
++    primary = primary_card(cards, sysfs, environ)
++    if primary:
++        primary_render = render_node_of(primary, sysfs)
++        if primary_render in render_nodes:
++            return primary_render
++    if render_nodes:
++        return render_nodes[0]
++    if primary:
++        return primary
++    return cards[0] if cards else None
++
++
++def compositor_nodes():
++    """The DRM nodes the running Hyprland holds open, or None outside a
++    Hyprland session. Inside one, an empty list means Hyprland hasn't written
++    its lock or opened its device yet: too early to tell, not a reason to
++    guess another device."""
++    runtime = os.environ.get("XDG_RUNTIME_DIR")
++    signature = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
++    if not runtime or not signature:
++        return None
++
++    try:
++        with open(f"{runtime}/hypr/{signature}/hyprland.lock") as lock:
++            pid = int(lock.readline())
++    except (OSError, ValueError):
++        return []
++
++    nodes = set()
++    try:
++        fds = os.listdir(f"/proc/{pid}/fd")
++    except OSError:
++        return []
++    for fd in fds:
++        try:
++            target = os.readlink(f"/proc/{pid}/fd/{fd}")
++        except OSError:
++            continue
++        if target.startswith("/dev/dri/"):
++            nodes.add(target)
++    return list(nodes)
++
++
++def gl_renderer(node):
++    egl = ctypes.CDLL("libEGL.so.1")
++    gbm = ctypes.CDLL("libgbm.so.1")
++    gles = ctypes.CDLL("libGLESv2.so.2")
++
++    gbm.gbm_create_device.restype = ctypes.c_void_p
++    gbm.gbm_create_device.argtypes = [ctypes.c_int]
++    gbm.gbm_device_destroy.argtypes = [ctypes.c_void_p]
++    egl.eglGetPlatformDisplay.restype = ctypes.c_void_p
++    egl.eglGetPlatformDisplay.argtypes = [ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p]
++    egl.eglInitialize.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
++    egl.eglBindAPI.argtypes = [ctypes.c_uint]
++    egl.eglCreateContext.restype = ctypes.c_void_p
++    egl.eglCreateContext.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
++    egl.eglMakeCurrent.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
++    egl.eglDestroyContext.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
++    egl.eglTerminate.argtypes = [ctypes.c_void_p]
++    gles.glGetString.restype = ctypes.c_char_p
++    gles.glGetString.argtypes = [ctypes.c_uint]
++
++    fd = os.open(node, os.O_RDWR | os.O_CLOEXEC)
++    # Mesa writes "failed to open /dev/dri/renderD128" and the like straight
++    # to stderr while it hunts for a GPU, which is the normal course on a
++    # machine without one. Only the answer matters here.
++    saved_stderr = os.dup(2)
++    devnull = os.open(os.devnull, os.O_WRONLY)
++    os.dup2(devnull, 2)
++    os.close(devnull)
++    device = display = context = None
++    try:
++        device = gbm.gbm_create_device(fd)
++        if not device:
++            return None
++        display = egl.eglGetPlatformDisplay(EGL_PLATFORM_GBM_KHR, device, None)
++        if not display or not egl.eglInitialize(display, None, None):
++            return None
++        if not egl.eglBindAPI(EGL_OPENGL_ES_API):
++            return None
++        # Surfaceless and configless, as Hyprland's own context is.
++        attributes = (ctypes.c_int * 3)(EGL_CONTEXT_MAJOR_VERSION, 2, EGL_NONE)
++        context = egl.eglCreateContext(display, None, None, attributes)
++        if not context or not egl.eglMakeCurrent(display, None, None, context):
++            return None
++        renderer = gles.glGetString(GL_RENDERER)
++        return renderer.decode(errors="replace") if renderer else None
++    finally:
++        if display:
++            egl.eglMakeCurrent(display, None, None, None)
++            if context:
++                egl.eglDestroyContext(display, context)
++            egl.eglTerminate(display)
++        if device:
++            gbm.gbm_device_destroy(device)
++        os.close(fd)
++        os.dup2(saved_stderr, 2)
++        os.close(saved_stderr)
++
++
++def main(argv):
++    if argv not in ([], ["--print"]):
++        print("Usage: omarchy-hw-software-rendering [--print]", file=sys.stderr)
++        return 2
++
++    nodes = compositor_nodes()
++    if nodes is None:
++        nodes = glob.glob("/dev/dri/*")
++    node = pick_node(nodes)
++    if not node:
++        return 2
++
++    try:
++        renderer = gl_renderer(node)
++    except (OSError, AttributeError):
++        # A missing library or entry point: no Mesa to ask.
++        renderer = None
++    if not renderer:
++        return 2
++
++    if argv:
++        print(renderer)
++    return 0 if is_software(renderer) else 1
++
++
++if __name__ == "__main__":
++    sys.exit(main(sys.argv[1:]))
+diff --git a/bin/omarchy-hyprland-animations-off b/bin/omarchy-hyprland-animations-off
+new file mode 100755
+index 0000000..0d0c375
+--- /dev/null
++++ b/bin/omarchy-hyprland-animations-off
+@@ -0,0 +1,14 @@
++#!/bin/bash
++
++# omarchy:summary=Check whether Hyprland's animations are off, by the toggle or because the session renders on the CPU
++# omarchy:hidden=true
++
++# A session that renders on the CPU turns them off by itself
++# (default/hypr/software-rendering.lua) until Appearance turns them back on,
++# unless the user's own looknfeel.lua already did, so ask Hyprland there.
++omarchy-hyprland-toggle-enabled no-animations ||
++  {
++    [[ -e $XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/omarchy-software-rendering ]] &&
++      ! omarchy-toggle-enabled animations-without-gpu &&
++      [[ $(hyprctl -j getoption animations:enabled 2>/dev/null | jq -r '.bool' 2>/dev/null) != "true" ]]
++  }
+diff --git a/bin/omarchy-hyprland-software-rendering b/bin/omarchy-hyprland-software-rendering
+new file mode 100755
+index 0000000..e46b4dc
+--- /dev/null
++++ b/bin/omarchy-hyprland-software-rendering
+@@ -0,0 +1,83 @@
++#!/bin/bash
++
++# omarchy:summary=Turn off animations, blur and shadows for a Hyprland session that renders on the CPU
++# omarchy:hidden=true
++
++# Hyprland draws every frame on the CPU when Mesa has no driver for the GPU
++# (llvmpipe or softpipe), and animations then stutter and cost real CPU time.
++# Its renderer is only known once the compositor is up, after the config first
++# loaded, so this runs at start: it marks the session and reloads, and
++# default/hypr/software-rendering.lua then applies lighter defaults. They load
++# before ~/.config/hypr, so a user who turns animations on there keeps them,
++# and turning animations on in Appearance lifts them for good. The mark lives
++# in the instance's runtime directory, so every new session looks again.
++
++if [[ -z ${XDG_RUNTIME_DIR:-} || -z ${HYPRLAND_INSTANCE_SIGNATURE:-} ]]; then
++  exit 0
++fi
++
++marker="$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/omarchy-software-rendering"
++if [[ -e $marker ]]; then
++  exit 0
++fi
++
++# Hyprland starts this before it has written its lock file or settled on its
++# DRM device, so the probe can't tell yet at first. Keep asking for up to 10s.
++# Mesa's complaints about devices it can't open are expected on exactly these
++# machines, so they stay out of the journal.
++for (( attempt = 1; attempt <= 20; attempt++ )); do
++  renderer=$(omarchy-hw-software-rendering --print 2>/dev/null)
++  status=$?
++  if (( status != 2 )); then
++    break
++  fi
++  sleep 0.5
++done
++
++if (( status == 0 )); then
++  # The renderer's name in the marker is only there for debugging.
++  printf '%s\n' "$renderer" >"$marker"
++
++  if omarchy-toggle-enabled animations-without-gpu; then
++    logger -t omarchy "Hyprland renders on the CPU ($renderer); animations stay on, as Appearance turned them back on."
++  else
++    hyprctl reload >/dev/null
++
++    # Whatever is still on after the reload is what ~/.config/hypr turned back on.
++    kept=()
++    unread=0
++    for option in animations:enabled=animations decoration:blur:enabled=blur decoration:shadow:enabled=shadows; do
++      case $(hyprctl -j getoption "${option%=*}" 2>/dev/null | jq -r '.bool' 2>/dev/null) in
++        false) ;;
++        true) kept+=("${option#*=}") ;;
++        *) unread=1 ;;
++      esac
++    done
++
++    if (( unread )); then
++      logger -t omarchy -p user.debug "Hyprland renders on the CPU ($renderer), but its animations, blur or shadows setting couldn't be read after the reload."
++    elif (( ${#kept[@]} == 0 )); then
++      logger -t omarchy "Hyprland renders on the CPU ($renderer), so animations, blur and shadows are off for this session."
++      # The notice shows once per machine, and not where animations were
++      # already off by choice (a VM install turns them off); the journal line
++      # above repeats at every login. The shell serves notifications and comes
++      # up slowly on the CPU, so wait for it. Not omarchy-action, as it's a
++      # notice, not a confirmation: Do Not Disturb holds it.
++      noticed="$HOME/.local/state/omarchy/software-rendering-noticed"
++      if [[ ! -e $noticed ]] && ! omarchy-hyprland-toggle-enabled no-animations; then
++        if omarchy-notification-wait 15; then
++          omarchy-notification-send --app-name "Software Rendering" -g 󰘚 -u normal -t 30000 "$(omarchy-i18n animations.softwareRendering)" "$(omarchy-i18n animations.softwareRenderingBody)"
++          mkdir -p "${noticed%/*}"
++          touch "$noticed"
++        else
++          logger -t omarchy -p user.debug "No notification server after 15s, so the software-rendering notice went unshown."
++        fi
++      fi
++    else
++      kept_list=${kept[*]}
++      logger -t omarchy "Hyprland renders on the CPU ($renderer); keeping the ${kept_list// / and } ~/.config/hypr turns on."
++    fi
++  fi
++elif (( status == 2 )); then
++  logger -t omarchy -p user.debug "Couldn't read Hyprland's GL renderer after $(( attempt - 1 )) tries, so its animations stay as configured."
++fi
+diff --git a/bin/omarchy-toggle-animations b/bin/omarchy-toggle-animations
+index 8aed1e8..75fa3b5 100755
+--- a/bin/omarchy-toggle-animations
++++ b/bin/omarchy-toggle-animations
+@@ -4,18 +4,39 @@
+ # omarchy:args=[toggle|on|off]
+ # omarchy:examples=omarchy toggle animations | omarchy toggle animations off | omarchy toggle animations on
+ 
+-# The flag records animations being off, so on and off swap on the way through.
+ case ${1:-toggle} in
+-toggle) omarchy-hyprland-toggle no-animations toggle ;;
+-on) omarchy-hyprland-toggle no-animations off ;;
+-off) omarchy-hyprland-toggle no-animations on ;;
++toggle)
++  if omarchy-hyprland-animations-off; then
++    animations=on
++  else
++    animations=off
++  fi
++  ;;
++on | off) animations=$1 ;;
+ *)
+   echo "Usage: omarchy-toggle-animations [toggle|on|off]" >&2
+   exit 1
+   ;;
+ esac
+ 
+-if omarchy-hyprland-toggle-enabled no-animations; then
++# A session that renders on the CPU turns animations off by itself
++# (default/hypr/software-rendering.lua). Turning them on there is remembered for
++# later sessions too, and has to be in place before the toggle reloads Hyprland.
++without_gpu="$HOME/.local/state/omarchy/toggles/animations-without-gpu"
++
++# The flag records animations being off, so on and off swap on the way through.
++if [[ $animations == "on" ]]; then
++  if [[ -e $XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/omarchy-software-rendering ]]; then
++    mkdir -p "${without_gpu%/*}"
++    touch "$without_gpu"
++  fi
++  omarchy-hyprland-toggle no-animations off
++else
++  rm -f "$without_gpu"
++  omarchy-hyprland-toggle no-animations on
++fi
++
++if omarchy-hyprland-animations-off; then
+   omarchy-notification-send -g 󰗘 "$(omarchy-i18n animations.disabled)"
+ else
+   omarchy-notification-send -g 󰗘 "$(omarchy-i18n animations.enabled)"
+diff --git a/default/hypr/autostart.lua b/default/hypr/autostart.lua
+index d1529d7..175c8c0 100644
+--- a/default/hypr/autostart.lua
++++ b/default/hypr/autostart.lua
+@@ -14,6 +14,7 @@ hl.on("hyprland.start", function()
+   hl.exec_cmd("omarchy-launch-shell")
+   hl.exec_cmd("omarchy-provision-first-run")
+   hl.exec_cmd("omarchy-powerprofiles-init")
++  hl.exec_cmd("omarchy-hyprland-software-rendering")
+   hl.exec_cmd(o.launch("omarchy-hyprland-monitor-watch"))
+   hl.exec_cmd(o.launch("udiskie --automount --no-notify --no-tray"))
+ 
+diff --git a/default/hypr/glass.lua b/default/hypr/glass.lua
+index eb5cb0d..7746e34 100644
+--- a/default/hypr/glass.lua
++++ b/default/hypr/glass.lua
+@@ -1,6 +1,13 @@
+ -- Frosted glass from the glassy Starship (#14726), shared by Glassy windows and
+ -- the Glassy bar: whatever is behind a see-through surface is blurred.
+ return function()
++  -- Blur costs every frame when the session renders on the CPU, so the Glassy
++  -- toggles leave it as it is there: off, unless the user's own looknfeel.lua
++  -- turned it on or Appearance turned animations back on.
++  if o.software_rendering_defaults() then
++    return
++  end
++
+   hl.config({
+     decoration = {
+       blur = {
+diff --git a/default/hypr/helpers.lua b/default/hypr/helpers.lua
+index b7d4f70..1972d48 100644
+--- a/default/hypr/helpers.lua
++++ b/default/hypr/helpers.lua
+@@ -271,6 +271,21 @@ function o.notify(message)
+   return "omarchy-notification-send -u low " .. shell_quote(message)
+ end
+ 
++-- Whether this session gets default/hypr/software-rendering.lua's lighter look:
++-- it renders on the CPU (llvmpipe or softpipe), as
++-- omarchy-hyprland-software-rendering marks it once Hyprland is up, and the user
++-- hasn't turned animations back on there with omarchy-toggle-animations.
++function o.software_rendering_defaults()
++  local runtime = os.getenv("XDG_RUNTIME_DIR")
++  local signature = os.getenv("HYPRLAND_INSTANCE_SIGNATURE")
++  if not runtime or runtime == "" or not signature or signature == "" then
++    return false
++  end
++
++  return file_exists(runtime .. "/hypr/" .. signature .. "/omarchy-software-rendering")
++    and not file_exists(paths.home .. "/.local/state/omarchy/toggles/animations-without-gpu")
++end
++
+ -- What makes apps float on their own account, so a floating workspace can
+ -- leave their floating to them: the class and title patterns of rules that
+ -- float them, the tags rules float, and the patterns of rules that tag them.
+diff --git a/default/hypr/omarchy.lua b/default/hypr/omarchy.lua
+index 208e489..5c18efb 100644
+--- a/default/hypr/omarchy.lua
++++ b/default/hypr/omarchy.lua
+@@ -26,3 +26,6 @@ require("default.hypr.dictation-backend")
+ 
+ -- Current theme overrides.
+ require_optional.module("omarchy.current.theme.hyprland")
++
++-- Lighter defaults for a session that renders on the CPU, over the theme's.
++require("default.hypr.software-rendering")
+diff --git a/default/hypr/software-rendering.lua b/default/hypr/software-rendering.lua
+new file mode 100644
+index 0000000..7d53d57
+--- /dev/null
++++ b/default/hypr/software-rendering.lua
+@@ -0,0 +1,13 @@
++-- A session that renders on the CPU (llvmpipe or softpipe) gets the same
++-- lighter look as Appearance > Animations Off: no animations, blur or shadows.
++-- omarchy-hyprland-software-rendering marks the session once Hyprland is up
++-- and has picked its renderer, then reloads. This loads after the theme and
++-- before ~/.config/hypr, so the user's own looknfeel.lua still has the last
++-- word. Turning animations on in Appearance (omarchy-toggle-animations) lifts
++-- all of it, and keeps doing so in later sessions. The Glassy toggles load after
++-- that and check o.software_rendering_defaults() themselves
++-- (default/hypr/glass.lua).
++
++if o.software_rendering_defaults() then
++  require("default.hypr.toggles.no-animations")
++end
+diff --git a/default/i18n/en/cli.json b/default/i18n/en/cli.json
+index 51bc05e..09cc4b7 100644
+--- a/default/i18n/en/cli.json
++++ b/default/i18n/en/cli.json
+@@ -39,6 +39,8 @@
+   "agents.switchedBody": "New %1 sessions now use %2 (%3%).\nRunning sessions stay on %4.",
+   "animations.disabled": "Animations disabled",
+   "animations.enabled": "Animations enabled",
++  "animations.softwareRendering": "Animations off without a GPU",
++  "animations.softwareRenderingBody": "No GPU in use, so animations, blur and shadows are off. Appearance > Animations On brings them back.",
+   "audio.micMuted": "Microphone muted",
+   "audio.micOn": "Microphone on",
+   "audio.noDevices": "No audio devices found",
+diff --git a/default/omarchy/omarchy-menu.jsonc b/default/omarchy/omarchy-menu.jsonc
+index 98a7e1f..9b198e9 100644
+--- a/default/omarchy/omarchy-menu.jsonc
++++ b/default/omarchy/omarchy-menu.jsonc
+@@ -120,8 +120,8 @@
+   "appearance.workspace-layout.dwindle": {"icon":"󱓻","label":"Tiling","checked":"[[ $(omarchy-hyprland-workspace-layout-default) == \"dwindle\" ]]","action":"omarchy-hyprland-workspace-layout-default dwindle"},
+   "appearance.workspace-layout.scrolling": {"icon":"󰝥","label":"Scrolling","checked":"[[ $(omarchy-hyprland-workspace-layout-default) == \"scrolling\" ]]","action":"omarchy-hyprland-workspace-layout-default scrolling"},
+   "appearance.workspace-layout.floating": {"icon":"󰔶","label":"Floating","checked":"[[ $(omarchy-hyprland-workspace-layout-default) == \"floating\" ]]","action":"omarchy-hyprland-workspace-layout-default floating"},
+-  "appearance.animations-on": {"icon":"󰗘","label":"Animations On","when":"omarchy-hyprland-toggle-enabled no-animations","action":"omarchy-toggle-animations"},
+-  "appearance.animations-off": {"icon":"󰗘","label":"Animations Off","when":"! omarchy-hyprland-toggle-enabled no-animations","action":"omarchy-toggle-animations"},
++  "appearance.animations-on": {"icon":"󰗘","label":"Animations On","when":"omarchy-hyprland-animations-off","action":"omarchy-toggle-animations"},
++  "appearance.animations-off": {"icon":"󰗘","label":"Animations Off","when":"! omarchy-hyprland-animations-off","action":"omarchy-toggle-animations"},
+   "appearance.unlock": {"icon":"󰟵","label":"Unlock","aliases":["unlock"],"action":"unlock=$(omarchy-plymouth-switcher); if [[ $unlock == default ]]; then omarchy-launch-floating-terminal-with-presentation omarchy-plymouth-reset; elif [[ -n $unlock ]]; then omarchy-launch-floating-terminal-with-presentation \"omarchy-plymouth-set-by-theme $(printf %q \"$unlock\")\"; fi"},
+ 
+   // Trigger
+diff --git a/manual/13-toggles-idle-screensaver.md b/manual/13-toggles-idle-screensaver.md
+index ffd4ab6..522f3e6 100644
+--- a/manual/13-toggles-idle-screensaver.md
++++ b/manual/13-toggles-idle-screensaver.md
+@@ -26,6 +26,8 @@ The touchpad, touchscreen, and hybrid GPU switches live under _Trigger > Hardwar
+ 
+ _Appearance_ holds the menu bar and animations, plus a few things that aren't `omarchy toggle` commands but behave the same: battery percentage in the bar, the default workspace layout, and under _Windows_, window gaps (`Super + Shift + Backspace`) and the 1-window square aspect (`Super + Ctrl + Backspace`).
+ 
++When Hyprland has no GPU to draw with and renders on the CPU instead (llvmpipe), as on Macs whose GPU isn't supported yet, in most virtual machines, or when a graphics driver fails to load, Omarchy turns off animations, blur and shadows for that session and tells you so once with a notification. _Appearance > Animations On_ brings them back, and Omarchy remembers that for later sessions too.
++
+ Most of these are just a flag file under `~/.local/state/omarchy/toggles/`. If you want to branch on one in a script, `omarchy-toggle-enabled` gives you an exit code instead of making you go looking:
+ 
+ ```bash
+diff --git a/test/shell.d/hyprland-software-rendering-test.sh b/test/shell.d/hyprland-software-rendering-test.sh
+new file mode 100644
+index 0000000..98a57cd
+--- /dev/null
++++ b/test/shell.d/hyprland-software-rendering-test.sh
+@@ -0,0 +1,306 @@
++#!/bin/bash
++
++set -euo pipefail
++
++source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/base-test.sh"
++
++require_command lua
++require_command jq
++require_command python3
++
++test_tmp=$(mktemp -d)
++trap 'rm -rf "$test_tmp"' EXIT
++
++# The renderer names Hyprland itself counts as software since #16343.
++ROOT="$ROOT" TEST_TMP="$test_tmp" python3 -I - <<'PY' || fail "the detector classifies renderers and DRM nodes as Hyprland does"
++import importlib.machinery
++import importlib.util
++import os
++
++path = os.environ["ROOT"] + "/bin/omarchy-hw-software-rendering"
++loader = importlib.machinery.SourceFileLoader("hw_software_rendering", path)
++spec = importlib.util.spec_from_loader(loader.name, loader)
++detector = importlib.util.module_from_spec(spec)
++loader.exec_module(detector)
++
++for name in ("llvmpipe (LLVM 21.1.0, 128 bits)", "softpipe", "Software Rasterizer", "LLVMPIPE"):
++    assert detector.is_software(name), name
++for name in ("Apple M2 (G14G B1)", "AMD Radeon 780M (radeonsi, gfx1103_r1, LLVM 21.1.0, DRM 3.64)", "Mesa Intel(R) Graphics (LNL)", "virgl (Mesa Intel(R) Graphics (LNL))"):
++    assert not detector.is_software(name), name
++
++# A device's render node is where Hyprland renders; a display-only device
++# leaves only its card node.
++import tempfile
++
++def fake_sysfs(cards):
++    root = tempfile.mkdtemp(dir=os.environ["TEST_TMP"])
++    for card, (boot_vga, render) in cards.items():
++        os.makedirs(f"{root}/{card}/device/drm/{card}")
++        if render:
++            os.makedirs(f"{root}/{card}/device/drm/{render}")
++        if boot_vga is not None:
++            with open(f"{root}/{card}/device/boot_vga", "w") as f:
++                f.write(f"{boot_vga}\n")
++    return root
++
++none = fake_sysfs({})
++pick = lambda nodes, sysfs=none, environ={}: detector.pick_node(["/dev/dri/" + n for n in nodes], sysfs, environ)
++assert pick(["card1", "renderD128"]) == "/dev/dri/renderD128"
++assert pick(["card1", "card0"]) == "/dev/dri/card0"
++assert pick(["card10", "card2"]) == "/dev/dri/card2", "cards sort by number"
++assert pick(["renderD129", "renderD1280"]) == "/dev/dri/renderD129"
++assert pick(["by-path"]) is None
++assert pick([]) is None
++
++# Two GPUs: the one firmware booted on renders, not the lowest-numbered one.
++hybrid = fake_sysfs({"card0": (0, "renderD128"), "card1": (1, "renderD129")})
++nodes = ["card0", "card1", "renderD128", "renderD129"]
++assert pick(nodes, hybrid) == "/dev/dri/renderD129"
++assert pick(nodes, hybrid, {"AQ_DRM_DEVICES": "/dev/dri/card0:/dev/dri/card1"}) == "/dev/dri/renderD128"
++assert pick(nodes, hybrid, {"AQ_DRM_DEVICES": "/dev/dri/missing:/dev/dri/card0"}) == "/dev/dri/renderD128", "a missing AQ_DRM_DEVICES entry is skipped"
++
++# The laptop panel hangs off the GPU firmware didn't boot on: Aquamarine puts
++# the GPU with the built-in panel first.
++os.makedirs(f"{hybrid}/card0-eDP-1")
++with open(f"{hybrid}/card0-eDP-1/status", "w") as f:
++    f.write("connected\n")
++assert pick(nodes, hybrid) == "/dev/dri/renderD128"
++
++# Apple Silicon: a display-only apple-drm card and the GPU's own card, so the
++# sole render node renders; with it unopenable, the display card does.
++apple = fake_sysfs({"card1": (None, "renderD128"), "card2": (None, None)})
++assert pick(["card1", "card2", "renderD128"], apple, {"AQ_DRM_DEVICES": "/dev/dri/card2"}) == "/dev/dri/renderD128"
++assert pick(["card2"], apple, {"AQ_DRM_DEVICES": "/dev/dri/card2"}) == "/dev/dri/card2"
++PY
++pass "the detector classifies renderers and DRM nodes as Hyprland does"
++
++stub_bin="$test_tmp/bin"
++mkdir -p "$stub_bin"
++
++cat >"$stub_bin/omarchy-hw-software-rendering" <<'SH'
++#!/bin/bash
++# FAKE_STATUS lists the exit status of each probe in turn; the last repeats.
++# Mesa's noise about unopenable devices comes along on stderr, as on a Mac.
++printf 'probe\n' >>"$FAKE_LOG"
++read -ra statuses <<<"$FAKE_STATUS"
++calls=$(grep -c '^probe$' "$FAKE_LOG")
++index=$(( calls <= ${#statuses[@]} ? calls - 1 : ${#statuses[@]} - 1 ))
++echo "failed to open /dev/dri/renderD128: Permission denied" >&2
++(( statuses[index] == 2 )) || printf '%s\n' "$FAKE_RENDERER"
++exit "${statuses[index]}"
++SH
++cat >"$stub_bin/sleep" <<'SH'
++#!/bin/bash
++printf 'sleep %s\n' "$*" >>"$FAKE_LOG"
++SH
++cat >"$stub_bin/hyprctl" <<'SH'
++#!/bin/bash
++printf 'hyprctl %s\n' "$*" >>"$FAKE_LOG"
++case $* in
++  "-j getoption animations:enabled") value=$FAKE_ANIMATIONS ;;
++  "-j getoption decoration:blur:enabled") value=${FAKE_BLUR:-false} ;;
++  "-j getoption decoration:shadow:enabled") value=${FAKE_SHADOW:-false} ;;
++  *) exit 0 ;;
++esac
++printf '{"option": "%s", "bool": %s, "set": true }\n' "${3:-}" "$value"
++SH
++cat >"$stub_bin/logger" <<'SH'
++#!/bin/bash
++printf 'logger %s\n' "$*" >>"$FAKE_LOG"
++SH
++cat >"$stub_bin/omarchy-notification-send" <<'SH'
++#!/bin/bash
++printf 'notify %s\n' "$*" >>"$FAKE_LOG"
++SH
++# The notification server answers once the shell has called busctl
++# FAKE_SERVER_AFTER times (0: at once; empty: never).
++cat >"$stub_bin/busctl" <<'SH'
++#!/bin/bash
++printf 'busctl\n' >>"$FAKE_LOG"
++[[ -n ${FAKE_SERVER_AFTER:-} ]] && (( $(grep -c '^busctl$' "$FAKE_LOG") > FAKE_SERVER_AFTER ))
++SH
++cat >"$stub_bin/omarchy-shell" <<'SH'
++#!/bin/bash
++exit 0
++SH
++chmod +x "$stub_bin"/*
++
++signature="test-signature"
++runtime="$test_tmp/run"
++marker="$runtime/hypr/$signature/omarchy-software-rendering"
++log="$test_tmp/log"
++
++run_session_start() {
++  : >"$log"
++  HOME="$test_tmp/home" PATH="$stub_bin:$ROOT/bin:$PATH" OMARCHY_PATH="$ROOT" \
++    XDG_RUNTIME_DIR="$runtime" HYPRLAND_INSTANCE_SIGNATURE="$signature" FAKE_LOG="$log" \
++    FAKE_STATUS="$1" FAKE_RENDERER="${2:-}" FAKE_ANIMATIONS="${3:-false}" FAKE_SERVER_AFTER="${4-0}" \
++    "$ROOT/bin/omarchy-hyprland-software-rendering" 2>"$test_tmp/stderr"
++  [[ ! -s $test_tmp/stderr ]] || fail "Mesa's complaints stay out of the session log" "$(cat "$test_tmp/stderr")"
++}
++
++reset_session() {
++  rm -rf "$runtime" "$test_tmp/home"
++  mkdir -p "$runtime/hypr/$signature"
++}
++
++reset_session
++run_session_start 0 "llvmpipe (LLVM 21.1.0, 128 bits)" false
++[[ $(cat "$marker") == "llvmpipe (LLVM 21.1.0, 128 bits)" ]] || fail "a CPU-rendered session is marked with its renderer"
++grep -Fxq "hyprctl reload" "$log" || fail "marking the session reloads Hyprland" "$(cat "$log")"
++grep -Fq "logger -t omarchy Hyprland renders on the CPU (llvmpipe (LLVM 21.1.0, 128 bits)), so animations" "$log" || fail "the journal says why animations are off" "$(cat "$log")"
++grep -Fq "notify --app-name Software Rendering -g 󰘚 -u normal -t 30000 Animations off without a GPU No GPU in use, so animations, blur and shadows are off." "$log" || fail "a notification says why animations are off" "$(cat "$log")"
++pass "a session that renders on the CPU is marked, reloaded and explained"
++
++run_session_start 0 "llvmpipe (LLVM 21.1.0, 128 bits)" false
++[[ ! -s $log ]] || fail "a marked session is not probed or announced again" "$(cat "$log")"
++pass "a marked session is not probed or announced again"
++
++# The next login is a new session on the same machine: no second notice.
++rm -rf "$runtime"
++mkdir -p "$runtime/hypr/$signature"
++run_session_start 0 "llvmpipe (LLVM 21.1.0, 128 bits)" false
++grep -Fxq "hyprctl reload" "$log" || fail "a new session on the same machine still gets the lighter defaults" "$(cat "$log")"
++if grep -q "^notify" "$log"; then
++  fail "the notice shows once per machine" "$(cat "$log")"
++fi
++pass "the notice shows once per machine"
++
++# A VM install already turned animations off with the toggle: no notice.
++reset_session
++mkdir -p "$test_tmp/home/.local/state/omarchy/toggles/hypr"
++cp "$ROOT/default/hypr/toggles/no-animations.lua" "$test_tmp/home/.local/state/omarchy/toggles/hypr/"
++run_session_start 0 "llvmpipe (LLVM 21.1.0, 128 bits)" false
++if grep -q "^notify" "$log"; then
++  fail "no notice where animations were already off by choice" "$(cat "$log")"
++fi
++pass "no notice where animations were already off by choice"
++
++# Animations turned back on in Appearance: the session is marked, but nothing
++# reloads and nothing is announced.
++reset_session
++mkdir -p "$test_tmp/home/.local/state/omarchy/toggles"
++touch "$test_tmp/home/.local/state/omarchy/toggles/animations-without-gpu"
++run_session_start 0 "llvmpipe (LLVM 21.1.0, 128 bits)" false
++[[ -f $marker ]] || fail "a session with animations turned back on is still marked"
++if grep -q "^hyprctl reload\|^notify" "$log"; then
++  fail "animations turned back on in Appearance are left alone" "$(cat "$log")"
++fi
++pass "animations turned back on in Appearance are left alone"
++
++reset_session
++run_session_start 0 "llvmpipe (LLVM 21.1.0, 128 bits)" true
++[[ -f $marker ]] || fail "a user override still leaves the session marked"
++if grep -q "^notify" "$log"; then
++  fail "no notification claims animations are off when the user turned them on" "$(cat "$log")"
++fi
++grep -Fq "keeping the animations ~/.config/hypr turns on" "$log" || fail "the journal records the user's override" "$(cat "$log")"
++pass "a user who turns animations on is not told they are off"
++
++reset_session
++run_session_start 0 "llvmpipe (LLVM 23.1.4, 128 bits)" garbage
++if grep -q "^notify\|keeping the animations" "$log"; then
++  fail "an unreadable animations setting is neither announced nor logged as an override" "$(cat "$log")"
++fi
++grep -Fq "logger -t omarchy -p user.debug Hyprland renders on the CPU (llvmpipe (LLVM 23.1.4, 128 bits)), but its animations, blur or shadows setting couldn't be read" "$log" ||
++  fail "an unreadable animations setting is logged as such" "$(cat "$log")"
++pass "an unreadable animations setting after the reload is logged, not guessed"
++
++# Blur kept on in looknfeel.lua: no notice claiming it is off, and the journal
++# names exactly what the user kept.
++reset_session
++: >"$log"
++HOME="$test_tmp/home" PATH="$stub_bin:$ROOT/bin:$PATH" OMARCHY_PATH="$ROOT" \
++  XDG_RUNTIME_DIR="$runtime" HYPRLAND_INSTANCE_SIGNATURE="$signature" FAKE_LOG="$log" \
++  FAKE_STATUS=0 FAKE_RENDERER="llvmpipe (LLVM 23.1.4, 128 bits)" FAKE_ANIMATIONS=false FAKE_BLUR=true FAKE_SERVER_AFTER=0 \
++  "$ROOT/bin/omarchy-hyprland-software-rendering" 2>/dev/null
++if grep -q "^notify" "$log"; then
++  fail "no notice claims blur is off when the user kept it on" "$(cat "$log")"
++fi
++grep -Fq "keeping the blur ~/.config/hypr turns on" "$log" || fail "the journal names the setting the user kept" "$(cat "$log")"
++pass "a user who keeps blur on is not told it is off"
++
++# At Hyprland start the probe can't tell yet (no lock file, no DRM device
++# open), so the script keeps asking for a while.
++reset_session
++run_session_start "2 2 0" "llvmpipe (LLVM 23.1.4, 128 bits)" false
++(( $(grep -c '^probe$' "$log") == 3 )) || fail "a probe that can't tell yet is asked again" "$(cat "$log")"
++[[ $(cat "$marker") == "llvmpipe (LLVM 23.1.4, 128 bits)" ]] || fail "a late answer still marks the session" "$(cat "$log")"
++grep -Fxq "hyprctl reload" "$log" || fail "a late answer still reloads Hyprland" "$(cat "$log")"
++pass "a probe that can't tell at start is retried until it can"
++
++for status in 1 2; do
++  reset_session
++  run_session_start "$status" "Apple M2 (G14G B1)"
++  [[ ! -e $marker ]] || fail "a session without a CPU renderer is not marked" "status $status"
++  if grep -q "^hyprctl\|^notify" "$log"; then
++    fail "a session without a CPU renderer is left alone" "$(cat "$log")"
++  fi
++done
++grep -Fq "Couldn't read Hyprland's GL renderer" "$log" || fail "an unreadable renderer is logged" "$(cat "$log")"
++pass "a GPU or unreadable renderer leaves the session alone"
++
++# Replays the order hyprland.lua loads things in: Omarchy's defaults, the
++# software-rendering defaults, then a saved toggle. Prints the final
++# animations, blur and shadow settings.
++run_config() {
++  HOME="$test_tmp/home" XDG_RUNTIME_DIR="$runtime" HYPRLAND_INSTANCE_SIGNATURE="$signature" OMARCHY_PATH="$ROOT" \
++    TOGGLE="${1:-}" lua - <<'LUA'
++package.path = os.getenv("OMARCHY_PATH") .. "/?.lua;" .. package.path
++local values = {}
++local function merge(target, source)
++  for key, value in pairs(source) do
++    if type(value) == "table" and next(value) ~= nil and #value == 0 then
++      target[key] = type(target[key]) == "table" and target[key] or {}
++      merge(target[key], value)
++    else
++      target[key] = value
++    end
++  end
++end
++hl = setmetatable({
++  config = function(config) merge(values, config) end,
++  get_config = function(key)
++    local value = values
++    for part in key:gmatch("[^.]+") do
++      value = type(value) == "table" and value[part] or nil
++    end
++    return value
++  end,
++}, { __index = function() return function() end end })
++
++require("default.hypr.helpers")
++hl.config({ animations = { enabled = true }, decoration = { blur = { enabled = false }, shadow = { enabled = false } } })
++require("default.hypr.software-rendering")
++if os.getenv("TOGGLE") ~= "" then
++  dofile(os.getenv("OMARCHY_PATH") .. "/default/hypr/toggles/" .. os.getenv("TOGGLE") .. ".lua")
++end
++print(string.format("animations=%s blur=%s shadow=%s", tostring(values.animations.enabled),
++  tostring(values.decoration.blur.enabled), tostring(values.decoration.shadow.enabled)))
++LUA
++}
++
++expect_config() {
++  local expected="$1" description="$2" output
++  shift 2
++  output=$(run_config "$@")
++  [[ $output == "$expected" ]] || fail "$description" "$output"
++}
++
++reset_session
++expect_config "animations=true blur=false shadow=false" "a GPU session keeps Omarchy's defaults"
++expect_config "animations=true blur=true shadow=false" "a GPU session keeps the Glassy bar's blur" bar-glassy
++expect_config "animations=true blur=true shadow=false" "a GPU session keeps Glassy windows' blur" window-glassy
++pass "a GPU session is unchanged, Glassy toggles included"
++
++printf 'llvmpipe\n' >"$marker"
++expect_config "animations=false blur=false shadow=false" "a CPU session turns off animations, blur and shadows"
++expect_config "animations=false blur=false shadow=false" "a CPU session turns off the Glassy bar's blur" bar-glassy
++expect_config "animations=false blur=false shadow=false" "a CPU session turns off Glassy windows' blur" window-glassy
++pass "a CPU session turns off animations, blur and shadows, Glassy toggles included"
++
++mkdir -p "$test_tmp/home/.local/state/omarchy/toggles"
++touch "$test_tmp/home/.local/state/omarchy/toggles/animations-without-gpu"
++expect_config "animations=true blur=false shadow=false" "Appearance turns animations back on in a CPU session"
++expect_config "animations=true blur=true shadow=false" "Appearance brings the Glassy bar's blur back in a CPU session" bar-glassy
++pass "turning animations on in Appearance lifts the CPU session's defaults"
+diff --git a/test/shell.d/toggle-test.sh b/test/shell.d/toggle-test.sh
+index eb9ea5c..2448d2f 100644
+--- a/test/shell.d/toggle-test.sh
++++ b/test/shell.d/toggle-test.sh
+@@ -98,6 +98,28 @@ HOME="$test_home" omarchy-toggle-animations
+ [[ -f $animations_flag ]] || fail "toggling animations flips the flag"
+ pass "animations toggle turns the no-animations flag the right way round"
+ 
++# A session that renders on the CPU has animations off without the flag;
++# turning them on there is remembered, and turning them off forgets it.
++cpu_runtime="$TMPDIR/run"
++mkdir -p "$cpu_runtime/hypr/cpu"
++touch "$cpu_runtime/hypr/cpu/omarchy-software-rendering"
++without_gpu="$test_home/.local/state/omarchy/toggles/animations-without-gpu"
++cpu_session() {
++  HOME="$test_home" XDG_RUNTIME_DIR="$cpu_runtime" HYPRLAND_INSTANCE_SIGNATURE=cpu "$@"
++}
++rm -f "$animations_flag"
++cpu_session omarchy-hyprland-animations-off || fail "a CPU session counts animations as off without the flag"
++cpu_session omarchy-toggle-animations
++[[ -f $without_gpu && ! -f $animations_flag ]] || fail "turning animations on in a CPU session is remembered"
++! cpu_session omarchy-hyprland-animations-off || fail "animations turned on in a CPU session count as on"
++cpu_session omarchy-toggle-animations
++[[ ! -f $without_gpu && -f $animations_flag ]] || fail "turning animations off again forgets the choice"
++rm -f "$animations_flag"
++printf '#!/bin/bash\necho %s\n' "'{\"bool\": true}'" >"$stub_bin/hyprctl"
++! cpu_session omarchy-hyprland-animations-off || fail "animations the user's looknfeel.lua kept on in a CPU session count as on"
++printf '#!/bin/bash\nexit 0\n' >"$stub_bin/hyprctl"
++pass "the animations toggle works in a session that renders on the CPU"
++
+ # A VM install starts without animations; other machines keep them.
+ for virt in vm none; do
+   rm -rf "$test_home/.local/state/omarchy/toggles/hypr"
+-- 
+2.55.0
+

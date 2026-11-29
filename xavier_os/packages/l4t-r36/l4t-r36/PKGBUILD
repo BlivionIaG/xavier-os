@@ -1,0 +1,113 @@
+# Maintainer: xavier_os <local>
+#
+# Repack of NVIDIA's L4T R36.5.2 t234 userland debs (apt feed https://repo.download.nvidia.com/jetson/t234, release r36.5) for the Jetson
+# AGX Xavier's E3 boot: the mainline 6.18.63-xavier1-gpu kernel with the out-of-tree R36.5 nvgpu/nvmap/host1x modules needs the R36 UMD,
+# not the R35.6.5 one that `l4t` ships for the stock 5.10 kernel (report 13: four ioctl sizes differ between the two generations).
+# Pure repack, no network at build time (sources are fetched into SRCDEST first, sha256 pinned from the feed's Packages index), no
+# maintainer scripts run. Same conventions as ../../l4t/PKGBUILD.
+#
+# THE TWO USERLANDS COEXIST ON ONE ROOTFS. Everything below installs only under /usr/lib/aarch64-linux-gnu/nvidia/ (the R35 `l4t-*`
+# packages own .../tegra/). Which directory the dynamic loader sees first is decided per boot by `xavier-userland-select`
+# (../xavier-userland-select). NOT shipped on purpose, because the R35 packages own or the Ubuntu glue provides them:
+#   usr/lib/aarch64-linux-gnu/tegra -> nvidia   (symlink in the deb: would replace R35's real tegra/ directory)
+#   usr/lib/aarch64-linux-gnu/libcuda.so, libnvcucompat.so, libnvcudla.so   (symlinks owned by R35 l4t-cuda)
+#   etc/ld.so.conf.d/nvidia-tegra.conf (R35 l4t-core owns it), etc/nv_tegra_release (R35 claims it), usr/sbin/nvphsd,
+#   usr/lib/python3/dist-packages (Debian layout), etc/dpkg, nvidia-l4t-cuda-utils (MPS), nvidia-l4t-gbm (display, E4), the GL/EGL/Vulkan part of 3d-core.
+#
+#   l4t-r36-core      libnvrm_{gpu,mem,host1x,sync,chip,stream,surface}, libnvos, libnvsocsys, libnvsciipc, libnvtegrahv, libnvidia-rmapi-tegra,
+#                     libnvidia-tls, DLA/PVA/nvgov/nvphs libs (everything of the deb's nvidia/ directory except its ld.so.conf)
+#   l4t-r36-cuda      libcuda.so.1(.1) (R36.5.2 libcuda), libnvcucompat, libnvcudla
+#   l4t-r36-3d-core   CUDA subset of nvidia-l4t-3d-core: ptxjitcompiler, nvvm, rtcore, gpucomp (the other 150 MB of GL/EGL/Vulkan is not packaged)
+#   l4t-r36-jetson-cuda-runtime   meta: the three above + xavier-userland-select + the R35 l4t-firmware (the only gv11b blobs NVIDIA ships:
+#                     t194 R35.6.5; the R36.5.2 t234 firmware deb has none, checked)
+#
+# NVIDIA's licence forbids redistributing these binaries: keep the resulting repo private; the sources are never committed.
+
+pkgbase=l4t-r36
+pkgname=(l4t-r36-core l4t-r36-cuda l4t-r36-3d-core l4t-r36-jetson-cuda-runtime)
+pkgver=36.5.2
+_build=20260716114719
+pkgrel=1
+arch=(aarch64)
+url='https://developer.nvidia.com/embedded/jetson-linux'
+license=(LicenseRef-NVIDIA-L4T)
+# bsdtar/zstd/xz (libarchive) are dependencies of pacman itself, so present wherever makepkg runs: no makedepends (a `pacman -S libarchive`
+# against a newer mirror than the builder image breaks the partial-upgrade state, seen on 2026-11-12)
+options=(!strip !debug !lto !emptydirs)
+
+_feed=https://repo.download.nvidia.com/jetson/t234/pool/main/n
+_deb() { echo "$_feed/nvidia-l4t-$1/nvidia-l4t-$1_${pkgver}-${_build}_arm64.deb"; }
+_debs=(core cuda 3d-core)
+
+source=("$(_deb core)" "$(_deb cuda)" "$(_deb 3d-core)")
+noextract=()
+for _n in "${_debs[@]}"; do noextract+=("nvidia-l4t-${_n}_${pkgver}-${_build}_arm64.deb"); done
+sha256sums=('014265f2ccf8b412f85b13ec9198cdac7c152fb4cf69d146dd0ae17303cacfa4'  # core
+            '88ea0b4e4da52ad4c8f7c1a68dd4040871bcdb88ce5e90856182f6bfd84cba5a'  # cuda
+            '78944c0ca8a1f12f5bf890746f3920f7aed6d2e8fa883c996d7e4ebba6901996') # 3d-core
+
+_N=usr/lib/aarch64-linux-gnu/nvidia
+
+prepare() {
+  local n d=$srcdir
+  for n in core cuda; do
+    mkdir -p "$d/x/$n"
+    bsdtar -xOf "$d/nvidia-l4t-${n}_${pkgver}-${_build}_arm64.deb" 'data.tar.*' |
+      bsdtar -xpf - --no-same-owner -C "$d/x/$n"
+  done
+  # 3d-core is 244 MB unpacked, of which only the CUDA JIT/compiler libs + licences are used
+  mkdir -p "$d/x/3d-core"
+  bsdtar -xOf "$d/nvidia-l4t-3d-core_${pkgver}-${_build}_arm64.deb" 'data.tar.*' |
+    bsdtar -xpf - --no-same-owner -C "$d/x/3d-core" \
+      "./$_N/libnvidia-ptxjitcompiler*" "./$_N/libnvidia-nvvm*" "./$_N/libnvidia-rtcore*" "./$_N/libnvidia-gpucomp*" \
+      './usr/share/doc/nvidia-l4t-3d-core/copyright' './usr/share/doc/nvidia-l4t-3d-core/LICENSE.libnvidia-rtcore*'
+}
+
+# NVIDIA's licence texts: the deb's copyright file plus every LICENSE.* / licence agreement next to it
+_license() {
+  local d=$srcdir/x/$1/usr/share/doc/nvidia-l4t-$1 f
+  install -Dm644 "$d/copyright" "$pkgdir/usr/share/licenses/$pkgname/copyright"
+  for f in "$d"/LICENSE.* "$d"/Tegra_Software_License_Agreement*; do
+    [[ -f $f ]] && install -Dm644 "$f" "$pkgdir/usr/share/licenses/$pkgname/${f##*/}"
+  done
+  return 0
+}
+
+package_l4t-r36-core() {
+  pkgdesc='NVIDIA L4T R36.5.2 core libraries (nvrm/nvos/nvsocsys/nvsciipc, rmapi-tegra, DLA/PVA, nvphs): the R36 userland, separate from l4t-core (R35)'
+  depends=(glibc gcc-libs libglvnd expat)   # libEGL.so.1 and libexpat.so.1 are NEEDED by libnvfnet (camera), as for R35 l4t-core; found by namcap
+  local x="$srcdir/x/core" f
+  install -d "$pkgdir/$_N"
+  for f in "$x/$_N"/*; do
+    case ${f##*/} in
+      ld.so.conf) continue ;;          # redundant copy of the ld.so.conf.d entry (the selector owns the ld.so side)
+      *) cp -a "$f" "$pkgdir/$_N/" ;;
+    esac
+  done
+  _license core
+}
+
+package_l4t-r36-cuda() {
+  pkgdesc='NVIDIA L4T R36.5.2 libcuda.so.1 (CUDA driver half for the out-of-tree R36 nvgpu on Tegra194) + libnvcucompat + libnvcudla'
+  depends=(l4t-r36-core l4t-r36-3d-core glibc)
+  local f
+  for f in libcuda.so.1.1 libcuda.so.1 libcuda.so libnvcucompat.so libnvcudla.so; do
+    install -d "$pkgdir/$_N"
+    cp -a "$srcdir/x/cuda/$_N/$f" "$pkgdir/$_N/"
+  done
+  _license cuda
+}
+
+package_l4t-r36-3d-core() {
+  pkgdesc='NVIDIA L4T R36.5.2 3d-core, CUDA subset: ptxjitcompiler, nvvm, rtcore, gpucomp (no GL/EGL/Vulkan)'
+  depends=(l4t-r36-core l4t-firmware glibc gcc-libs)
+  install -d "$pkgdir/$_N"
+  cp -a "$srcdir/x/3d-core/$_N"/libnvidia-* "$pkgdir/$_N/"
+  _license 3d-core
+}
+
+package_l4t-r36-jetson-cuda-runtime() {
+  pkgdesc='Meta: everything needed to run CUDA on the R36.5.2 userland (E3, kernel *-gpu): the R36 libs, the per-boot selector and the gv11b firmware'
+  license=(Apache-2.0)   # the meta package carries no NVIDIA file (namcap: a LicenseRef-* licence needs a licence file under /usr/share/licenses)
+  depends=(l4t-r36-core l4t-r36-cuda l4t-r36-3d-core xavier-userland-select l4t-firmware)
+}

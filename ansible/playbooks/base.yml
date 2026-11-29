@@ -1,0 +1,11 @@
+---
+# base.yml — install baseline admin tooling (smartctl, nvme-cli, build deps).
+# Safe to re-run. Usage: ansible-playbook playbooks/base.yml
+
+- name: Jetson AGX Xavier — baseline tooling
+  hosts: xavier
+  become: true
+  gather_facts: false
+  roles:
+    - role: xavier_base
+      tags: [base]

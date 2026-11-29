@@ -1,0 +1,15 @@
+== apply 0001-drm-nouveau-device-Unlink-and-tear-down-on-ctor-fail.patch
+patching file drivers/gpu/drm/nouveau/nvkm/engine/device/base.c
+Hunk #1 succeeded at 3145 (offset 1 line).
+Hunk #2 succeeded at 3165 (offset 1 line).
+Hunk #3 succeeded at 3405 (offset -6 lines).
+Hunk #4 succeeded at 3449 (offset -6 lines).
+== apply 0002-drm-nouveau-device-Identify-GV11B-Tegra194-chipset-0.patch
+patching file drivers/gpu/drm/nouveau/nvkm/engine/device/base.c
+Hunk #1 succeeded at 2334 (offset 1 line).
+Hunk #2 succeeded at 3266 (offset 1 line).
+Hunk #3 succeeded at 3366 (offset 1 line).
+== apply 0003-drm-nouveau-platform-Match-nvidia-gv11b-Tegra194.patch
+patching file drivers/gpu/drm/nouveau/nouveau_platform.c
+Hunk #1 succeeded at 75 (offset 17 lines).
+Hunk #2 succeeded at 98 (offset 17 lines).

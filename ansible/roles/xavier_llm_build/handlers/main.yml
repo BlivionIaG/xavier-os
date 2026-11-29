@@ -1,0 +1,4 @@
+---
+- name: refresh dynamic linker cache
+  ansible.builtin.command: ldconfig
+  changed_when: true

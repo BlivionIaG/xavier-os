@@ -1,0 +1,16 @@
+[Unit]
+Description=Publish the Xavier R36 GPU CDI spec from live devices
+After=xavier-userland-select.service xavier-gpu-load.service
+ConditionPathExists=/run/xavier/userland
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=20s
+RuntimeDirectory=xavier-docker-cdi
+RuntimeDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/bin/bash /var/lib/xavier-docker-integration/cdi/publish_xavier_cdi.sh /run/xavier-docker-cdi
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes

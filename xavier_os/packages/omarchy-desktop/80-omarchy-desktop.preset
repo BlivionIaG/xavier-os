@@ -1,0 +1,20 @@
+# Services the Omarchy desktop edition expects (upstream's
+# install/config/enable-services.sh), minus what this hardware lacks.
+# Applied by `systemctl preset-all` in the image builder: pacman never runs
+# presets on install.
+enable NetworkManager.service
+enable systemd-resolved.service
+enable docker.socket
+enable sshd.service
+enable ufw.service
+enable systemd-timesyncd.service
+enable sddm.service
+enable avahi-daemon.service
+enable cups.service
+enable linux-modules-cleanup.service
+# systemd-oomd reads PSI (/proc/pressure): the kernel must have CONFIG_PSI=y.
+# Without it the unit fails at start and the session loses its OOM safety net.
+enable systemd-oomd.service
+# Not enabled, on purpose: power-profiles-daemon (a Jetson has no ACPI platform
+# profile; power modes are nvpmodel's, see omarchy-jetson-platform) and bluetooth
+# (the module is optional on this board; enable it when a radio is fitted).

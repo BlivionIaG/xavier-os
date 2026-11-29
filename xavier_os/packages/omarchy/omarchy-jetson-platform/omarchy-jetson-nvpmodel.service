@@ -1,0 +1,15 @@
+[Unit]
+Description=Apply the configured NVIDIA power mode (nvpmodel)
+Documentation=file:///etc/omarchy-jetson/power.conf
+ConditionVirtualization=!container
+ConditionArchitecture=arm64
+ConditionPathExists=/etc/omarchy-jetson/power.conf
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/omarchy-jetson-power apply nvpmodel
+
+# Not enabled by the package, and a no-op while NVPMODEL_MODE is empty.
+[Install]
+WantedBy=multi-user.target

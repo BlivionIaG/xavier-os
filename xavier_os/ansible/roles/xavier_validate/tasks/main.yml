@@ -1,0 +1,32 @@
+---
+- name: Validator directory on the target
+  ansible.builtin.copy:
+    src: "{{ xavier_os_dir }}/validate/"
+    dest: "{{ xavier_lib_dir }}/validate/"
+    owner: root
+    group: root
+    directory_mode: "0755"
+    mode: preserve
+
+- name: Result directory
+  ansible.builtin.file:
+    path: "{{ xavier_validate_json_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Run xavier-validate (read only; JSON kept for comparison between runs)
+  ansible.builtin.command: >-
+    {{ xavier_lib_dir }}/validate/xavier-validate --profile {{ xavier_validate_profile }}
+    --json {{ xavier_validate_json_dir }}/last.json {{ xavier_validate_args | join(' ') }}
+  register: xavier_validate_run
+  changed_when: false
+  failed_when: xavier_validate_run.rc == 2 or (xavier_validate_run.rc == 1 and xavier_validate_fail_on_fail)
+  check_mode: false
+  when: not xavier_in_container and not ansible_check_mode
+
+- name: Validation summary (last lines)
+  ansible.builtin.debug:
+    msg: "{{ xavier_validate_run.stdout_lines[-10:] }}"
+  when: xavier_validate_run is defined and xavier_validate_run is not skipped

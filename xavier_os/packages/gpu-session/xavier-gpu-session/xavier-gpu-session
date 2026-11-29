@@ -1,0 +1,52 @@
+#!/bin/bash
+# xavier-gpu-session <session command...>
+#
+# Runs the Omarchy session command (whatever the stock SDDM entry runs, e.g. `uwsm start -e -D Hyprland hyprland.desktop`) with the
+# GPU-compositing environment, as an OPT-IN alternative to the software-rendered default session. It never edits anything that the
+# default session reads. It degrades to the unmodified environment (= today's llvmpipe session) when anything is off:
+#
+#   /etc/xavier-gpu/disable or ~/.local/state/xavier-gpu/disable exists    -> software session (kill switch)
+#   CmaFree < 256 MiB (ADR 0013)                                           -> software session
+#   libaquamarine.so.15 of the package / the private NVIDIA tree missing   -> software session
+#   the previous 2 GPU sessions ended within 45 s of starting (crash loop) -> software session until
+#                                                                             ~/.local/state/xavier-gpu/failcount is removed
+#
+# The fallback runs the same command, so the user lands on the working desktop, not on a black screen.
+set -u
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=env.sh
+. "$here/env.sh"
+
+state=${XDG_STATE_HOME:-$HOME/.local/state}/xavier-gpu
+mkdir -p "$state"
+log() { printf '%s xavier-gpu-session: %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$state/session.log" >&2; }
+
+(($# > 0)) || { echo "usage: xavier-gpu-session <session command...>" >&2; exit 2; }
+
+reason=
+[[ -e /etc/xavier-gpu/disable || -e $state/disable ]] && reason="kill switch file present"
+if [[ -z $reason ]] && ! gpuc_cma_ok; then reason="CmaFree $(gpuc_cma_free_mib) MiB below $GPUC_CMA_MIN_MIB MiB"; fi
+if [[ -z $reason ]] && [[ ! -f $GPUC_PREFIX/lib/libaquamarine.so.15 ]]; then reason="$GPUC_PREFIX/lib/libaquamarine.so.15 missing (aquamarine-xavier-gpu not installed)"; fi
+if [[ -z $reason ]] && ! gpuc_nv_present; then reason="private NVIDIA tree or vendor JSON missing (session/setup-private-dirs.sh)"; fi
+if [[ -z $reason ]] && [[ -f $state/failcount ]] && (($(cat "$state/failcount") >= 2)); then reason="the last 2 GPU sessions ended within 45 s (rm $state/failcount to retry)"; fi
+
+if [[ -n $reason ]]; then
+  log "software fallback: $reason"
+  exec "$@"
+fi
+
+gpuc_env_session
+log "GPU session: AQ_SCANOUT_COPY=$AQ_SCANOUT_COPY AQ_DRM_DEVICES=$AQ_DRM_DEVICES CmaFree=$(gpuc_cma_free_mib) MiB: $*"
+start=$(date +%s)
+"$@"
+rc=$?
+dur=$(($(date +%s) - start))
+if ((dur < 45)); then
+  n=$(($(cat "$state/failcount" 2>/dev/null || echo 0) + 1))
+  echo "$n" >"$state/failcount"
+  log "GPU session ended after ${dur}s (rc $rc): early exit $n of 2 before the automatic software fallback"
+else
+  rm -f "$state/failcount"
+  log "GPU session ended after ${dur}s (rc $rc)"
+fi
+exit "$rc"

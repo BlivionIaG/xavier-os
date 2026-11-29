@@ -1,0 +1,14 @@
+---
+# llm.yml — install Docker + nvidia runtime + pull llama.cpp container.
+# Use this when the BSP is already tuned and you just want to re-deploy
+# the LLM stack.
+
+- name: Jetson AGX Xavier — LLM stack install
+  hosts: xavier
+  become: true
+  gather_facts: true
+  roles:
+    - role: xavier_docker
+      tags: [docker]
+    - role: xavier_llm
+      tags: [llm]

@@ -1,0 +1,18 @@
+ONNX Runtime 1.22.0: build the Python bindings with pybind11 3.1.0 (CPython 3.14)
+
+Why: cmake/deps.txt pins pybind11 2.13.6, which supports CPython up to 3.13. This board runs Python 3.14.9,
+so the extension module cannot be built against the pin. pybind11 3.x adds CPython 3.14 support; the archive
+below is the official v3.1.0 tag zip, sha1 cd34a5c8ca14b96fe3953bb5b5f1b9afaf1d0e23 (shasum -a 1, fetched
+2026-11-24). Only the bindings are built against the newer header-only library; the C++ core is unchanged.
+
+Apply in an onnxruntime-1.22.0 tree (from its root):
+
+    patch -p1 < 0002-pybind11-3.patch
+
+Re-run the configure step (build.py --update) afterwards; FetchContent then downloads pybind11 v3.1.0.
+
+--- a/cmake/deps.txt
++++ b/cmake/deps.txt
+@@ -50 +50 @@
+-pybind11;https://github.com/pybind/pybind11/archive/refs/tags/v2.13.6.zip;f780292da9db273c8ef06ccf5fd4b623624143e9
++pybind11;https://github.com/pybind/pybind11/archive/refs/tags/v3.1.0.zip;cd34a5c8ca14b96fe3953bb5b5f1b9afaf1d0e23

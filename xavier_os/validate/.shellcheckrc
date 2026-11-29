@@ -1,0 +1,5 @@
+# shellcheck configuration for xavier_os/validate (picked up from the script's directory upwards)
+# SC2015: `[[ test ]] && ok ... || bad ...` is the check idiom; ok never fails, so A && B || C is an if/else here.
+# SC1090/SC1091: checks.d and lib.sh are sourced from computed paths.
+disable=SC2015,SC1090,SC1091
+shell=bash

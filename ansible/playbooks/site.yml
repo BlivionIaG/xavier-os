@@ -1,0 +1,21 @@
+---
+# site.yml — apply the entire LLM stack to the Jetson.
+# Re-run with --check to dry-run; --tags to scope.
+
+- name: Jetson AGX Xavier — full LLM stack
+  hosts: xavier
+  become: true
+  gather_facts: true
+  roles:
+    - role: xavier_base
+      tags: [base]
+    - role: xavier_power
+      tags: [power]
+    - role: xavier_memory
+      tags: [memory]
+    - role: xavier_docker
+      tags: [docker]
+    - role: xavier_llm
+      tags: [llm]
+    - role: xavier_cuda
+      tags: [cuda]

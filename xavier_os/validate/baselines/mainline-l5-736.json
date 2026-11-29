@@ -1,0 +1,18 @@
+{
+  "_comment": "Entry arch-mainline-L5 (7.3.6 64 KiB / GDS): gpu-profile kernel 7.3.6-xavier4k-gpu (since report 51 after 7.3.6-xavier1-gpu was promoted to arch-mainline-L4) with the out-of-tree host1x/tegra-drm/nvgpu/nvmap/nvdla/nv-p2p stack: HDMI desktop (Hyprland) AND CUDA/TRT/DeepStream/GDS on one kernel. Cmdline matches arch-mainline-L4. nvfancontrol.service is skipped by ConditionKernelVersion on *xavier* kernels; pwm-fan cooling device drives the fan (PWR-05).",
+  "kernel.release": "7.3.6-xavier4k-gpu",
+  "kernel.taint_allowed_mask": 4096,
+  "kernel.cmdline_expect": "root=PARTUUID=@{boot.app_partuuid} rw rootwait rootfstype=ext4 console=tty0 console=ttyTCU0,115200n8 net.ifnames=0 efi=noruntime loglevel=7 firmware_class.path=/usr/lib/firmware cma=512M modprobe.blacklist=host1x,host1x_fence,host1x_nvhost,nvmap,nvgpu,nvhwpm,nvidia,tegra_dce,tsecriscv,tegra_drm video=HDMI-A-1:e",
+  "kernel.cmdline_forbid": "video=efifb:off",
+  "kernel.modules_dirs": "5.10.216-tegra 6.18.63-xavier1 6.18.63-xavier3-gpu 7.3.6-xavier1-gpu 7.3.6-xavier4k-gpu",
+  "dt.model": "NVIDIA Jetson AGX Xavier Developer Kit",
+  "boot.root_partuuid": "@{boot.app_partuuid}",
+  "boot.root_dev": "nvme0n1p1",
+  "net.addr_assign_type": "0",
+  "emc.rate_hz": "1331200000",
+  "emc.pin_mhz": 1331,
+  "cpu.online": "0-7",
+  "services.extra": "xavier-emc-pin.service xavier-gpu-load.service",
+  "services.failed_allowed": "nvpmodel.service",
+  "display.modeset_classes": "1920x1080@60 3840x2160@30 3840x2160@60 1280x720@60"
+}

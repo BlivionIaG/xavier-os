@@ -1,0 +1,28 @@
+---
+# Site data of the one board this repository configures. Role defaults hold the generic values; only facts of THIS board live here, and they
+# come from the environment (or ~/.config/xavier-os/config exported by the caller), never from this file. A playbook that needs one of
+# them while it is unset stops with a message naming the variable:
+#   XOS_USER             login account on the board                             REQUIRED
+#   XOS_BOARD_MAC        the board's own MAC (UEFI /chosen/nvidia,ether-mac)   REQUIRED by the network role
+#   XOS_TARGET_PARTUUID  PARTUUID of the NVMe APP partition                     REQUIRED by the boot role
+#   XOS_HOSTNAME         host name to set (default: xavier)
+# No secrets: public keys are not secrets but are supplied at run time (-e @local.yml, never committed): xavier_authorized_keys.
+
+xavier_hostname: "{{ lookup('ansible.builtin.env', 'XOS_HOSTNAME') | default('xavier', true) }}"
+xavier_user: "{{ lookup('ansible.builtin.env', 'XOS_USER') | default(undef(hint='set XOS_USER (login account on the board) in the environment or ~/.config/xavier-os/config'), true) }}"
+xavier_eth_mac: "{{ lookup('ansible.builtin.env', 'XOS_BOARD_MAC') | default(undef(hint='set XOS_BOARD_MAC (the own MAC of the board) in the environment or ~/.config/xavier-os/config'), true) }}"
+xavier_root_partuuid: "{{ lookup('ansible.builtin.env', 'XOS_TARGET_PARTUUID') | default(undef(hint='set XOS_TARGET_PARTUUID (PARTUUID of the NVMe APP partition) in the environment or ~/.config/xavier-os/config'), true) }}"
+
+# Mainline boot labels on the NVMe extlinux.conf (apply_extlinux_label.sh targets). The `primary` (stock kernel) label is never managed here.
+xavier_boot_labels:
+  - { target: mainline-l1, partuuid: "{{ xavier_root_partuuid }}" }
+  - { target: mainline-l2, partuuid: "{{ xavier_root_partuuid }}" }
+
+# Where `make kernel-mainline` left its artifacts, as seen from the machine running ansible-playbook (the build host); only used with xavier_boot_kernels.
+xavier_artifacts_dir: "{{ lookup('ansible.builtin.env', 'HOME') }}/xavier-build/mainline/out"
+
+# Controller-side location of xavier_os/ (scripts, validate/, lock/ are shipped from here) and the target-side directory they are copied to.
+xavier_os_dir: "{{ playbook_dir }}/.."
+xavier_lib_dir: /usr/local/libexec/xavier-os
+# true only for the throw-away container test: skips everything that needs a running systemd, a hostname change or board hardware.
+xavier_in_container: false

@@ -1,0 +1,12 @@
+---
+# xavier_validate - ship xavier_os/validate/ (owner: BaseValidation) to the board and run it. The tool is read-only; this role only copies it
+# below xavier_lib_dir and runs it, failing the play when a blocker check FAILs (exit 1). WARN/SKIP never fail the play.
+
+xavier_lib_dir: /usr/local/libexec/xavier-os
+xavier_os_dir: "{{ playbook_dir }}/.."
+xavier_in_container: false
+
+xavier_validate_profile: auto          # primary | mainline-l1 | mainline-l2 | mainline-l3 | rescue | auto
+xavier_validate_args: []               # e.g. ['--no-gpu', '--strict']
+xavier_validate_json_dir: /var/lib/xavier-os/validate
+xavier_validate_fail_on_fail: true

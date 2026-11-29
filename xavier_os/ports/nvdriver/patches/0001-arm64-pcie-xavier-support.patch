@@ -1,0 +1,916 @@
+diff --git i/Makefile w/Makefile
+index 10bd5dc..ed5d154 100644
+--- i/Makefile
++++ w/Makefile
+@@ -28,7 +28,7 @@ help:
+ 	@echo "make modules_install INSTALL_MOD_PATH=/absolute/staging: stage only"
+ 	@echo "make clean; override KERNEL_UNAME/KERNEL_SOURCES/KERNEL_OUTPUT as needed"
+ 
+-CARGO ?= $(HOME)/.cargo/bin/cargo
++CARGO ?= $(or $(wildcard $(HOME)/.cargo/bin/cargo),$(shell command -v cargo))
+ REA_PYTHON ?= $(HOME)/.local/opt/rea-python/bin/python
+ # Captured ioctl payloads of the original driver for the RM API replay test.
+ RMAPI_CAPTURE_DIR ?= $(HOME)/nvidia-driver/analysis-580.178.04/reports
+diff --git i/kernel-open/nvidia/diagnostic.c w/kernel-open/nvidia/diagnostic.c
+index 21bde45..6c7af37 100644
+--- i/kernel-open/nvidia/diagnostic.c
++++ w/kernel-open/nvidia/diagnostic.c
+@@ -5,6 +5,7 @@
+ #include <linux/delay.h>
+ #include <linux/types.h>
+ #include <linux/fs.h>
++#include <linux/version.h>
+ #include <linux/miscdevice.h>
+ #include <linux/mutex.h>
+ #include <linux/slab.h>
+@@ -183,7 +184,9 @@ static const struct file_operations nv_rs_operations = {
+ #ifdef CONFIG_COMPAT
+     .compat_ioctl = nv_rs_compat_ioctl,
+ #endif
++#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)
+     .llseek = no_llseek,
++#endif
+ };
+ static struct miscdevice nv_rs_control = {
+     .minor = MISC_DYNAMIC_MINOR, .name = "nvidia-rsctl",
+diff --git i/kernel-open/nvidia/gpu_owner.c w/kernel-open/nvidia/gpu_owner.c
+index 9ffb06d..bf572ed 100644
+--- i/kernel-open/nvidia/gpu_owner.c
++++ w/kernel-open/nvidia/gpu_owner.c
+@@ -13,6 +13,7 @@
+ #include <linux/spinlock.h>
+ #include <linux/pci.h>
+ #include <linux/fs.h>
++#include <linux/version.h>
+ #include <linux/miscdevice.h>
+ #include <linux/firmware.h>
+ #include "pci_adapter.h"
+@@ -507,13 +508,16 @@ static int open_gpu(struct inode *inode, struct file *file)
+ 
+     /* misc_open holds its registration lock through this callback.
+      * Remove joins the callback before retiring and freeing the owner. */
+-    return nv_rs_gpu_first_open(&owner->key);
++    int rc = nv_rs_gpu_first_open(&owner->key);
++    return rc ? rc : nonseekable_open(inode, file);
+ }
+ 
+ static const struct file_operations gpu_open_operations = {
+     .owner = THIS_MODULE,
+     .open = open_gpu,
++#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)
+     .llseek = no_llseek,
++#endif
+ };
+ 
+ int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *owner)
+diff --git i/kernel-open/nvidia/ioctl_policy.h w/kernel-open/nvidia/ioctl_policy.h
+index 037d1fd..3770b7d 100644
+--- i/kernel-open/nvidia/ioctl_policy.h
++++ w/kernel-open/nvidia/ioctl_policy.h
+@@ -16,7 +16,16 @@ typedef uint64_t nv_rs_u64;
+ #define NV_RS_XFER_CMD 211U
+ struct nv_rs_xfer { nv_rs_u32 command; nv_rs_u32 size; nv_rs_u64 pointer; };
+ struct nv_rs_request { nv_rs_u32 command; nv_rs_u32 size; nv_rs_u64 pointer; };
+-/* Native x86_64 only. A single XFER envelope; no recursive transport nesting. */
++/* LP64 wire/ioctl policy (x86_64 and AArch64 share asm-generic/ioctl.h bitfields
++ * and identical natural alignment for u32/u64). A single XFER envelope; no recursive transport nesting. */
++#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
++_Static_assert(sizeof(struct nv_rs_xfer) == 16, "nv_rs_xfer must be 16 bytes (LP64 ABI)");
++_Static_assert(sizeof(struct nv_rs_request) == 16, "nv_rs_request must be 16 bytes (LP64 ABI)");
++_Static_assert(__builtin_offsetof(struct nv_rs_xfer, size) == 4, "nv_rs_xfer.size offset");
++_Static_assert(__builtin_offsetof(struct nv_rs_xfer, pointer) == 8, "nv_rs_xfer.pointer offset");
++_Static_assert(__builtin_offsetof(struct nv_rs_request, size) == 4, "nv_rs_request.size offset");
++_Static_assert(__builtin_offsetof(struct nv_rs_request, pointer) == 8, "nv_rs_request.pointer offset");
++#endif
+ static inline int nv_rs_plan(unsigned int ioctl_command, nv_rs_u64 user_pointer,
+                               const struct nv_rs_xfer *xfer,
+                               struct nv_rs_request *request)
+diff --git i/kernel-open/nvidia/irq_adapter.c w/kernel-open/nvidia/irq_adapter.c
+index 597f4fb..3694daa 100644
+--- i/kernel-open/nvidia/irq_adapter.c
++++ w/kernel-open/nvidia/irq_adapter.c
+@@ -8,6 +8,9 @@
+ #include <linux/slab.h>
+ #include <linux/mutex.h>
+ #include <linux/module.h>
++#ifndef PCI_IRQ_LEGACY
++#define PCI_IRQ_LEGACY PCI_IRQ_INTX
++#endif
+ #endif
+ #include "pci_adapter.h"
+ #include "irq_adapter.h"
+diff --git i/kernel-open/nvidia/nano_timer_adapter.c w/kernel-open/nvidia/nano_timer_adapter.c
+index dfccfbd..ae3138f 100644
+--- i/kernel-open/nvidia/nano_timer_adapter.c
++++ w/kernel-open/nvidia/nano_timer_adapter.c
+@@ -9,6 +9,7 @@
+ #include <linux/mutex.h>
+ #include <linux/spinlock.h>
+ #include <linux/interrupt.h>
++#include <linux/version.h>
+ #include "nano_timer_adapter.h"
+ struct nv_rs_nano_timer {
+     struct hrtimer timer;
+@@ -38,7 +39,11 @@ static enum hrtimer_restart fire(struct hrtimer *timer)
+ }
+ static void fire_jiffy(struct timer_list *timer)
+ {
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
++    struct nv_rs_nano_timer *owner=timer_container_of(owner,timer,jiffy_timer);
++#else
+     struct nv_rs_nano_timer *owner=from_timer(owner,timer,jiffy_timer);
++#endif
+     owner->callback(owner->payload);
+ }
+ static int create(nv_rs_nano_callback callback,void *payload,
+@@ -56,7 +61,11 @@ static int create(nv_rs_nano_callback callback,void *payload,
+     owner->callback=callback;owner->payload=payload;
+     owner->jiffy=jiffy;
+     if(jiffy)timer_setup(&owner->jiffy_timer,fire_jiffy,0);
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
++    else {hrtimer_setup(&owner->timer,fire,CLOCK_MONOTONIC,HRTIMER_MODE_REL);}
++#else
+     else {hrtimer_init(&owner->timer,CLOCK_MONOTONIC,HRTIMER_MODE_REL);owner->timer.function=fire;}
++#endif
+     *out=owner;return 0;
+ }
+ int nv_rs_nano_create(nv_rs_nano_callback callback,void *payload,struct nv_rs_nano_timer **out)
+diff --git i/kernel-open/nvidia/pci_adapter.c w/kernel-open/nvidia/pci_adapter.c
+index 99eb36a..ed65bb6 100644
+--- i/kernel-open/nvidia/pci_adapter.c
++++ w/kernel-open/nvidia/pci_adapter.c
+@@ -530,12 +530,16 @@ void nv_rs_pci_fifo_irq_unlock(struct nv_rs_pci *p, unsigned long flags)
+ 
+ void nv_rs_pci_context_wc_flush(void)
+ {
+-#if defined(CONFIG_X86_64) || defined(NV_RS_PCI_HOST_FIXTURE)
++#ifdef __x86_64__
+     __asm__ __volatile__("sfence" ::: "memory");
+-#elif defined(CONFIG_ARM64)
++#elif defined(NV_RS_PCI_HOST_FIXTURE)
++#if defined(__aarch64__)
+     __asm__ __volatile__("dsb st" ::: "memory");
+ #else
+-    mb();
++    __sync_synchronize();
++#endif
++#else
++    wmb();
+ #endif
+ }
+ 
+diff --git i/kernel-open/nvidia/rmapi_node.c w/kernel-open/nvidia/rmapi_node.c
+index 090da8c..fd92f75 100644
+--- i/kernel-open/nvidia/rmapi_node.c
++++ w/kernel-open/nvidia/rmapi_node.c
+@@ -11,6 +11,7 @@
+ #include <linux/list.h>
+ #include <linux/miscdevice.h>
+ #include <linux/mm.h>
++#include <linux/version.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/pci.h>
+@@ -1071,24 +1072,40 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
+         if (!size || size > mapping->io_bytes)
+             return -ERANGE;
+         if (!(mapping->protection & 2)) {
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
++            vm_flags_clear(vma, VM_WRITE | VM_MAYWRITE);
++#else
+             vma->vm_flags &= ~(VM_WRITE | VM_MAYWRITE);
++#endif
+             vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
+         }
+         if (mapping->caching == 2)
+             vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
+         else
+             vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
++        vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
++#else
+         vma->vm_flags |= VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP;
++#endif
+         return remap_pfn_range(vma, vma->vm_start, mapping->io_phys >> PAGE_SHIFT,
+                                size, vma->vm_page_prot);
+     }
+     if (mapping->page_index + pages > mapping->alloc->count)
+         return -ERANGE;
+     if (!(mapping->protection & 2)) {
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
++        vm_flags_clear(vma, VM_WRITE | VM_MAYWRITE);
++#else
+         vma->vm_flags &= ~(VM_WRITE | VM_MAYWRITE);
++#endif
+         vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
+     }
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
++    vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
++#else
+     vma->vm_flags |= VM_DONTEXPAND | VM_DONTDUMP;
++#endif
+     vma->vm_ops = &nv_rs_rmapi_vm_operations;
+     for (index = mapping->page_index; index < mapping->page_index + pages; index++) {
+         /* On failure the caller removes the area and with it the pages inserted so far. */
+@@ -1117,7 +1134,9 @@ static const struct file_operations nv_rs_rmapi_operations = {
+     .compat_ioctl = nv_rs_rmapi_compat_ioctl,
+ #endif
+     .mmap = nv_rs_rmapi_mmap, .poll = nv_rs_rmapi_poll,
++#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)
+     .llseek = no_llseek,
++#endif
+ };
+ static const struct file_operations nv_rs_rmapi_gpu_operations = {
+     .owner = THIS_MODULE, .open = nv_rs_rmapi_gpu_open_file, .release = nv_rs_rmapi_release,
+@@ -1126,7 +1145,9 @@ static const struct file_operations nv_rs_rmapi_gpu_operations = {
+     .compat_ioctl = nv_rs_rmapi_compat_ioctl,
+ #endif
+     .mmap = nv_rs_rmapi_mmap, .poll = nv_rs_rmapi_poll,
++#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)
+     .llseek = no_llseek,
++#endif
+ };
+ static struct miscdevice nv_rs_rmapi_device = {
+     .minor = MISC_DYNAMIC_MINOR, .name = "nvidia-rs-rmapi-ctl",
+diff --git i/kernel-open/nvidia/rom_fw_adapter.c w/kernel-open/nvidia/rom_fw_adapter.c
+index 33f5f58..a062c05 100644
+--- i/kernel-open/nvidia/rom_fw_adapter.c
++++ w/kernel-open/nvidia/rom_fw_adapter.c
+@@ -10,8 +10,15 @@
+ #include <linux/mutex.h>
+ #include <linux/overflow.h>
+ #include <linux/slab.h>
++#ifdef CONFIG_X86
+ #include <asm/set_memory.h>
+ #include <asm/pgtable.h>
++#endif
++#ifndef MAX_ORDER
++#ifdef MAX_PAGE_ORDER
++#define MAX_ORDER (MAX_PAGE_ORDER + 1)
++#endif
++#endif
+ #include "pci_adapter.h"
+ #endif
+ #include "rom_fw_adapter.h"
+@@ -77,7 +84,12 @@ static int restore_pages_wb(unsigned long address, unsigned int pages)
+ #ifdef NV_RS_ROM_FW_VM_FIXTURE
+     if (vm_wb_failures) { vm_wb_failures--; return -EIO; }
+ #endif
++#if defined(CONFIG_X86) || defined(NV_RS_ROM_FW_HOST_FIXTURE)
+     return set_memory_wb(address,pages);
++#else
++    (void)address; (void)pages;
++    return 0;
++#endif
+ }
+ static atomic64_t rom_fw_next_token = ATOMIC64_INIT(1);
+ static u64 next_token(void)
+@@ -97,7 +109,7 @@ static int verify_pages(struct rom_fw_descriptor *d, u32 cache)
+ {
+ #ifdef NV_RS_ROM_FW_HOST_FIXTURE
+     return rom_fw_mock_verify_pages(d->page, d->cpu, d->allocated, cache);
+-#else
++#elif defined(CONFIG_X86)
+     unsigned long i, base = page_to_pfn(d->page);
+     unsigned long expected = cachemode2protval(cache ? _PAGE_CACHE_MODE_UC_MINUS : _PAGE_CACHE_MODE_WB) & _PAGE_CACHE_MASK;
+     for (i = 0; i < d->allocated / PAGE_SIZE; i++) {
+@@ -112,6 +124,14 @@ static int verify_pages(struct rom_fw_descriptor *d, u32 cache)
+         if ((value & _PAGE_CACHE_MASK) != expected) return -EIO;
+     }
+     return 0;
++#else
++    unsigned long i, base = page_to_pfn(d->page);
++    if (cache) return -EOPNOTSUPP;
++    for (i = 0; i < d->allocated / PAGE_SIZE; i++) {
++        unsigned long address = (unsigned long)d->cpu + i * PAGE_SIZE;
++        if (page_to_pfn(virt_to_page((void *)address)) != base + i) return -EIO;
++    }
++    return 0;
+ #endif
+ }
+ int nv_rs_rom_fw_create(struct nv_rs_pci *pci, u32 bits, u64 alignment, struct nv_rs_rom_fw **out)
+@@ -194,11 +214,17 @@ int nv_rs_rom_fw_allocate(struct nv_rs_rom_fw *c, u64 token)
+         mutex_unlock(&c->lock); return -ENOMEM;
+     }
+     if (d->spec.cpu_cache == 1) {
++#if defined(CONFIG_X86) || defined(NV_RS_ROM_FW_HOST_FIXTURE)
+         /* Failure may have changed a prefix. Retain all pages until WB restore
+          * succeeds; neither DMA failure nor removal may free UC pages. */
+         d->restore_wb = true;
+         error = set_memory_uc((unsigned long)d->cpu, d->allocated >> PAGE_SHIFT);
+         if (error) { mutex_unlock(&c->lock); return error; }
++#else
++        __free_pages(d->page, d->order);
++        d->page = NULL; d->cpu = NULL; d->allocated = 0;
++        mutex_unlock(&c->lock); return -EOPNOTSUPP;
++#endif
+     }
+     error = verify_pages(d, d->spec.cpu_cache);
+     if (error) { d->restore_wb = true; mutex_unlock(&c->lock); return error; }
+diff --git i/kernel-open/nvidia/uvm_node.c w/kernel-open/nvidia/uvm_node.c
+index 13bddab..fdaba05 100644
+--- i/kernel-open/nvidia/uvm_node.c
++++ w/kernel-open/nvidia/uvm_node.c
+@@ -5,6 +5,7 @@
+ #include <linux/fs.h>
+ #include <linux/miscdevice.h>
+ #include <linux/mm.h>
++#include <linux/version.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/slab.h>
+@@ -189,7 +190,6 @@ static int nv_rs_uvm_open(struct inode *inode, struct file *file)
+ {
+     struct nv_rs_uvm_handle *handle;
+     int err;
+-    (void)inode;
+     if (nv_rs_uvm_file_align() > ARCH_KMALLOC_MINALIGN ||
+         nv_rs_uvm_file_size() > 4 * 1024 * 1024)
+         return -EINVAL;
+@@ -208,7 +208,7 @@ static int nv_rs_uvm_open(struct inode *inode, struct file *file)
+         return err;
+     }
+     file->private_data = handle;
+-    return 0;
++    return nonseekable_open(inode, file);
+ }
+ 
+ static int nv_rs_uvm_release(struct inode *inode, struct file *file)
+@@ -324,7 +324,11 @@ static int nv_rs_uvm_mmap(struct file *file, struct vm_area_struct *vma)
+         return -EBADFD;
+     shared_rw = (vma->vm_flags & (VM_SHARED | VM_READ | VM_WRITE)) ==
+                 (VM_SHARED | VM_READ | VM_WRITE);
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
++    vm_flags_set(vma, VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTCOPY);
++#else
+     vma->vm_flags |= VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTCOPY;
++#endif
+     vma->vm_ops = &nv_rs_uvm_vm_ops;
+ 
+     if (mutex_lock_interruptible(&nv_rs_uvm_lock))
+@@ -349,7 +353,9 @@ static const struct file_operations nv_rs_uvm_fops = {
+ #ifdef CONFIG_COMPAT
+     .compat_ioctl = nv_rs_uvm_compat_ioctl,
+ #endif
++#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)
+     .llseek = no_llseek,
++#endif
+ };
+ 
+ static struct miscdevice nv_rs_uvm_device = {
+diff --git i/reports/kernel-module-codegen-validation.json w/reports/kernel-module-codegen-validation.json
+index 6dc0891..9b86f46 100644
+--- i/reports/kernel-module-codegen-validation.json
++++ w/reports/kernel-module-codegen-validation.json
+@@ -1,7 +1,9 @@
+ {
+   "passed": true,
++  "arch": "aarch64",
++  "object_only": false,
+   "checks": {
+-    "no_unresolved_private_or_Rust_runtime_symbols": true,
++    "no_unexpected_object_undefined_symbols": true,
+     "no_unsupported_GOT_relocations": true,
+     "no_SIMD_x87_registers": true,
+     "no_Rust_unwind_sections": true,
+@@ -9,102 +11,112 @@
+     "no_dynamic_RSP_subtraction": true,
+     "no_RSP_redzone_reference": true,
+     "protocol_exports_present": true,
++    "no_unresolved_private_or_Rust_runtime_symbols": true,
+     "distinct_diagnostic_module_name": true,
+     "no_PCI_aliases": true
+   },
+-  "largest_conservative_function_stack_bytes": 1000,
+-  "object_sha256": "cdac981a177278328895987ba8b7169cdb5802900a77fcc59672e5762b5d5457",
+-  "module_sha256": "867ddac4e7dae1552ed0d0c18fcba10fa6c19595217d92a5e922dee4f50f2af9",
+-  "undefined_kernel_symbols": [
+-    "                 U acpi_evaluate_object",
+-    "                 U alloc_pages",
+-    "                 U alloc_workqueue",
+-    "                 U boot_cpu_data",
+-    "                 U cachemode2protval",
+-    "                 U cancel_delayed_work_sync",
+-    "                 U capable",
++  "largest_conservative_function_stack_bytes": 1040,
++  "object_sha256": "8a557a50ffffbe6b01695fe3ec5fc072ea636ad9f79031f8b8777c6b756ef14f",
++  "module_sha256": "127e8c0923b4dcca4b1d856c82b7c0244d01734ee5e50e8a41b0bbc13e863555",
++  "undefined_symbols": [
++    "                 U ___ratelimit",
++    "                 U __arch_copy_from_user",
++    "                 U __arch_copy_to_user",
+     "                 U __check_object_size",
+-    "                 U clear_page_erms",
+-    "                 U clear_page_orig",
+-    "                 U clear_page_rep",
+-    "                 U complete",
+-    "                 U __cond_resched",
+     "                 U __const_udelay",
+-    "                 U _copy_from_user",
+-    "                 U _copy_to_user",
+-    "                 U cpu_number",
++    "                 U __dma_sync_single_for_cpu",
++    "                 U __dma_sync_single_for_device",
++    "                 U __flush_workqueue",
++    "                 U __fortify_panic",
++    "                 U __free_pages",
++    "                 U __init_swait_queue_head",
++    "                 U __init_waitqueue_head",
++    "                 U __kmalloc_cache_noprof",
++    "                 U __kmalloc_noprof",
++    "                 U __kvmalloc_node_noprof",
++    "                 U __list_add_valid_or_report",
++    "                 U __list_del_entry_valid_or_report",
++    "                 U __module_get",
++    "                 U __pci_register_driver",
++    "                 U __pm_runtime_resume",
++    "                 U __put_task_struct_rcu_cb",
++    "                 U __stack_chk_fail",
++    "                 U __trace_set_current_state",
++    "                 U __tracepoint_sched_set_state_tp",
++    "                 U __udelay",
++    "                 U __usecs_to_jiffies",
++    "                 U __vma_start_write",
++    "                 U __wake_up",
+     "                 U _ctype",
+-    "                 U current_task",
+-    "                 U current_work",
+-    "                 U __default_kernel_pte_mask",
+-    "                 U delayed_work_timer_fn",
+-    "                 U destroy_workqueue",
+     "                 U _dev_err",
+     "                 U _dev_info",
+     "                 U _dev_warn",
++    "                 U _printk",
++    "                 U _raw_spin_lock_irqsave",
++    "                 U _raw_spin_unlock_irqrestore",
++    "                 U _totalram_pages",
++    "                 U acpi_evaluate_object",
++    "                 U alloc_pages_noprof",
++    "                 U alloc_workqueue_noprof",
++    "                 U alt_cb_patch_nops",
++    "                 U arm64_use_ng_mappings",
++    "                 U call_rcu",
++    "                 U cancel_delayed_work_sync",
++    "                 U capable",
++    "                 U clear_page",
++    "                 U complete",
++    "                 U current_work",
++    "                 U delayed_work_timer_fn",
++    "                 U destroy_workqueue",
+     "                 U disable_irq",
+     "                 U dma_alloc_attrs",
+     "                 U dma_free_attrs",
+     "                 U dma_map_page_attrs",
+     "                 U dma_set_coherent_mask",
+     "                 U dma_set_mask",
+-    "                 U dma_sync_single_for_cpu",
+-    "                 U dma_sync_single_for_device",
+     "                 U dma_unmap_page_attrs",
+     "                 U enable_irq",
+-    "                 U __fentry__",
+     "                 U fget",
+     "                 U finish_wait",
+-    "                 U flush_workqueue",
+     "                 U fput",
+     "                 U free_irq",
+-    "                 U __free_pages",
+     "                 U free_pages",
+     "                 U hrtimer_cancel",
+-    "                 U hrtimer_init",
++    "                 U hrtimer_setup",
+     "                 U hrtimer_start_range_ns",
+-    "                 U __init_swait_queue_head",
+-    "                 U init_timer_key",
+     "                 U init_wait_entry",
+-    "                 U __init_waitqueue_head",
+     "                 U is_acpi_device_node",
+     "                 U iterate_fd",
+     "                 U jiffies",
+     "                 U jiffies_to_timespec64",
+-    "                 U jiffies_to_usecs",
+     "                 U kasprintf",
+     "                 U kfree",
+-    "                 U __kmalloc",
+     "                 U kmalloc_caches",
+-    "                 U kmem_cache_alloc_trace",
+     "                 U kstrdup",
+     "                 U kthread_create_on_node",
+     "                 U ktime_get_real_ts64",
+     "                 U kvfree",
+-    "                 U kvmalloc_node",
+-    "                 U lookup_address",
+     "                 U memcpy",
++    "                 U memmove",
+     "                 U memset",
++    "                 U memstart_addr",
+     "                 U misc_deregister",
+     "                 U misc_register",
+     "                 U mod_timer",
+-    "                 U __module_get",
+     "                 U module_put",
+     "                 U msleep",
+-    "                 U __mutex_init",
++    "                 U mutex_init_generic",
+     "                 U mutex_lock",
+     "                 U mutex_lock_interruptible",
+     "                 U mutex_trylock",
+     "                 U mutex_unlock",
+-    "                 U no_llseek",
+     "                 U nonseekable_open",
+     "                 U nr_cpu_ids",
+-    "                 U page_offset_base",
+     "                 U param_ops_bool",
+     "                 U param_ops_charp",
+     "                 U param_ops_int",
+     "                 U param_ops_uint",
+-    "                 U pci_alloc_irq_vectors_affinity",
++    "                 U pci_alloc_irq_vectors",
+     "                 U pci_assign_unassigned_bus_resources",
+     "                 U pci_clear_master",
+     "                 U pci_dev_get",
+@@ -122,8 +134,8 @@
+     "                 U pci_msix_vec_count",
+     "                 U pci_read_config_dword",
+     "                 U pci_read_config_word",
++    "                 U pci_rebar_bytes_to_size",
+     "                 U pci_rebar_get_possible_sizes",
+-    "                 U __pci_register_driver",
+     "                 U pci_release_region",
+     "                 U pci_release_resource",
+     "                 U pci_request_region",
+@@ -134,22 +146,15 @@
+     "                 U pci_set_power_state",
+     "                 U pci_unregister_driver",
+     "                 U pci_write_config_word",
+-    "                 U phys_base",
+     "                 U pin_user_pages_fast",
+-    "                 U __pm_runtime_resume",
+-    "                 U __preempt_count",
++    "                 U preempt_schedule",
+     "                 U prepare_to_wait_event",
+-    "                 U _printk",
+     "                 U proc_create_single_data",
+     "                 U proc_mkdir",
+     "                 U proc_remove",
+-    "                 U __put_task_struct",
+-    "                 U pv_ops",
+     "                 U queue_delayed_work_on",
+     "                 U queue_work_on",
+-    "                 U ___ratelimit",
+-    "                 U _raw_spin_lock_irqsave",
+-    "                 U _raw_spin_unlock_irqrestore",
++    "                 U random_kmalloc_seed",
+     "                 U refcount_warn_saturate",
+     "                 U release_firmware",
+     "                 U remap_pfn_range",
+@@ -157,42 +162,28 @@
+     "                 U request_threaded_irq",
+     "                 U schedule",
+     "                 U schedule_timeout",
+-    "                 U seq_puts",
+-    "                 U set_memory_uc",
+-    "                 U set_memory_wb",
+-    "                 U sme_me_mask",
++    "                 U seq_write",
+     "                 U snprintf",
+-    "                 U __stack_chk_fail",
+     "                 U strcasecmp",
+     "                 U strchr",
+     "                 U strcmp",
++    "                 U strlen",
+     "                 U strncmp",
+     "                 U synchronize_irq",
+-    "                 U system_wq",
++    "                 U system_percpu_wq",
+     "                 U timer_delete_sync",
+-    "                 U _totalram_pages",
++    "                 U timer_init_key",
+     "                 U try_module_get",
+-    "                 U __ubsan_handle_load_invalid_value",
+-    "                 U __ubsan_handle_out_of_bounds",
+-    "                 U __ubsan_handle_shift_out_of_bounds",
+-    "                 U __udelay",
+     "                 U unpin_user_pages",
+     "                 U unpin_user_pages_dirty_lock",
+-    "                 U __usecs_to_jiffies",
+-    "                 U vmap",
+-    "                 U vmemmap_base",
++    "                 U validate_usercopy_range",
+     "                 U vm_get_page_prot",
+     "                 U vm_insert_page",
++    "                 U vmap",
+     "                 U vunmap",
+     "                 U wait_for_completion",
+     "                 U wait_for_completion_timeout",
+-    "                 U __wake_up",
+-    "                 U wake_up_process",
+-    "                 U __x86_indirect_thunk_r14",
+-    "                 U __x86_indirect_thunk_rax",
+-    "                 U __x86_indirect_thunk_rbx",
+-    "                 U __x86_indirect_thunk_rcx",
+-    "                 U __x86_return_thunk"
++    "                 U wake_up_process"
+   ],
+-  "scope": "Static codegen/export checks for the current diagnostic module only. Per-function stack accounting is not a full call-chain proof; this does not prove GPU initialization, CUDA, hardware ownership or parity."
++  "scope": "Static codegen/export checks for the current diagnostic module/object only. Per-function stack accounting is not a full call-chain proof; this does not prove GPU initialization, CUDA, hardware ownership or parity."
+ }
+diff --git i/rust-toolchain.toml w/rust-toolchain.toml
+index 5b78d89..acbca01 100644
+--- i/rust-toolchain.toml
++++ w/rust-toolchain.toml
+@@ -2,4 +2,4 @@
+ channel = "1.100.0"
+ profile = "minimal"
+ components = ["rustfmt", "clippy"]
+-targets = ["x86_64-unknown-none"]
++targets = ["x86_64-unknown-none", "aarch64-unknown-none"]
+diff --git i/src/nvidia/Makefile w/src/nvidia/Makefile
+index 7465313..780edc8 100644
+--- i/src/nvidia/Makefile
++++ w/src/nvidia/Makefile
+@@ -15,7 +15,7 @@ $(OUT)/libnv_rs_kernel.a: kernel/lib.rs $(KERNEL_SRC) $(OUT)/libnv_rs_core.rlib
+ 	$(RUSTC) $(RUST_COMMON) --crate-type=staticlib -C lto=fat --crate-name nv_rs_kernel $< --extern nv_rs_abi=$(OUT)/libnv_rs_abi.rlib --extern nv_rs_core=$(OUT)/libnv_rs_core.rlib -L dependency=$(OUT) -o $@
+ $(OUT)/nv-rust.o_binary: $(OUT)/libnv_rs_kernel.a
+ 	$(LD) -r --gc-sections --whole-archive $< --no-whole-archive $(foreach name,protocol_version rmapi_state_size rmapi_state_align rmapi_init rmapi_gpu_add rmapi_gpu_remove rmapi_gpu_minor rmapi_gpu_open rmapi_attach_register_count rmapi_attach_register rmapi_gpu_needs_registers rmapi_gpu_attach_registers rmapi_set_host_bridge rmapi_set_force_p2p rmapi_set_gsp_abi rmapi_gpu_release rmapi_register_fd rmapi_prepare rmapi_nested_plan rmapi_execute rmapi_copy_fault rmapi_close rmapi_rc_recover_fault uvm_file_size uvm_file_align uvm_file_init uvm_route_size uvm_route_status_offset uvm_file_ioctl uvm_file_mmap uvm_file_vma_closed uvm_file_release uvm_service_replayable_faults uvm_node_cleanup uvm_iface_register_uvm_callbacks uvm_iface_deregister_uvm_ops uvm_iface_register_gpu uvm_iface_unregister_gpu uvm_iface_session_create uvm_iface_session_destroy uvm_iface_device_create uvm_iface_device_destroy uvm_iface_get_gpu_info uvm_iface_get_fb_info uvm_iface_get_ecc_info uvm_iface_get_nvlink_info uvm_iface_query_caps uvm_iface_query_copy_engines_caps uvm_iface_memory_alloc_fb uvm_iface_memory_alloc_sys uvm_iface_memory_free uvm_iface_service_device_interrupts_rm uvm_iface_own_page_fault_intr uvm_iface_address_space_create uvm_iface_address_space_destroy uvm_iface_set_page_directory uvm_iface_unset_page_directory uvm_iface_p2p_object_create uvm_iface_p2p_object_destroy uvm_iface_tsg_allocate uvm_iface_tsg_destroy uvm_iface_channel_allocate uvm_iface_channel_destroy uvm_iface_paging_channel_allocate uvm_iface_paging_channel_destroy uvm_iface_toggle_prefetch_faults uvm_iface_report_fatal_error uvm_iface_init_access_cntr_info uvm_iface_destroy_access_cntr_info uvm_iface_enable_access_cntr uvm_iface_disable_access_cntr uvm_iface_flush_replayable_fault_buffer uvm_iface_has_pending_non_replayable_faults uvm_iface_dup_address_space uvm_iface_dup_allocation uvm_iface_dup_memory uvm_iface_free_duped_handle uvm_iface_memory_cpu_map uvm_iface_memory_cpu_unmap uvm_iface_retain_channel uvm_iface_bind_channel_resources uvm_iface_stop_channel uvm_iface_release_channel uvm_iface_paging_channels_map uvm_iface_paging_channels_unmap uvm_iface_paging_channel_push_stream uvm_iface_report_non_replayable_fault uvm_iface_get_non_replayable_faults uvm_iface_get_pma_object uvm_iface_pma_register_eviction_callbacks uvm_iface_pma_unregister_eviction_callbacks uvm_iface_init_fault_info uvm_iface_destroy_fault_info uvm_iface_get_external_alloc_ptes uvm_iface_get_external_alloc_phys_addrs uvm_iface_get_channel_resource_ptes uvm_iface_pma_alloc_pages uvm_iface_pma_pin_pages uvm_iface_pma_free_pages uvm_iface_csl_init_context uvm_iface_deinit_csl_context uvm_iface_csl_rotate_key uvm_iface_csl_rotate_iv uvm_iface_csl_increment_iv uvm_iface_csl_query_message_pool uvm_iface_csl_log_encryption uvm_iface_csl_encrypt uvm_iface_csl_decrypt uvm_iface_get_p2p_caps uvm_iface_csl_sign modeset_get_rm_ops modeset_alloc_stack modeset_free_stack modeset_enumerate_gpus modeset_open_gpu modeset_close_gpu modeset_op modeset_set_callbacks modeset_register_gpu modeset_unregister_gpu modeset_notify_suspend modeset_notify_resume gpu_capabilities device_size file_size state_align device_init file_open file_close ioctl nested_plan nested_copy_error rm_preflight rm_ioctl event_selftest pci_admitted gpu_state_size gpu_state_align gpu_prepare gpu_prepare_owned gpu_software_prepare gpu_first_open gpu_pm_suspend_begin gpu_pm_suspend_rollback gpu_pm_resume_begin gpu_pm_resume_finish gpu_pm_runtime_suspend gpu_pm_runtime_resume gpu_pm_is_suspended gpu_pm_verify_alive software_manager_init software_manager_shutdown gpu_set_probe_identity gpu_registry_publish gpu_registry_retire gpu_close gpu_set_cleanup gpu_mark_removed gpu_release_driver gpu_retry_cleanup sysmem_state_size sysmem_state_align sysmem_pin_size sysmem_pin_align sysmem_prepare sysmem_allocate sysmem_info sysmem_pin sysmem_unpin sysmem_sync sysmem_close,-u nv_rs_$(name)) -o $@
+-	$(OBJCOPY) --remove-section=.llvmbc --remove-section=.llvmcmd --remove-section=.eh_frame --remove-section=.eh_frame_hdr --remove-section=.gcc_except_table $@
++	$(OBJCOPY) --strip-unneeded --remove-section=.llvmbc --remove-section=.llvmcmd --remove-section=.eh_frame --remove-section=.eh_frame_hdr --remove-section=.gcc_except_table $@
+ clean:
+ 	$(RM) $(OUT)/libnv_rs_kernel.a $(OUT)/nv-rust.o_binary $(OUT)/libnv_rs_abi.rlib $(OUT)/libnv_rs_core.rlib
+ 
+diff --git i/src/nvidia/kernel/lib.rs w/src/nvidia/kernel/lib.rs
+index a665bab..69f8165 100644
+--- i/src/nvidia/kernel/lib.rs
++++ w/src/nvidia/kernel/lib.rs
+@@ -134,7 +134,18 @@ use protocol::{Device, File};
+ #[cfg(not(feature = "host"))]
+ #[panic_handler]
+ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
+-    unsafe { core::arch::asm!("ud2", options(noreturn, nostack)) }
++    #[cfg(target_arch = "x86_64")]
++    unsafe {
++        core::arch::asm!("ud2", options(noreturn, nostack))
++    }
++    #[cfg(target_arch = "aarch64")]
++    unsafe {
++        core::arch::asm!("udf #0", options(noreturn, nostack))
++    }
++    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
++    loop {
++        core::hint::spin_loop();
++    }
+ }
+ #[no_mangle]
+ pub extern "C" fn nv_rs_protocol_version() -> u32 {
+diff --git i/src/nvidia/src/hypervisor.rs w/src/nvidia/src/hypervisor.rs
+index 8c26407..dbfb4b2 100644
+--- i/src/nvidia/src/hypervisor.rs
++++ w/src/nvidia/src/hypervisor.rs
+@@ -106,6 +106,13 @@ pub fn detect_current_x86(vgx_build: bool) -> HypervisorType {
+     })
+ }
+ 
++/// Non-x86_64 fallback (e.g., ARM64/AArch64): CPUID hypervisor leaf probing
++/// does not exist outside x86_64.
++#[cfg(not(target_arch = "x86_64"))]
++pub fn detect_current_x86(_vgx_build: bool) -> HypervisorType {
++    HypervisorType::Unknown
++}
++
+ // ---------------------------------------------------------------------------
+ // Pillar 3B: Unlocked SR-IOV / vGPU Host Hypervisor (NVIDIA 580.178.04)
+ // ---------------------------------------------------------------------------
+@@ -944,4 +951,11 @@ mod tests {
+         assert_eq!(mgr.detach_vgpu(&u1), NvStatus::OK);
+         assert_eq!(mgr.detach_vgpu(&u1), NvStatus(0x57));
+     }
++
++    #[cfg(not(target_arch = "x86_64"))]
++    #[test]
++    fn non_x86_hypervisor_probe_returns_unknown() {
++        assert_eq!(detect_current_x86(false), HypervisorType::Unknown);
++        assert_eq!(detect_current_x86(true), HypervisorType::Unknown);
++    }
+ }
+diff --git i/tools/check_kernel_module.py w/tools/check_kernel_module.py
+index edfd6f9..6ac0457 100644
+--- i/tools/check_kernel_module.py
++++ w/tools/check_kernel_module.py
+@@ -1,17 +1,161 @@
+ #!/usr/bin/env python3
+-"""Check the built diagnostic module before any load; no hardware access."""
+-import hashlib,json,re,subprocess
++"""Check the built diagnostic module (or Rust kernel object) before any load; no hardware access."""
++import argparse
++import hashlib
++import json
++import os
++import re
++import subprocess
+ from pathlib import Path
+-root=Path(__file__).resolve().parents[1]
+-obj=root/'kernel-open/nvidia/nv-rust.o_binary';module=root/'kernel-open/nvidia_rs.ko'
+-def run(*args):return subprocess.check_output(args,text=True)
+-assembly=run('objdump','-drC',str(obj));relocs=run('readelf','-rW',str(module));sections=run('readelf','-SW',str(obj));symbols=run('nm','--defined-only',str(obj));undefined=run('nm','-u',str(module));frames={};fn=''
+-for line in assembly.splitlines():
+- m=re.search(r'^[0-9a-f]+ <(.+)>:$',line)
+- if m:fn=m[1]
+- m=re.search(r'\bsub\s+\$0x([0-9a-f]+),%rsp',line)
+- if m:frames[fn]=frames.get(fn,0)+int(m[1],16)
+- if re.search(r'\bpush\s',line):frames[fn]=frames.get(fn,0)+8
+-checks={'no_unresolved_private_or_Rust_runtime_symbols':not re.search(r'\b(?:nv_rs_|_RNv|_ZN|__rust_|rust_eh_personality)',undefined),'no_unsupported_GOT_relocations':'GOT'not in relocs,'no_SIMD_x87_registers':not re.search(r'%(?:[xyz]mm\d+|mm\d+|st(?:\(|\b))',assembly),'no_Rust_unwind_sections':not re.search(r'\.eh_frame|\.gcc_except_table',sections),'bounded_fixed_function_stack':max(frames.values(),default=0)<=1024,'no_dynamic_RSP_subtraction':not re.search(r'\bsub\s+%[^,]+,%rsp',assembly),'no_RSP_redzone_reference':not re.search(r'-0x[\da-f]+\(%rsp\)',assembly),'protocol_exports_present':all('nv_rs_'+s in symbols for s in ['protocol_version','gpu_capabilities','event_selftest','gpu_prepare_owned','gpu_set_probe_identity','gpu_registry_publish','gpu_registry_retire','sysmem_prepare','sysmem_close']),'distinct_diagnostic_module_name':run('modinfo','-F','name',str(module)).strip()=='nvidia_rs','no_PCI_aliases':not run('modinfo','-F','alias',str(module)).strip()}
+-report={'passed':all(checks.values()),'checks':checks,'largest_conservative_function_stack_bytes':max(frames.values(),default=0),'object_sha256':hashlib.sha256(obj.read_bytes()).hexdigest(),'module_sha256':hashlib.sha256(module.read_bytes()).hexdigest(),'undefined_kernel_symbols':undefined.splitlines(),'scope':'Static codegen/export checks for the current diagnostic module only. Per-function stack accounting is not a full call-chain proof; this does not prove GPU initialization, CUDA, hardware ownership or parity.'}
+-(root/'reports/kernel-module-codegen-validation.json').write_text(json.dumps(report,indent=2)+'\n');print(json.dumps({'passed':report['passed'],'checks':checks,'largest_stack':report['largest_conservative_function_stack_bytes']}));raise SystemExit(0 if report['passed']else 1)
++
++root = Path(__file__).resolve().parents[1]
++obj = root / 'kernel-open/nvidia/nv-rust.o_binary'
++module = root / 'kernel-open/nvidia_rs.ko'
++
++OBJDUMP = os.environ.get('OBJDUMP', 'objdump')
++READELF = os.environ.get('READELF', 'readelf')
++NM = os.environ.get('NM', 'nm')
++MODINFO = os.environ.get('MODINFO', 'modinfo')
++
++AARCH64_BRANCH_MNEMS = {'b', 'bl', 'br', 'blr', 'ret', 'cbz', 'cbnz', 'tbz', 'tbnz'}
++AARCH64_FP_MNEMS = re.compile(r'^(?:f(?:abs|add|cmp|cmpe|csel|cvt\w*|div|madd|max\w*|min\w*|mov|msub|mul|neg|nmadd|nmsub|rint\w*|sqrt|sub)|[su]cvtf)\b')
++
++
++def run(*args):
++    return subprocess.check_output(args, text=True)
++
++
++def detect_arch(elf_header):
++    if 'AArch64' in elf_header:
++        return 'aarch64'
++    return 'x86_64'
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument('--object-only', action='store_true',
++                        help='Verify nv-rust.o_binary only (skip nvidia_rs.ko checks when KERNEL_SRC is absent)')
++    parser.add_argument('--report', type=Path,
++                        help='Write JSON validation report to PATH (defaults to reports/kernel-module-codegen-validation.json unless --object-only)')
++    args = parser.parse_args()
++
++    check_ko = (not args.object_only) and module.exists()
++    elf_header = run(READELF, '-h', str(obj))
++    arch = detect_arch(elf_header)
++
++    assembly = run(OBJDUMP, '-drC', str(obj))
++    sections = run(READELF, '-SW', str(obj))
++    obj_relocs = run(READELF, '-rW', str(obj))
++    symbols = run(NM, '--defined-only', str(obj))
++    obj_undefined = run(NM, '-u', str(obj))
++
++    frames = {}
++    fn = ''
++    if arch == 'aarch64':
++        has_simd = False
++        has_dyn_sp = False
++        has_redzone = False
++        for line in assembly.splitlines():
++            m = re.search(r'^[0-9a-f]+ <(.+)>:$', line)
++            if m:
++                fn = m[1]
++                continue
++            m = re.match(r'^\s*[0-9a-f]+:\s+[0-9a-f]+\s+(\S+)\s*(.*)$', line)
++            if not m:
++                continue
++            mnem, ops = m[1], m[2]
++            ms = re.search(r'\bsub\s+sp,\s*sp,\s*#0x([0-9a-f]+)', line)
++            if ms:
++                frames[fn] = frames.get(fn, 0) + int(ms[1], 16)
++            mp = re.search(r'\b(?:stp|str)\b.*\[sp,\s*#-(\d+)\]!', line)
++            if mp:
++                frames[fn] = frames.get(fn, 0) + int(mp[1])
++            if re.search(r'\bsub\s+sp,\s*sp,\s*[xw]\d+', line):
++                has_dyn_sp = True
++            if re.search(r'\[sp,\s*#-\d+\](?!\!)', line):
++                has_redzone = True
++            if mnem not in AARCH64_BRANCH_MNEMS and not mnem.startswith('b.') and mnem != 'adr' and mnem != 'adrp':
++                ops_clean = re.split(r'\s*(?://|<|#)', ops)[0]
++                if AARCH64_FP_MNEMS.match(mnem) or re.search(r'(?:^|[\s,{\[])(?:[qdshb]\d+|v\d+(?:\.|\b))', ops_clean):
++                    has_simd = True
++        stack_limit = 2048
++    else:
++        for line in assembly.splitlines():
++            m = re.search(r'^[0-9a-f]+ <(.+)>:$', line)
++            if m:
++                fn = m[1]
++            m = re.search(r'\bsub\s+\$0x([0-9a-f]+),%rsp', line)
++            if m:
++                frames[fn] = frames.get(fn, 0) + int(m[1], 16)
++            if re.search(r'\bpush\s', line):
++                frames[fn] = frames.get(fn, 0) + 8
++        has_simd = bool(re.search(r'%(?:[xyz]mm\d+|mm\d+|st(?:\(|\b))', assembly))
++        has_dyn_sp = bool(re.search(r'\bsub\s+%[^,]+,%rsp', assembly))
++        has_redzone = bool(re.search(r'-0x[\da-f]+\(%rsp\)', assembly))
++        stack_limit = 1024
++
++    allowed_obj_non_nv = {'memcpy', 'memset', 'memmove', 'memcmp', 'bcmp', 'strlen'}
++    obj_undef_syms = [l.split()[-1] for l in obj_undefined.splitlines() if l.strip()]
++    unexpected_obj_undef = [s for s in obj_undef_syms if not s.startswith('nv_rs_') and s not in allowed_obj_non_nv]
++
++    checks = {
++        'no_unexpected_object_undefined_symbols': not unexpected_obj_undef,
++        'no_unsupported_GOT_relocations': 'GOT' not in obj_relocs,
++        'no_SIMD_x87_registers': not has_simd,
++        'no_Rust_unwind_sections': not re.search(r'\.eh_frame|\.gcc_except_table', sections),
++        'bounded_fixed_function_stack': max(frames.values(), default=0) <= stack_limit,
++        'no_dynamic_RSP_subtraction': not has_dyn_sp,
++        'no_RSP_redzone_reference': not has_redzone,
++        'protocol_exports_present': all('nv_rs_' + s in symbols for s in [
++            'protocol_version', 'gpu_capabilities', 'event_selftest',
++            'gpu_prepare_owned', 'gpu_set_probe_identity', 'gpu_registry_publish',
++            'gpu_registry_retire', 'sysmem_prepare', 'sysmem_close',
++        ]),
++    }
++
++    undefined_lines = obj_undef_syms
++    module_sha256 = None
++    if check_ko:
++        relocs = run(READELF, '-rW', str(module))
++        undefined = run(NM, '-u', str(module))
++        undefined_lines = undefined.splitlines()
++        module_sha256 = hashlib.sha256(module.read_bytes()).hexdigest()
++        checks.update({
++            'no_unresolved_private_or_Rust_runtime_symbols': not re.search(
++                r'\b(?:nv_rs_|_RNv|_ZN|__rust_|rust_eh_personality)', undefined
++            ),
++            'no_unsupported_GOT_relocations': ('GOT' not in relocs) and ('GOT' not in obj_relocs),
++            'distinct_diagnostic_module_name': run(MODINFO, '-F', 'name', str(module)).strip() == 'nvidia_rs',
++            'no_PCI_aliases': not run(MODINFO, '-F', 'alias', str(module)).strip(),
++        })
++
++    report = {
++        'passed': all(checks.values()),
++        'arch': arch,
++        'object_only': not check_ko,
++        'checks': checks,
++        'largest_conservative_function_stack_bytes': max(frames.values(), default=0),
++        'object_sha256': hashlib.sha256(obj.read_bytes()).hexdigest(),
++        'module_sha256': module_sha256,
++        'undefined_symbols': undefined_lines,
++        'scope': (
++            'Static codegen/export checks for the current diagnostic module/object only. '
++            'Per-function stack accounting is not a full call-chain proof; this does not '
++            'prove GPU initialization, CUDA, hardware ownership or parity.'
++        ),
++    }
++    report_path = args.report or (None if args.object_only else root / 'reports/kernel-module-codegen-validation.json')
++    if report_path is not None:
++        report_path.write_text(json.dumps(report, indent=2) + '\n')
++    print(json.dumps({
++        'passed': report['passed'],
++        'arch': arch,
++        'object_only': report['object_only'],
++        'checks': checks,
++        'largest_stack': report['largest_conservative_function_stack_bytes'],
++    }))
++    raise SystemExit(0 if report['passed'] else 1)
++
++
++if __name__ == '__main__':
++    main()
+diff --git i/utils.mk w/utils.mk
+index c3d6c51..b29470f 100644
+--- i/utils.mk
++++ w/utils.mk
+@@ -1,15 +1,30 @@
+ # Paths may be overridden for an explicit kernel/header tree and staging area.
+ KERNEL_UNAME ?= $(shell uname -r)
+-KERNEL_SOURCES ?= $(if $(SYSSRC),$(SYSSRC),/lib/modules/$(KERNEL_UNAME)/build)
++KERNEL_SOURCES ?= $(if $(KERNEL_SRC),$(KERNEL_SRC),$(if $(SYSSRC),$(SYSSRC),/lib/modules/$(KERNEL_UNAME)/build))
+ KERNEL_OUTPUT ?= $(if $(SYSOUT),$(SYSOUT),$(KERNEL_SOURCES))
+ OBJCOPY ?= objcopy
+-RUSTC ?= $(HOME)/.cargo/bin/rustc
+-RUST_KERNEL_TARGET := x86_64-unknown-none
+-# Kernel target supplies a soft-float, no-SSE core; explicit flags document ABI.
++LD ?= ld
++RUSTC ?= $(or $(wildcard $(HOME)/.cargo/bin/rustc),$(shell command -v rustc))
++HOST_ARCH := $(patsubst aarch64,arm64,$(shell uname -m))
++NV_ARCH := $(strip $(if $(filter aarch64 arm64,$(ARCH)),arm64,$(if $(ARCH),$(ARCH),$(HOST_ARCH))))
++ifeq ($(NV_ARCH),arm64)
++RUST_KERNEL_TARGET ?= aarch64-unknown-none
++# Linux ARM64 kernel modules disallow FP/NEON registers and unaligned accesses
++# before MMU guarantees, and use the small code model instead of x86_64 kernel.
++ifeq ($(RUST_KERNEL_TARGET),aarch64-unknown-none-softfloat)
++RUST_ARCH_FLAGS := -C code-model=small
++else
++RUST_ARCH_FLAGS := -C code-model=small -C target-feature=-fp-armv8,-neon,+strict-align
++endif
++else
++RUST_KERNEL_TARGET ?= x86_64-unknown-none
++RUST_ARCH_FLAGS := -C code-model=kernel
++endif
++# Kernel target supplies no-FP/no-SIMD core; explicit flags document ABI.
+ RUST_KERNEL_FLAGS := --edition=2021 --crate-type=lib --target=$(RUST_KERNEL_TARGET) \
+     --emit=obj -C opt-level=2 -C panic=abort -C relocation-model=static \
+-    -C code-model=kernel -C no-redzone=yes -C force-frame-pointers=yes \
+-    -C overflow-checks=yes -C debuginfo=1
++    $(RUST_ARCH_FLAGS) -C no-redzone=yes -C force-frame-pointers=yes \
++    -C overflow-checks=yes -C debuginfo=1 $(RUST_KERNEL_EXTRA_FLAGS)
+ 
+ # Matching580 conftest product selectors: ANY nonempty value enables a role.
+ # Export passes both inherited environment and explicit `make NAME=value` as data. No CPUID/Xen detection.

@@ -1,0 +1,23 @@
+diff --git a/src/wayland-egldisplay.c b/src/wayland-egldisplay.c
+index ba30150..5f3b636 100644
+--- a/src/wayland-egldisplay.c
++++ b/src/wayland-egldisplay.c
+@@ -1448,13 +1448,14 @@ static void wlEglCheckDriverSyncSupport(WlEglDisplay *display)
+     EGLDisplay  dpy     = display->devDpy->eglDisplay;
+     EGLint      attribs[5];
+     uint32_t    tmpSyncobj;
+-    const char *disableExplicitSyncStr = getenv("__NV_DISABLE_EXPLICIT_SYNC");
++    const char *explicitSyncStr = getenv("EGL_WAYLAND_EXPLICIT_SYNC");
+ 
+     /*
+-     * Don't enable explicit sync if requested by the user or if we do not have
+-     * the necessary EGL extensions.
++     * Explicit sync is opt-in (EGL_WAYLAND_EXPLICIT_SYNC=1): R36.5.2's libEGL_nvidia (540.5.0) claims support (the probe below passes) but then
++     * never returns from eglQueryStreamConsumerEventNV in wlEglHandleImageStreamEvents once the surface uses wp_linux_drm_syncobj (measured, no
++     * syscalls, 100 % of one core, with and without a finite timeout). The implicit-sync path of the same library works (51 fps).
+      */
+-    if ((disableExplicitSyncStr && !strcmp(disableExplicitSyncStr, "1")) ||
++    if (!(explicitSyncStr && !strcmp(explicitSyncStr, "1")) ||
+         !display->supports_native_fence_sync) {
+         return;
+     }

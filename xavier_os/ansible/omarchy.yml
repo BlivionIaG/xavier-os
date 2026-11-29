@@ -1,0 +1,9 @@
+---
+# omarchy.yml - apply role xavier_omarchy alone (ADR 0012). Check first:  ansible-playbook omarchy.yml --check --diff
+- name: Xavier OS - xavier_omarchy
+  hosts: "{{ xavier_hosts | default('xavier_os') }}"
+  become: true
+  gather_facts: true
+  roles:
+    - role: xavier_omarchy
+      tags: [omarchy]

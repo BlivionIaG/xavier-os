@@ -1,0 +1,56 @@
+--- a/src/nvfs-p2p.h
++++ b/src/nvfs-p2p.h
+@@ -24,13 +24,49 @@
+ #define NVFS_P2P_H
+ 
+ #include "nv-p2p.h"
++#include <linux/pci.h>
+ 
+-#define nvfs_nvidia_p2p_get_pages_persistent  nvidia_p2p_get_pages_persistent
+-#define nvfs_nvidia_p2p_put_pages_persistent nvidia_p2p_put_pages_persistent
++/*
++ * Xavier port (2026-11-23): the OE4T Tegra nv-p2p (2023) predates the persistent-pages API and the
++ * direction-less DMA map/unmap that gds-nvidia-fs 1.20 expects. These wrappers keep every GDS call
++ * site unchanged:
++ *  - "persistent" on Tegra is nvidia_p2p_get_pages() with no release callback (the caller puts);
++ *  - the direction-less map is DMA_BIDIRECTIONAL (the GDS data path moves data both ways);
++ *  - unmap ignores dev/page_table, which the Tegra call does not take.
++ */
++static inline int nvfs_nvidia_p2p_get_pages_persistent(u64 vaddr, u64 size,
++		nvidia_p2p_page_table_t **page_table, u32 flags)
++{
++	(void)flags;
++	return nvidia_p2p_get_pages(vaddr, size, page_table, NULL, NULL);
++}
++
++static inline int nvfs_nvidia_p2p_put_pages_persistent(u64 vaddr,
++		nvidia_p2p_page_table_t *page_table, u32 flags)
++{
++	(void)vaddr;
++	(void)flags;
++	return nvidia_p2p_put_pages(page_table);
++}
++
++static inline int nvfs_nvidia_p2p_dma_map_pages(struct pci_dev *peer,
++		nvidia_p2p_page_table_t *page_table,
++		nvidia_p2p_dma_mapping_t **map)
++{
++	return nvidia_p2p_dma_map_pages(&peer->dev, page_table, map, DMA_BIDIRECTIONAL);
++}
++
++static inline int nvfs_nvidia_p2p_dma_unmap_pages(struct pci_dev *peer,
++		nvidia_p2p_page_table_t *page_table,
++		nvidia_p2p_dma_mapping_t *map)
++{
++	(void)peer;
++	(void)page_table;
++	return nvidia_p2p_dma_unmap_pages(map);
++}
++
+ #define nvfs_nvidia_p2p_get_pages  nvidia_p2p_get_pages
+ #define nvfs_nvidia_p2p_put_pages nvidia_p2p_put_pages
+-#define nvfs_nvidia_p2p_dma_map_pages nvidia_p2p_dma_map_pages
+-#define nvfs_nvidia_p2p_dma_unmap_pages nvidia_p2p_dma_unmap_pages
+ #define nvfs_nvidia_p2p_free_page_table nvidia_p2p_free_page_table
+ #define nvfs_nvidia_p2p_free_dma_mapping nvidia_p2p_free_dma_mapping
+ 

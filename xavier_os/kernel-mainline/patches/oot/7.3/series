@@ -1,0 +1,13 @@
+0001-conftest-kconfig-include-and-fms-extensions.patch
+0002-conftest-vm_area_struct_has_const_vm_flags-use-vm_flags_set.patch
+0003-host1x-fence-use-dma_fence_spinlock.patch
+0004-nvgpu-linux-7-api-drift.patch
+0005-nvidia-oot-compute-only-build.patch
+0006-nvdisplay-nvidia-core-linux-7-api-drift.patch
+0007-nvidia-drm-tegra-linux-7-atomic-commit-rename.patch
+0008-nvidia-oot-display-only-gating.patch
+0009-host1x-nvhost-dma-fence-array-signature.patch
+0010-tegra-fb-drm-print-include.patch
+0011-tegra-drm-linux-7-api-drift.patch
+0012-nvdisplay-nvidia-drm-modeset-linux-7-api-drift.patch
+0013-nvgpu-use-zap-special-vma-range.patch

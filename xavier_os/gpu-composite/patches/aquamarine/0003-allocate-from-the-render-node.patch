@@ -1,0 +1,25 @@
+diff -r a/src/backend/Backend.cpp b/src/backend/Backend.cpp
+--- a/src/backend/Backend.cpp	2026-11-13 14:15:07.860185477 +0100
++++ b/src/backend/Backend.cpp	2026-11-13 14:30:37.117225000 +0100
+@@ -14,6 +14,8 @@
+ #include <unistd.h>
+ 
+ #include "Logger.hpp"
++#include "Shared.hpp"
++#include "ScanoutCopy.hpp"
+ 
+ using namespace Hyprutils::Memory;
+ using namespace Hyprutils::OS;
+@@ -329,7 +331,11 @@
+ // Ref-counting reasons, see https://gitlab.freedesktop.org/mesa/drm/-/merge_requests/110
+ int Aquamarine::CBackend::reopenDRMNode(int drmFD, bool allowRenderNode) {
+ 
+-    if (drmIsMaster(drmFD)) {
++    // AQ_GBM_RENDER_NODE (implied by AQ_SCANOUT_COPY): allocate from the render node, never from the
++    // lease fd. The lease fd is a primary node and vendor GBM/EGL stacks (NVIDIA Tegra) refuse those.
++    static const bool ENV_RENDER_NODE = envEnabled("AQ_GBM_RENDER_NODE") || scanoutCopyFromEnv() != eScanoutCopy::OFF;
++
++    if (drmIsMaster(drmFD) && !(allowRenderNode && ENV_RENDER_NODE)) {
+         // Only recent kernels support empty leases
+         uint32_t lesseeID = 0;
+         int      leaseFD  = drmModeCreateLease(drmFD, nullptr, 0, O_CLOEXEC, &lesseeID);

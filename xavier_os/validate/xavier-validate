@@ -1,0 +1,334 @@
+#!/usr/bin/env bash
+# xavier-validate - validate the base system the Omarchy desktop depends on, per boot entry (report 19), in two tiers.
+# Purpose: run a checklist for one profile, print PASS/FAIL/WARN/SKIP per check, optionally write JSON.
+#   tier 1 (default)  catalogue.tsv, checks.d/: state checks, read-only, ~1 min.
+#   tier 2 (--tier functional)  functional/catalogue.tsv, functional/tests.d/: end-to-end feature tests (display modesets, desktop input, docker, network,
+#                     storage, audio, thermal, CUDA ...). They act on the system and restore it (deferred cleanups run after every test, also after a
+#                     timeout); see docs/status/REPLAY.md.
+# Why: "validate all the base things we need and make the install reproducible" (user, 2026-11-12) and "build proper tests we can replay to validate
+#   cuda and other features". One tool answers "is this boot entry healthy / does feature X work?" the same way after every kernel, package or rootfs
+#   change, on the board or on a fixture tree.
+# Usage:
+#   xavier-validate [--profile primary|mainline-l1|mainline-l2|mainline-l3|mainline-l4|mainline-l5-736|rescue|auto] [--json FILE] [--only ID|GROUP[,..]]
+#                   [--skip ID[,..]] [--list [--md] [--profile P|all]] [--bench MODEL.gguf] [--no-gpu] [--deep] [--with-modesets] [--strict] [--quiet]
+#                   [--root DIR]    (DIR = fixture tree, same as XAVIER_VALIDATE_ROOT; commands are answered from DIR/cmds/)
+#   tier 2 only:    [--tier functional] [--dry-run] [--cleanup] [--artifacts DIR] [--user NAME] [--lan-url URL] [--with-reboots N]
+#     --dry-run      print what would run / be skipped (kind, timeout, flags) and exit 0; nothing is executed
+#     --cleanup      run every cln_<GROUP> hook (restore the default display mode, remove leftover containers and temp files) and exit
+#     --with-modesets  also run the tests flagged `modeset` (4K/720p mode switches: they allocate CMA; each step is guarded by display.cma_min_mib)
+#     --artifacts    per-run artifact directory (default /var/tmp/xavier-functional/<UTC>; screenshots, sweep TSVs, raw tool output)
+#     --user         desktop user for the Hyprland/PipeWire/ydotool tests (default: baseline identity.user)
+#     --lan-url      http URL of a large file on the LAN for the throughput test (run_on_board.sh serves one from the workstation)
+#     --with-reboots N  recorded only: the warm-reboot replay is driven from the workstation (run_on_board.sh), never from the board itself
+#   Run as root on the board (sudo): without root the checks that need it are SKIPped, never failed.
+# Exit codes: 0 no blocker failed (WARN/SKIP do not count; with --strict a WARN counts) | 1 at least one FAIL | 2 usage or internal
+#   error (bad option, unknown ID, missing catalogue, a check that crashed or recorded nothing).
+# Tier 1 is read-only by design: it never writes outside $TMPDIR/--json; the GPU checks compile a test program under /var/tmp.
+# No MAXN/nvpmodel changes, no UEFI writes (the retry-counter state is read through the service result, `nvbootctrl verify` is not run).
+# Owner: BaseValidation.
+set -uo pipefail
+
+XV_VERSION=0.2.0
+XV_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+PROFILE_ARG=auto JSON_OUT='' ONLY='' SKIP='' LIST=0 MD=0 STRICT=0 QUIET=0 XV_GPU=1 XV_BENCH_MODEL=''
+TIER=1 DRY=0 CLEANUP=0 XV_ART='' XV_USER='' XV_LAN_URL='' XV_REBOOTS=0 XV_DEEP=0 XV_MODESETS=0
+usage() { sed -n '2,29p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+die() { echo "xavier-validate: $*" >&2; exit 2; }
+
+while (($#)); do
+  case $1 in
+    --profile) PROFILE_ARG=${2:?--profile needs a value}; shift ;;
+    --json) JSON_OUT=${2:?--json needs a file}; shift ;;
+    --only) ONLY="$ONLY,${2:?--only needs an ID}"; shift ;;
+    --skip) SKIP="$SKIP,${2:?--skip needs an ID}"; shift ;;
+    --list) LIST=1 ;;
+    --md) MD=1 ;;
+    --bench) XV_BENCH_MODEL=${2:?--bench needs a model file}; shift ;;
+    --no-gpu) XV_GPU=0 ;;
+    --deep) XV_DEEP=1 ;;
+    --with-modesets) XV_MODESETS=1 ;;
+    --strict) STRICT=1 ;;
+    --quiet) QUIET=1 ;;
+    --tier) TIER=${2:?--tier needs 1 or functional}; shift ;;
+    --dry-run) DRY=1 ;;
+    --cleanup) CLEANUP=1 ;;
+    --artifacts) XV_ART=${2:?--artifacts needs a directory}; shift ;;
+    --user) XV_USER=${2:?--user needs a name}; shift ;;
+    --lan-url) XV_LAN_URL=${2:?--lan-url needs a URL}; shift ;;
+    --with-reboots) XV_REBOOTS=${2:?--with-reboots needs a number}; shift ;;
+    --root) export XAVIER_VALIDATE_ROOT=${2:?--root needs a directory}; shift ;;
+    -h | --help) usage; exit 0 ;;
+    *) die "unknown option $1 (see --help)" ;;
+  esac
+  shift
+done
+case $TIER in
+  1) ;;
+  2 | functional) TIER=2 ;;
+  *) die "--tier must be 1 or functional (got '$TIER')" ;;
+esac
+[[ $XV_REBOOTS =~ ^[0-9]+$ ]] || die "--with-reboots needs a number (got '$XV_REBOOTS')"
+
+export XV_GPU XV_DEEP XV_MODESETS XV_BENCH_MODEL XV_DIR XV_ART XV_USER XV_LAN_URL XV_REBOOTS
+
+if ((TIER == 2)); then
+  CATALOGUE=${XAVIER_VALIDATE_CATALOGUE:-$XV_DIR/functional/catalogue.tsv}
+  CHECKS_DIR=$XV_DIR/functional/tests.d
+  FN_PREFIX=ft_
+else
+  CATALOGUE=${XAVIER_VALIDATE_CATALOGUE:-$XV_DIR/catalogue.tsv}
+  CHECKS_DIR=$XV_DIR/checks.d
+  FN_PREFIX=chk_
+fi
+[[ -r $CATALOGUE ]] || die "no catalogue at $CATALOGUE"
+XV_WORK=$(mktemp -d "${TMPDIR:-/tmp}/xavier-validate.XXXXXX") || die "cannot create a work directory"
+export XV_WORK
+trap 'rm -rf "$XV_WORK"' EXIT
+
+PROFILE=none
+# shellcheck source=lib.sh
+source "$XV_DIR/lib.sh"
+# shellcheck source=functional/lib-func.sh
+((TIER == 2)) && source "$XV_DIR/functional/lib-func.sh"
+
+# ---- profile (detect_profile is in lib.sh) --------------------------------------------------------------------------------
+if ((LIST)) && [[ $PROFILE_ARG == auto ]]; then PROFILE_ARG=all; fi
+if [[ $PROFILE_ARG == auto ]]; then
+  PROFILE=$(detect_profile) || die "cannot derive the profile from the kernel release ($(rv /proc/sys/kernel/osrelease)); pass --profile"
+  PROFILE_SRC=auto
+else
+  PROFILE=$PROFILE_ARG PROFILE_SRC=given
+  [[ $PROFILE == all ]] || word_in "$PROFILE" "$XV_ALL_PROFILES" || die "unknown profile '$PROFILE' (one of: $XV_ALL_PROFILES auto)"
+fi
+export PROFILE
+
+# ---- catalogue --------------------------------------------------------------------------------------------------------------
+# tier 1 columns: id group profiles severity kind description how pass
+# tier 2 adds:    timeout_s (default 120) and flags (comma list: deep, flaky, gpu, desktop)
+declare -a C_ID C_GROUP C_PROF C_SEV C_KIND C_DESC C_HOW C_PASS C_TO C_FLAGS
+while IFS=$'\t' read -r id group profs sev kind desc how pass tmo flags; do
+  [[ -z $id || $id == \#* || $id == id ]] && continue
+  [[ $sev == blocker || $sev == warn ]] || die "catalogue: $id has severity '$sev'"
+  if ((TIER == 2)); then
+    [[ $kind == func || $kind == mut || $kind == reboot || $kind == manual || $kind == planned ]] || die "functional catalogue: $id has kind '$kind'"
+    [[ -z $tmo || $tmo =~ ^[0-9]+$ ]] || die "functional catalogue: $id has timeout '$tmo'"
+  else
+    [[ $kind == file || $kind == cmd || $kind == bench || $kind == planned ]] || die "catalogue: $id has kind '$kind'"
+  fi
+  C_ID+=("$id") C_GROUP+=("$group") C_PROF+=("$profs") C_SEV+=("$sev") C_KIND+=("$kind") C_DESC+=("$desc") C_HOW+=("$how") C_PASS+=("$pass")
+  C_TO+=("${tmo:-120}") C_FLAGS+=("${flags:-}")
+done <"$CATALOGUE"
+((${#C_ID[@]})) || die "empty catalogue"
+
+applies() { [[ $PROFILE == all ]] || prof_match "${C_PROF[$1]}" "$PROFILE"; }
+has_flag() { [[ ,${C_FLAGS[$1]}, == *",$2,"* ]]; }
+
+if ((LIST)); then
+  if ((MD)); then
+    if ((TIER == 2)); then
+      echo "| ID | Profiles | Sev | Kind | Timeout | Flags | What | How to test | Pass criterion |"
+      echo "|---|---|---|---|---|---|---|---|---|"
+    else
+      echo "| ID | Profiles | Sev | Kind | What | How to test | Pass criterion |"
+      echo "|---|---|---|---|---|---|---|"
+    fi
+  fi
+  for i in "${!C_ID[@]}"; do
+    applies "$i" || continue
+    if ((MD)); then
+      if ((TIER == 2)); then
+        printf '| %s | %s | %s | %s | %ss | %s | %s | %s | %s |\n' "${C_ID[i]}" "${C_PROF[i]}" "${C_SEV[i]}" "${C_KIND[i]}" "${C_TO[i]}" "${C_FLAGS[i]:--}" "${C_DESC[i]//|/\\|}" "\`${C_HOW[i]//|/\\|}\`" "${C_PASS[i]//|/\\|}"
+      else
+        printf '| %s | %s | %s | %s | %s | %s | %s |\n' "${C_ID[i]}" "${C_PROF[i]}" "${C_SEV[i]}" "${C_KIND[i]}" "${C_DESC[i]//|/\\|}" "\`${C_HOW[i]//|/\\|}\`" "${C_PASS[i]//|/\\|}"
+      fi
+    else
+      printf '%-9s %-12s %-7s %-7s %s\n' "${C_ID[i]}" "${C_PROF[i]}" "${C_SEV[i]}" "${C_KIND[i]}" "${C_DESC[i]}"
+    fi
+  done
+  exit 0
+fi
+
+# ---- checks -----------------------------------------------------------------------------------------------------------------
+for f in "$CHECKS_DIR"/[0-9][0-9]-*.sh; do
+  # shellcheck source=/dev/null
+  source "$f"
+done
+
+sel() { # sel ID GROUP LIST: is it selected by a comma list of IDs/groups?
+  local t; local IFS=,
+  for t in $3; do [[ -z $t ]] && continue; [[ $t == "$1" || $t == "$2" ]] && return 0; done
+  return 1
+}
+if [[ -n $ONLY ]]; then # every --only token must name a catalogue ID or group
+  for t in ${ONLY//,/ }; do
+    found=0
+    for i in "${!C_ID[@]}"; do [[ ${C_ID[i]} == "$t" || ${C_GROUP[i]} == "$t" ]] && found=1; done
+    ((found)) || die "--only: '$t' is neither a check ID nor a group"
+  done
+fi
+
+host=$(rv /etc/hostname) || host=$(hostname 2>/dev/null || echo unknown)
+kernel=$(rv /proc/sys/kernel/osrelease) || kernel=unknown
+boot_id=$(rv /proc/sys/kernel/random/boot_id) || boot_id=unknown
+date_utc=$(date -u +%FT%TZ)
+
+# ---- tier 2 plumbing: gating, artifacts, watchdog, deferred cleanups -------------------------------------------------------------
+# gate_of I: why test I is not run right now (empty = run it)
+gate_of() {
+  local i=$1
+  [[ ${C_KIND[i]} == planned ]] && { printf 'planned: %s' "${C_PASS[i]}"; return; }
+  ((TIER == 2)) || return 0
+  case ${C_KIND[i]} in
+    manual) printf 'manual: %s' "${C_PASS[i]}"; return ;;
+    reboot)
+      if ((XV_REBOOTS > 0)); then printf 'the %s-boot replay is driven from the workstation (run_on_board.sh --with-reboots %s), not from the board: see its *-reboots.json' "$XV_REBOOTS" "$XV_REBOOTS"
+      else printf 'opt-in: run_on_board.sh --tier functional --with-reboots N (serial capture attached, retry-counter guard)'; fi
+      return ;;
+  esac
+  if has_flag "$i" deep && ((!XV_DEEP)); then printf 'opt-in (--deep): %s' "${C_HOW[i]}"; return; fi
+  if has_flag "$i" modeset && ((!XV_MODESETS)); then printf 'opt-in (--with-modesets): %s' "${C_HOW[i]}"; return; fi
+  if has_flag "$i" gpu && ((!XV_GPU)); then printf '%s' "--no-gpu"; return; fi
+}
+
+# run_defers ID: run the cleanups the test registered with defer(), newest first; each is a one-line shell command, run in a subshell
+run_defers() {
+  local f=$XV_WORK/defer.$1 l n=0 fails=0
+  [[ -s $f ]] || return 0
+  while IFS= read -r l; do
+    [[ -n $l ]] || continue
+    n=$((n + 1))
+    if ((FIXTURE)) && [[ -z ${XV_DEFER_REAL:-} ]]; then printf 'registered (fixture: not executed): %s\n' "$l" >>"$XV_WORK/cleanup.$1"; continue; fi
+    ( set +e; eval "$l" ) >>"$XV_WORK/cleanup.$1" 2>&1 || { fails=$((fails + 1)); _rec warn "cleanup failed: ${l:0:80}"; }
+  done < <(awk '{a[NR] = $0} END {for (k = NR; k > 0; k--) print a[k]}' "$f")
+  _rec info "cleanup: $n action(s), $fails failed"
+}
+
+if ((TIER == 2)); then
+  [[ -n $XV_ART ]] || { ((FIXTURE)) && XV_ART=$XV_WORK/artifacts || XV_ART=/var/tmp/xavier-functional/$(date -u +%Y%m%dT%H%M%SZ); }
+  export XV_ART
+  ((DRY)) || mkdir -p "$XV_ART" 2>/dev/null || die "cannot create the artifact directory $XV_ART"
+fi
+
+if ((CLEANUP)); then
+  ((TIER == 2)) || die "--cleanup is a tier 2 option (--tier functional)"
+  echo "== xavier-validate $XV_VERSION cleanup profile=$PROFILE host=$host"
+  while read -r fn; do
+    printf '%-14s ' "$fn"
+    if ( set +e; "$fn" ) >"$XV_WORK/cln.out" 2>&1; then echo ok; else echo "FAILED: $(tr '\n' ' ' <"$XV_WORK/cln.out" | cut -c1-160)"; fi
+  done < <(declare -F | awk '{print $3}' | grep '^cln_' | sort)
+  exit 0
+fi
+
+n_pass=0 n_fail=0 n_warn=0 n_skip=0 n_err=0 n_would=0
+declare -a J_RES
+((QUIET)) || echo "== xavier-validate $XV_VERSION tier=$TIER profile=$PROFILE ($PROFILE_SRC) host=$host kernel=$kernel root=${R:-/} $date_utc"
+if ((!FIXTURE && EUID != 0)); then echo "note: not root: checks that need root are SKIPped (use sudo)"; fi
+if ! bl_have_board; then echo "note: no per-board baseline (looked in ${BOARD_BASELINE_DIR:-no baseline directory}): the identity checks SKIP; run capture_baseline.sh from the workstation (xavier-os validate --capture-baseline), see validate/README.md"; fi
+
+# tier 2 records CmaFree (MiB) before/after every test: the CMA pool is what display buffers come from, and a leak must be attributable to one test.
+# CmaFree counts clean page cache in the pool as used (14 GB of file I/O: 402 -> 12 MiB, `drop_caches` gives it back, report 31), so every reading follows `sync; drop_caches 1`.
+cma_mib() { [[ -n ${R:-} ]] || { sync; echo 1 >/proc/sys/vm/drop_caches 2>/dev/null || true; }; awk '/^CmaFree:/ { printf "%d", $2 / 1024 }' "$R/proc/meminfo" 2>/dev/null; }
+for i in "${!C_ID[@]}"; do
+  id=${C_ID[i]}
+  applies "$i" || continue
+  [[ -z $ONLY ]] || sel "$id" "${C_GROUP[i]}" "$ONLY" || continue
+  ! sel "$id" "${C_GROUP[i]}" "$SKIP" || continue
+  status='' detail='' notes='' dur=0 cma0='' cma1=''
+  fn=${FN_PREFIX}${id//-/_}
+  gate=$(gate_of "$i")
+  if ((DRY)); then
+    if [[ -n $gate ]]; then printf 'SKIP  %-9s would skip: %s\n' "$id" "$gate"
+    else n_would=$((n_would + 1)); printf 'RUN   %-9s %s, timeout %ss%s, %s: %s\n' "$id" "${C_KIND[i]}" "${C_TO[i]}" "${C_FLAGS[i]:+, flags ${C_FLAGS[i]}}" "${C_SEV[i]}" "${C_DESC[i]}"; fi
+    continue
+  fi
+  if [[ -n $gate ]]; then
+    status=SKIP detail=$gate
+  elif ! declare -F "$fn" >/dev/null; then
+    status=ERROR detail="no implementation $fn in $(basename "$CHECKS_DIR")"
+  else
+    _REC=$XV_WORK/rec.$id
+    : >"$_REC"
+    export _REC
+    rm -f "$XV_WORK/done.$id" "$XV_WORK/timeout.$id" "$XV_WORK/defer.$id"
+    if ((TIER == 2)); then
+      # the test runs in a background subshell under a watchdog: a hang is TERM'd (children first), then KILL'd, then its deferred cleanups run
+      XV_CUR=$id
+      export XV_CUR
+      t0=$SECONDS
+      cma0=$(cma_mib)
+      ( set +e; trap 'exit 143' TERM; "$fn"; : >"$XV_WORK/done.$id" ) >/dev/null 2>"$XV_WORK/err.$id" &
+      tp=$!
+      ( trap 'kill $(jobs -p) 2>/dev/null; exit 0' TERM
+        sleep "${C_TO[i]}" & wait "$!"
+        : >"$XV_WORK/timeout.$id"; pkill -TERM -P "$tp" 2>/dev/null; kill -TERM "$tp" 2>/dev/null
+        sleep 5; pkill -KILL -P "$tp" 2>/dev/null; kill -KILL "$tp" 2>/dev/null ) >/dev/null 2>&1 &
+      wd=$!
+      { wait "$tp"; } 2>/dev/null
+      rc=$?
+      kill -TERM "$wd" 2>/dev/null; { wait "$wd"; } 2>/dev/null
+      dur=$((SECONDS - t0))
+      cma1=$(cma_mib)
+      if [[ $cma0 =~ ^[0-9]+$ && $cma1 =~ ^[0-9]+$ ]]; then mkdir -p "$XV_ART" 2>/dev/null; printf '%s\t%s\t%s\n' "$id" "$cma0" "$cma1" >>"$XV_ART/cma-per-test.tsv"; else cma0='' cma1=''; fi
+      run_defers "$id"
+    else
+      ( set +e; "$fn"; : >"$XV_WORK/done.$id" ) >/dev/null 2>"$XV_WORK/err.$id"
+      rc=$?
+    fi
+    bads=$(awk -F'\t' '$1=="bad"{printf "%s%s", s, $2; s="; "}' "$_REC")
+    warns=$(awk -F'\t' '$1=="warn"{printf "%s%s", s, $2; s="; "}' "$_REC")
+    oks=$(awk -F'\t' '$1=="ok"{printf "%s%s", s, $2; s="; "}' "$_REC")
+    nas=$(awk -F'\t' '$1=="na"{printf "%s%s", s, $2; s="; "}' "$_REC")
+    notes=$(awk -F'\t' '$1=="info"{print $2}' "$_REC")
+    if [[ -e $XV_WORK/timeout.$id ]]; then
+      status=FAIL detail="timeout after ${C_TO[i]} s (the test was killed and its cleanups ran)${bads:+; $bads}"
+      [[ ${C_SEV[i]} == blocker ]] || status=WARN
+    elif [[ ! -e $XV_WORK/done.$id ]]; then # the subshell never reached its end: exit/abort inside the check (a plain non-zero return is fine)
+      status=ERROR detail="check aborted (rc $rc): $(tr '\n' ' ' <"$XV_WORK/err.$id" | cut -c1-200)"
+    elif [[ -n $bads ]]; then
+      if [[ ${C_SEV[i]} == blocker ]]; then status=FAIL; else status=WARN; fi
+      detail=$bads${warns:+; $warns}
+    elif [[ -n $warns ]]; then status=WARN detail=$warns
+    elif [[ -n $oks ]]; then status=PASS detail=$oks${nas:+; (also: $nas)}
+    elif [[ -n $nas ]]; then status=SKIP detail=$nas
+    else status=ERROR detail="check recorded no result"
+    fi
+    # a test known to be timing-dependent (catalogue flag flaky) never fails the run: its FAIL is a WARN
+    if [[ $status == FAIL ]] && has_flag "$i" flaky && [[ ! -e $XV_WORK/timeout.$id ]]; then status=WARN detail="flaky test: $detail"; fi
+  fi
+  case $status in
+    PASS) n_pass=$((n_pass + 1)) ;;
+    FAIL) n_fail=$((n_fail + 1)) ;;
+    WARN) n_warn=$((n_warn + 1)) ;;
+    SKIP) n_skip=$((n_skip + 1)) ;;
+    ERROR) n_err=$((n_err + 1)) ;;
+  esac
+  if ((!QUIET)) || [[ $status != PASS ]]; then printf '%-5s %-9s %s\n' "$status" "$id" "$detail"; fi
+  nj=
+  while IFS= read -r l; do [[ -z $l ]] || nj+="${nj:+,}\"$(json_esc "$l")\""; done <<<"$notes"
+  extra=
+  ((TIER == 2)) && extra=",\"duration_s\":$dur,\"flags\":\"${C_FLAGS[i]}\"${cma0:+,\"cma_free_mib\":[$cma0,$cma1]}"
+  J_RES+=("{\"id\":\"$id\",\"group\":\"${C_GROUP[i]}\",\"severity\":\"${C_SEV[i]}\",\"kind\":\"${C_KIND[i]}\",\"status\":\"$status\",\"detail\":\"$(json_esc "$detail")\",\"notes\":[$nj]$extra}")
+done
+
+if ((DRY)); then
+  echo "== dry-run: $n_would would run, nothing executed (profile $PROFILE, tier $TIER)"
+  exit 0
+fi
+echo "== summary: $n_pass pass, $n_fail fail, $n_warn warn, $n_skip skip, $n_err error  (profile $PROFILE)"
+
+if [[ -n $JSON_OUT ]]; then
+  mkdir -p "$(dirname "$JSON_OUT")" || die "cannot create the directory of $JSON_OUT"
+  {
+    printf '{"schema":1,"tool":"xavier-validate","version":"%s","tier":%d,"profile":"%s","profile_source":"%s","host":"%s","kernel":"%s","boot_id":"%s","date_utc":"%s","fixture":%s,' \
+      "$XV_VERSION" "$TIER" "$PROFILE" "$PROFILE_SRC" "$(json_esc "$host")" "$(json_esc "$kernel")" "$(json_esc "$boot_id")" "$date_utc" "$( ((FIXTURE)) && echo true || echo false)"
+    ((TIER == 2)) && printf '"artifacts":"%s",' "$(json_esc "$XV_ART")"
+    printf '"summary":{"pass":%d,"fail":%d,"warn":%d,"skip":%d,"error":%d},"results":[' "$n_pass" "$n_fail" "$n_warn" "$n_skip" "$n_err"
+    for i in "${!J_RES[@]}"; do ((i == 0)) || printf ','; printf '\n%s' "${J_RES[i]}"; done
+    printf '\n]}\n'
+  } >"$JSON_OUT" || die "cannot write $JSON_OUT"
+fi
+
+((n_err == 0)) || exit 2
+((n_fail == 0)) || exit 1
+((STRICT && n_warn > 0)) && exit 1
+exit 0

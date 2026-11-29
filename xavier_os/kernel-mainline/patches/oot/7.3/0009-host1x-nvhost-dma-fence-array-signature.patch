@@ -1,0 +1,17 @@
+Subject: [PATCH] host1x-nvhost: dma_fence_array_create lost its signal_on_any argument in Linux 7
+
+The 7.x signature is dma_fence_array_create(num_fences, fences, context, seqno); the array always
+signals when all fences signal. The old call passed false for signal_on_any, which is the same
+behaviour, so dropping the argument preserves the semantics. Needed by the compute set on 7.3.6.
+
+--- a/nvidia-oot/drivers/gpu/host1x-nvhost/nvhost_ctrl.c
++++ b/nvidia-oot/drivers/gpu/host1x-nvhost/nvhost_ctrl.c
+@@ -474,7 +474,7 @@
+ 	} else {
+ 		/* the array takes over the fence references and the fences[] allocation */
+-		array = dma_fence_array_create(num_pts, fences, dma_fence_context_alloc(1), 1, false);
++		array = dma_fence_array_create(num_pts, fences, dma_fence_context_alloc(1), 1);
+ 		if (!array) {
+ 			err = -ENOMEM;
+ 			goto put_fences;
+ 		}

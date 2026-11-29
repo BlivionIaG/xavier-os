@@ -1,0 +1,49 @@
+#!/bin/bash
+# Chromium for the GPU-composited session (report 33 §14 C2, §16). Installed as /opt/xavier-gpu/bin/chromium-gpu. NOT the default browser,
+# never wired into omarchy's launchers: run it by hand or point a keybinding at it.
+#
+# Off by default. The switch files select what it does (all live in ~/.local/share/xavier-gpu/):
+#   (none)                  plain `chromium` in the stock environment: software rendering exactly as without this wrapper
+#   chromium-gpu            NVIDIA EGL for this process (ANGLE gles-egl on the GV11B) with the SAFE flags of
+#                           /usr/share/xavier-gpu/chromium/gpu-session.conf. On its own this leaves the GPU process sandboxed but unable to
+#                           open the nvrm channel after its sandbox starts (measured: "Can't initialize nvrm channel", eglCreateSync 0x3003).
+#   chromium-gpu-sandbox    ADDITIONALLY LD_PRELOADs /opt/xavier-gpu/lib/libgpuc-fdbroker.so into Chromium. The GPU process keeps its seccomp-bpf
+#                           sandbox and its broker allowlist; the shim only answers opens of /dev/dri, /dev/dri/renderD128 and /dev/host1x-fence
+#                           through a small helper started before the sandbox (report 33 §16: what it fixes, what it exposes). RECOMMENDED.
+#   chromium-no-gpu-sandbox ADDITIONALLY appends /usr/share/xavier-gpu/chromium/NO-GPU-SANDBOX.conf (`--disable-gpu-sandbox`).
+#                           SECURITY TRADE-OFF: the GPU process, which parses untrusted web content (shaders, WebGL, video), then runs WITHOUT
+#                           its seccomp sandbox and with the user's full file and device access. Superseded by chromium-gpu-sandbox; kept as an
+#                           explicit opt-in. If BOTH chromium-gpu-sandbox and chromium-no-gpu-sandbox exist the sandboxed mode wins.
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=../session/env.sh
+. "$here/../session/env.sh"
+
+conf_dir=${GPUC_CHROMIUM_CONF_DIR:-/usr/share/xavier-gpu/chromium}
+fdbroker_so=${GPUC_FDBROKER_SO:-$GPUC_PREFIX/lib/libgpuc-fdbroker.so}
+flags=()
+read_conf() { # file: one flag per line, '#' comments
+  local l
+  while IFS= read -r l; do
+    l=${l%%#*}; l=${l#"${l%%[![:space:]]*}"}; l=${l%"${l##*[![:space:]]}"}
+    [[ -n $l ]] && flags+=("$l")
+  done <"$1"
+}
+
+if [[ -e $GPUC_STATE/chromium-gpu ]]; then
+  gpuc_env_client "${GPUC_CHROMIUM_VARIANT:-wayland}"
+  read_conf "$conf_dir/gpu-session.conf"
+  if [[ -e $GPUC_STATE/chromium-gpu-sandbox ]]; then
+    if [[ -e $GPUC_STATE/chromium-no-gpu-sandbox ]]; then
+      echo "chromium-gpu: chromium-gpu-sandbox and chromium-no-gpu-sandbox both exist in $GPUC_STATE: the SANDBOXED mode wins, --disable-gpu-sandbox is NOT passed (remove chromium-gpu-sandbox for the unsandboxed mode)" >&2
+    fi
+    if [[ -r $fdbroker_so ]]; then
+      export LD_PRELOAD="$fdbroker_so${LD_PRELOAD:+:$LD_PRELOAD}"
+    else
+      # fail closed: the sandbox stays on, the GPU process just cannot open its nvrm channel (software fallback for sync), as without the shim
+      echo "chromium-gpu: chromium-gpu-sandbox is set but $fdbroker_so is missing: running with the GPU sandbox ON and without the fd broker" >&2
+    fi
+  elif [[ -e $GPUC_STATE/chromium-no-gpu-sandbox ]]; then
+    read_conf "$conf_dir/NO-GPU-SANDBOX.conf"
+  fi
+fi
+exec chromium "${flags[@]}" "$@"

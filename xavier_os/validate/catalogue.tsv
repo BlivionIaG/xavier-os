@@ -1,0 +1,148 @@
+# catalogue.tsv - the checklist of the base system the Omarchy desktop depends on (report docs/research/omarchy-port/19-base-validation.md).
+# Columns (TAB separated, no empty field): id  group  profiles  severity  kind  description  how  pass
+#   profiles : comma list of primary mainline-l1 mainline-l2 mainline-l3 rescue, or the aliases all, stock (primary,rescue), ml (mainline-l*), ml2 (mainline-l2,l3), nvme (all but rescue)
+#   severity : blocker (a deviation is a FAIL, exit 1) | warn (a deviation is a WARN, exit 1 only with --strict)
+#   kind     : file (read from files, fixture-testable) | cmd (runs a command, fixture answers from cmds/) | bench (runs a GPU workload, board only) | planned (not implemented yet, always SKIP)
+# Generated views: `xavier-validate --list --md` (the table in report 19). The check code lives in checks.d/*.sh as chk_<ID with - replaced by _>.
+id	group	profiles	severity	kind	description	how	pass
+BOOT-01	BOOT	all	blocker	file	extlinux.conf is structurally valid	parse /boot/extlinux/extlinux.conf (on the rescue key: the APP mounted at $XAVIER_APP_ROOT)	one DEFAULT; 1..10 unique labels; DEFAULT names a label; every LINUX/INITRD/FDT file exists
+BOOT-02	BOOT	all	blocker	file	DEFAULT boot label is the baseline default	ext_default of extlinux.conf	DEFAULT == baseline boot.default (arch-mainline-L4 since ADR 0013; primary and arch-usb stay as serial-selected fallbacks)
+BOOT-03	BOOT	all	blocker	file	expected boot labels present and in menu order	label list of extlinux.conf	primary, arch-usb, arch-mainline-L1, arch-mainline-L2 present in that order; extra labels are noted
+BOOT-04	BOOT	all	blocker	file	stock Image and initrd are hash-stable	sha256sum /boot/Image /boot/initrd	equal to baseline boot.stock_image_sha256 / boot.stock_initrd_sha256
+BOOT-05	BOOT	all	blocker	file	mainline 6.18.63 Image and padded DTB are hash-stable	sha256sum of /boot/omarchy/mainline-6.18.63/{Image-6.18.63-xavier1,tegra194-p2972-0000.dtb}	equal to baseline boot.mainline_image_sha256 / boot.mainline_dtb_sha256 (1f1a257d.. / cb9ffc1d..)
+BOOT-06	BOOT	all	blocker	file	boot labels have the right features	per-label LINUX/INITRD/FDT/APPEND of extlinux.conf	stock labels: INITRD (xusb.bin), no FDT; mainline: FDT, no INITRD, efi=noruntime, ttyTCU0, net.ifnames=0; L1 blacklists tegra_drm,host1x; L2 does not and has cma=256M
+BOOT-07	BOOT	all	blocker	file	label roots point at the right partition	root= of each APPEND	arch-usb -> key PARTUUID 9d816ae7..; primary -> /dev/nvme0n1p1 or APP PARTUUID 0622fda8..; mainline labels -> APP PARTUUID
+BOOT-08	BOOT	all	blocker	file	running root is the expected device	/proc/self/mountinfo + /dev/disk/by-partuuid	NVMe APP (nvme0n1p1, PARTUUID 0622fda8..) on primary and mainline; the key (PARTUUID 9d816ae7..) on rescue
+BOOT-09	BOOT	all	blocker	cmd	ext4 of the APP has no UEFI-hostile feature	dumpe2fs -h /dev/nvme0n1p1	none of metadata_csum_seed inline_data ea_inode encrypt meta_bg casefold (ADR 0007); orphan_file is noted only
+BOOT-10	BOOT	nvme	blocker	file	fstab mounts / by the APP filesystem UUID	/etc/fstab	root entry UUID == baseline boot.fs_uuid, ext4, no mmcblk or Ubuntu entry
+BOOT-11	BOOT	all	blocker	file	no stale labels or device references	extlinux.conf, /etc/fstab, /dev/disk/by-*	no root=LABEL=, /dev/mmcblk or ubuntu in extlinux; labels known; every fstab UUID=/LABEL=/PARTUUID= resolves
+BOOT-12	BOOT	all	warn	file	rescue key is plugged in	/dev/disk/by-partuuid/9d816ae7..	the key's PARTUUID node exists
+BOOT-13	BOOT	all	blocker	file	migration stamp present and no Ubuntu remnants	/etc/xavier-nvme-release (rescue: /etc/xavier-usb-release), etc/apt var/lib/dpkg usr/bin/apt ...	stamp FS_UUID matches; none of the Ubuntu paths exist
+BOOT-14	BOOT	all	warn	file	menu timing	TIMEOUT and MENU TITLE of extlinux.conf	TIMEOUT == baseline boot.timeout (30 = 3 s) and a MENU TITLE exists
+BOOT-15	BOOT	all	blocker	file	module trees of every bootable kernel are installed	/usr/lib/modules/<release>/modules.dep	present for every release in baseline kernel.modules_dirs (5.10.216-tegra, 6.18.63-xavier1)
+BOOT-16	BOOT	mainline-l3	warn	planned	gpu kernel 6.18.63-xavier1-gpu staged with label arch-mainline-L3	extlinux.conf + /boot/omarchy/mainline-6.18.63-gpu	planned for E3: Image/DTB hashes and label present
+UEFI-01	UEFI	all	blocker	cmd	nv-update-verifier (nvbootctrl verify) ran this boot and succeeded	systemctl show nv-update-verifier.service	ActiveState=active, Result=success, ExecMainStatus=0 (also under efi=noruntime, report 14)
+UEFI-02	UEFI	stock	blocker	file	UEFI RootfsStatusSlotA is 00000000 (bootable)	od of /sys/firmware/efi/efivars/RootfsStatusSlotA-781e084c-...	bytes 07 00 00 00 00 00 00 00 (ADR 0003: 0xFF would force the recovery boot)
+UEFI-03	UEFI	stock	blocker	cmd	nvbootctrl slots are normal	nvbootctrl dump-slots-info	current slot A, slot 0 status normal, exit 0
+UEFI-04	UEFI	ml	blocker	cmd	efi=noruntime behaves as documented on mainline	nvbootctrl dump-slots-info, /sys/firmware/efi/efivars	efi=noruntime on the cmdline, efivars empty, dump-slots-info exits non-zero (BootChainFwCurrent unreadable): expected, report 14 7.3
+UEFI-05	UEFI	all	blocker	cmd	retry-counter service is installed and enabled	/etc/nv_boot_control.conf, systemctl is-enabled nv-update-verifier.service	conf present with TNSPEC, unit enabled
+UEFI-06	UEFI	all	warn	cmd	the verifier did not need restarts	systemctl show -p NRestarts nv-update-verifier.service	NRestarts=0
+KERN-01	KERN	all	blocker	file	running kernel release is the expected one for the entry	/proc/sys/kernel/osrelease	== baseline kernel.release of the selected profile: the value follows baselines/*.json, it is never hard-coded here (5.10.216-tegra on primary/rescue; 6.18.63-xavier1 on L1/L2; 6.18.63-xavier1-gpu on L3; on mainline-l4 it is the promoted DEFAULT kernel, now 6.18.63-xavier3-gpu, promoted 2026-11-13)
+KERN-02	KERN	all	blocker	file	kernel is not tainted	/proc/sys/kernel/tainted	value & ~kernel.taint_allowed_mask == 0 (0 on mainline, report 14)
+KERN-03	KERN	all	blocker	cmd	no oops, BUG, call trace or panic in the kernel log	dmesg	no BUG: / Oops / Call trace: / Unable to handle kernel / Kernel panic / RIP: / rcu stall lines
+KERN-04	KERN	all	blocker	file	kernel cmdline is the expected one	/proc/cmdline	every token of baseline kernel.cmdline_expect present, none of kernel.cmdline_forbid
+KERN-05	KERN	ml	blocker	cmd	modules are signed and signature enforcement is on	/sys/module/module/parameters/sig_enforce, modinfo -F signer	sig_enforce=Y; sampled modules signed by "Xavier mainline module signing"
+KERN-06	KERN	all	blocker	file	cgroup v2 (unified hierarchy) is mounted with the controllers systemd needs	/sys/fs/cgroup/cgroup.controllers, mountinfo	cgroup2 on /sys/fs/cgroup with cpu memory io pids
+KERN-07	KERN	all	warn	file	BPF available	/proc/sys/net/core/bpf_jit_enable, /sys/kernel/btf/vmlinux, /sys/fs/bpf	JIT sysctl present; on mainline also BTF and bpffs (stock 5.10 lacks BPF LSM and cgroup firewalling: known)
+KERN-08	KERN	all	warn	file	PSI (pressure stall information) is enabled	/proc/pressure/{cpu,memory,io}	all three exist (systemd-oomd needs them)
+KERN-09	KERN	all	warn	file	zram with zstd	/sys/block/zram0/comp_algorithm, /proc/swaps	zstd selected and zram0 is swap (known gap on 6.18: report 14 7.7 item 4)
+KERN-10	KERN	all	blocker	file	namespaces available (browser sandbox, podman, systemd units)	/proc/self/ns/*, /proc/sys/user/max_user_namespaces	user mnt net pid uts ipc cgroup exist and max_user_namespaces > 0
+KERN-11	KERN	ml	warn	file	kernel lockdown state is recorded	/sys/kernel/security/lockdown	integrity or confidentiality active; "none" is stage 0 of report 12 6.3 and a WARN
+KERN-12	KERN	all	warn	cmd	boot time is sane	systemd-analyze	boot finished and kernel+userspace <= baseline boot.startup_max_s (90 s; measured 20-40 s)
+KERN-13	KERN	all	blocker	cmd	it is the AGX Xavier devkit on aarch64	/proc/device-tree/model, /proc/device-tree/compatible, uname -m	model == baseline dt.model, compatible has nvidia,tegra194, aarch64
+IDENT-01	IDENT	all	blocker	file	hostname	/etc/hostname, /proc/sys/kernel/hostname	== baseline identity.hostname
+IDENT-02	IDENT	all	blocker	file	it is an Arch Linux ARM system	/etc/os-release, /etc/debian_version	ID is archarm or arch, or ID_LIKE contains arch (Omarchy rewrites it to ID=omarchy ID_LIKE=arch); no /etc/debian_version
+IDENT-03	IDENT	all	blocker	file	login user and sudo	/etc/passwd, /home/<identity.user>/.ssh/authorized_keys, /etc/sudoers.d	<identity.user> uid 1000, authorized_keys non-empty, a sudoers.d file names <identity.user>
+IDENT-04	IDENT	all	blocker	cmd	ssh host key is the original one	ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub	fingerprint == baseline identity.hostkey_fp
+IDENT-05	IDENT	all	blocker	file	machine-id is initialised and stable	/etc/machine-id	32 hex characters, == baseline identity.machine_id (a change is a WARN)
+IDENT-06	IDENT	all	blocker	cmd	sshd is running and listening	systemctl is-active sshd.service, ss -H -ltn	active and a listener on port 22
+IDENT-07	IDENT	all	warn	cmd	time is synchronised	timedatectl show, date +%s	NTPSynchronized=yes and the clock is after 2026-01-01
+IDENT-08	IDENT	all	warn	cmd	locale and timezone	/etc/locale.conf, locale -a, /etc/localtime	LANG set and generated; /etc/localtime exists
+IDENT-09	IDENT	all	blocker	file	no default accounts or passwords	/etc/passwd, /etc/shadow	no alarm user; root password locked or empty field with no hash
+NET-01	NET	all	blocker	file	eth0 is up with carrier	/sys/class/net/eth0/{operstate,carrier}	operstate up, carrier 1
+NET-02	NET	all	blocker	file	eth0 negotiated 1 Gbps full duplex	/sys/class/net/eth0/{speed,duplex}	speed 1000, duplex full
+NET-03	NET	all	blocker	file	eth0 has the board MAC	/sys/class/net/eth0/{address,addr_assign_type}	baseline net.mac and assign type in baseline net.addr_assign_type (mainline: 3 set by udev, not 1 random)
+NET-04	NET	all	blocker	cmd	eth0 has the reserved IPv4 address	ip -4 -o addr show dev eth0	baseline net.ip
+NET-05	NET	all	blocker	cmd	default route via eth0 and the gateway answers	ip -4 route show default, ping -c1 gateway	default via a gateway on dev eth0; ping succeeds (skipped without ping)
+NET-06	NET	all	blocker	cmd	DNS resolves	/etc/resolv.conf, getent hosts archlinuxarm.org	a nameserver is configured; the name resolves (WARN when offline)
+NET-07	NET	all	warn	file	USB device-mode bridges do not take the default route	/sys/class/net/{l4tbr0,usb0,rndis0}, ip route	l4tbr0/usb0/rndis0 may exist (not packaged on Arch) but never carry the default route
+NET-08	NET	all	warn	cmd	no unexpected network listeners	ss -H -ltnup against allowlists/listeners.allow	every listener matches the allowlist (baseline: sshd 22, resolved 5355/53, networkd 68, avahi 5353, cups 631 lo)
+STOR-01	STOR	all	blocker	file	NVMe present on PCIe Gen3 x4	/sys/class/nvme/nvme0/model, /sys/bus/pci/devices/0000:01:00.0/current_link_*	model contains KIOXIA, link 8.0 GT/s PCIe, width 4
+STOR-02	STOR	all	blocker	cmd	NVMe SMART log is healthy	nvme smart-log /dev/nvme0	critical_warning 0, media_errors 0, spare >= threshold, percentage_used < nvme.pct_used_warn, temperature < thermal.idle_max_c
+STOR-03	STOR	all	warn	cmd	smartctl overall health	smartctl -H /dev/nvme0	PASSED
+STOR-04	STOR	all	blocker	cmd	APP filesystem state is clean without recorded errors	dumpe2fs -h /dev/nvme0n1p1	state clean, no "FS Error count"
+STOR-05	STOR	all	blocker	cmd	free space on /	df -P -k /	>= storage.root_min_free_gib_warn (20 GiB) passes; below it WARN; below storage.root_min_free_gib_fail (5 GiB) FAIL
+STOR-06	STOR	nvme	warn	file	LLM model store is present	/mnt/llm-models	directory exists and holds at least one .gguf
+STOR-07	STOR	all	warn	cmd	periodic TRIM	systemctl is-enabled fstrim.timer	enabled
+STOR-08	STOR	all	blocker	file	root filesystem is ext4 and read-write	/proc/self/mountinfo	/ is ext4 with rw
+STOR-09	STOR	all	warn	file	USB key detection	/sys/bus/usb/devices/*/{idVendor,idProduct}, /dev/disk/by-label/ARCH-ROOT	0951:1666 enumerated and the ARCH-ROOT label exists
+STOR-10	STOR	all	blocker	cmd	no filesystem or block-layer errors in the kernel log	dmesg	no EXT4-fs error/warning, I/O error, blk_update_request, nvme timeout/controller-down lines
+PWR-01	PWR	stock	blocker	cmd	nvpmodel mode is MODE_15W_DESKTOP (id 7)	nvpmodel -q, /etc/nvpmodel.conf	NV Power Mode: MODE_15W_DESKTOP and id 7; no MAXN
+PWR-02	PWR	all	blocker	file	EMC (DRAM) rate is the expected one	/sys/kernel/debug/bpmp/debug/clk/emc/rate	in baseline emc.rate_hz (1331200000; L1 may still be at 1600000000)
+PWR-03	PWR	ml	blocker	file	EMC pin is active on mainline	xavier-emc-pin.service, /sys/kernel/debug/emc/{min_rate,max_rate}, /etc/xavier/emc-pin.conf	service active; min_rate == max_rate == emc.rate_hz; EMC_PIN_MHZ=1331
+PWR-04	PWR	all	blocker	file	thermal zones are below the idle limit	/sys/class/thermal/thermal_zone*/temp	every zone < baseline thermal.idle_max_c (70 C) and at least one zone exists
+PWR-05	PWR	all	warn	file	fan controller present	/sys/class/hwmon/*/name, nvfancontrol.service	a pwmfan hwmon exists; on stock nvfancontrol.service is active
+PWR-06	PWR	all	warn	file	cpufreq governor and online cores	/sys/devices/system/cpu/{online,cpu*/cpufreq/scaling_governor}	online == baseline cpu.online (0-3 stock MODE_15W_DESKTOP, 0-7 mainline); governor schedutil on every online core
+PWR-07	PWR	all	blocker	cmd	no throttling, over-current or critical-temperature messages	dmesg	no throttl / thermal shutdown / critical temp / OC alarm lines
+PWR-08	PWR	stock	warn	cmd	GPU clock limit of the power mode	jetson_clocks --show	GPU MaxFreq == baseline gpu.max_hz (675750000 in MODE_15W_DESKTOP)
+GPU-01	GPU	stock	blocker	file	nvgpu and nvmap are loaded	/proc/modules	both modules present
+GPU-02	GPU	stock	blocker	file	GPU device nodes exist	/dev/nvmap /dev/nvhost-gpu /dev/nvhost-ctrl-gpu /dev/nvhost-as-gpu /dev/nvgpu/igpu0/ctrl	all exist
+GPU-03	GPU	stock	blocker	bench	CUDA 12.2 on sm_72 through the compat libcuda	deviceQuery (or the built-in cuda_sanity.cu) under cuda-12.2-env	device sm 7.2, driver and runtime version 12.2 (12020), Result = PASS
+GPU-04	GPU	stock	blocker	bench	tiny CUDA vector add	data/cuda_sanity.cu compiled with nvcc -arch=sm_72	1M floats added, 0 mismatches
+GPU-05	GPU	stock	blocker	bench	cuBLAS 12.2.5.6 has sm_72 code and SGEMM works	cuobjdump --list-elf libcublas.so.12, data/cuda_sanity.cu	version 12.2.5.6, >0 sm_72 ELF members, SGEMM 512x512 max_abs_diff < 1e-2
+GPU-06	GPU	stock	blocker	bench	llama-bench Qwen3-8B Q4_K_M -fa 1 within 5 % of the baseline	llama-bench -m MODEL -fa 1 -p 512 -n 128 -r 3 (needs --bench MODEL)	pp512 >= 151.22*0.95 and tg128 >= 9.07*0.95 tok/s (MODE_15W_DESKTOP)
+GPU-07	GPU	stock	blocker	cmd	no GPU fault or Xid-like errors in the kernel log	dmesg	no NVRM Xid, nvgpu mmu fault / sched error / fifo error, nvmap error lines
+GPU-08	GPU	stock	warn	cmd	CUDA 12.2 toolkit is the packaged one	/usr/local/cuda-12.2/bin/nvcc --version	release 12.2, V12.2.140
+GPU-20	GPU	mainline-l3	blocker	planned	out-of-tree nvgpu/nvmap/host1x load on 6.18.63-xavier1-gpu	/proc/modules, dmesg	planned for E3: modules loaded, no probe errors
+GPU-21	GPU	mainline-l3	blocker	planned	/dev/nvgpu/igpu0/* and /dev/nvmap exist	device nodes	planned for E3
+GPU-22	GPU	mainline-l3	blocker	planned	deviceQuery sm_72 with the R36 userspace set	deviceQuery	planned for E4
+GPU-23	GPU	mainline-l3	blocker	planned	llama-bench within 5 % of 151.22 / 9.07 on mainline	llama-bench	planned for E5 (needs the EMC pin and matched clocks)
+DISP-01	DISP	ml2	blocker	file	tegra_drm and host1x are loaded	/proc/modules, /proc/cmdline	both loaded and not blacklisted
+DISP-02	DISP	ml2	blocker	file	DRM nodes exist (by-path, the card index may be 0 or 1)	/dev/dri/by-path/*, /dev/dri/card*, /dev/dri/renderD*	a -card and a -render by-path link and the nodes
+DISP-03	DISP	ml2	blocker	file	HDMI connector is connected	/sys/class/drm/card*-HDMI-A-*/status	connected (needs a display on the devkit HDMI port)
+DISP-04	DISP	ml2	blocker	file	HDMI mode list	/sys/class/drm/card*-HDMI-A-*/modes	at least one WxH mode; first mode == baseline display.first_mode is noted
+DISP-05	DISP	ml2	warn	cmd	modetest lists the tegra device	modetest -M tegra	a connected connector with modes (SKIP without libdrm's modetest)
+DISP-06	DISP	ml2	blocker	file	EDID read from the monitor	/sys/class/drm/card*-HDMI-A-*/edid	>= 128 bytes and the 00 ff ff ff ff ff ff 00 header
+DISP-07	DISP	ml2	blocker	file	fbcon on the tegra DRM framebuffer	/dev/fb0, /sys/class/graphics/fb0/name, journalctl -k -b (then dmesg)	fb0 name tegradrmfb and "Console: switching to colour frame buffer device" in the boot journal or dmesg (dmesg's ring buffer rotates it out after hours of uptime)
+DISP-08	DISP	ml2	warn	cmd	no display or SMMU faults in the kernel log	dmesg	no tegradc/drm/host1x errors, no arm-smmu faults
+AUD-01	AUD	all	warn	file	HDA and APE sound cards enumerate	/proc/asound/cards	tegra-hda and tegra-ape present
+AUD-02	AUD	ml2	warn	file	HDMI audio ELD is valid when HDMI is connected	/proc/asound/card*/eld#*, connector status	an ELD with eld_valid 1 (SKIP when HDMI is not connected)
+AUD-03	AUD	all	warn	cmd	ALSA playback devices listed	aplay -l	at least one card listed (SKIP without alsa-utils)
+USB-01	USB	all	blocker	file	xHCI root hubs present	/sys/bus/usb/devices/usb{1,2}/{idVendor,product,speed}	usb1 (480) and usb2 (>=5000) are xHCI Host Controllers (1d6b)
+USB-02	USB	all	warn	file	keyboard and mouse present	/proc/bus/input/devices	a kbd handler and a mouse handler
+USB-03	USB	all	warn	file	USB device mode (UDC)	/sys/class/udc/*, /proc/modules	a UDC is registered (tegra-xudc)
+USB-04	USB	all	warn	cmd	no USB enumeration errors in the kernel log	dmesg	no "unable to enumerate", "device descriptor read error", xhci died lines
+SVC-01	SVC	all	blocker	cmd	no failed system units except the documented ones	systemctl --failed --no-legend --plain	empty; on mainline nvpmodel.service is allowed (known, report 14 7.7 item 5)
+SVC-02	SVC	all	blocker	cmd	system state is running	systemctl is-system-running	running; degraded only when every failed unit is allowlisted
+SVC-03	SVC	all	blocker	cmd	kernel error budget	dmesg -l err,crit,alert,emerg + allowlists/journal.allow	no error line outside the allowlist (eqosw EMEM decode x1, ...); nvgpu "sm err state" GPU-exception lines (provoked by compute-sanitizer / CUDA faults, CUDX-14) are a counted WARN, any other nvgpu error line is unknown
+SVC-04	SVC	all	blocker	cmd	journal error budget	journalctl -b -p err + allowlists/journal.allow	no error line outside the allowlist; the nvgpu sm-err-state line is a counted WARN (as SVC-03)
+SVC-05	SVC	all	warn	cmd	journal warning budget	journalctl -b -p warning + allowlists/journal.allow	no warning outside the allowlist (CQE recovery x1, zram zstd, regulatory.db, ...)
+SVC-06	SVC	all	blocker	cmd	required base units are active	systemctl is-active over baseline services.active	sshd, resolved, timesyncd, nv-update-verifier, serial-getty@ttyTCU0 and a network manager (alternatives with |)
+SVC-07	SVC	all	warn	cmd	no core dumps this boot	coredumpctl list --no-pager (rows newer than the boot time)	none
+DKR-01	DKR	mainline-l4,mainline-l5-736	warn	cmd	Docker daemon and configuration health	systemctl is-active docker.service, /etc/docker/daemon.json, docker info	docker.service active, daemon.json present and non-empty, docker info responds
+DKR-02	DKR	mainline-l4,mainline-l5-736	warn	cmd	NVIDIA / Xavier CDI spec active and discovered by Docker	systemctl is-active xavier-docker-cdi.service, /run/xavier-docker-cdi/*.json, docker info DiscoveredDevices	xavier-docker-cdi.service active, CDI spec defines nvidia.com/gpu, docker info lists cdi:nvidia.com/gpu= devices
+PKG-01	PKG	all	blocker	cmd	our packages verify clean	pacman -Qkk <installed packages of baseline packages.ours>	no altered or missing files outside /etc backup files
+PKG-02	PKG	all	blocker	cmd	pacman database is consistent	pacman -Dk	exit 0
+PKG-03	PKG	all	warn	file	reference rootfs lock is installed	pacman -Q vs xavier_os/lock/*.lock (name TAB version ...)	every locked package is installed at the locked version; extra packages are drift on a base-only system and expected once Omarchy is installed (OMA-15 locks that set); SKIP without a lock file
+PKG-04	PKG	all	blocker	cmd	repository signing is configured and the keyring is populated	/etc/pacman.conf, pacman-key --list-keys	every non-local repo has SigLevel Required (or the default); only the local xavier-os repo may be Optional TrustAll; keyring has keys
+PKG-05	PKG	all	warn	file	no unexpected held or ignored packages	/etc/pacman.conf HoldPkg IgnorePkg IgnoreGroup	every entry is in baseline packages.ignore_expected
+PKG-06	PKG	all	warn	cmd	pending update count	pacman -Qu	count <= baseline packages.updates_max (count noted; partial upgrades are forbidden: update fully or not at all)
+PKG-07	PKG	all	warn	file	no pacman lock, no unmerged .pacnew	/var/lib/pacman/db.lck, /etc/**.pacnew	none
+PKG-08	PKG	all	blocker	cmd	forbidden packages are not installed	pacman -Q against baseline packages.forbidden	none of nvidia-l4t-bootloader, nvidia-l4t-kernel, linux-aarch64, the cuda metapackage
+SEC-01	SEC	all	warn	file	kernel.kptr_restrict hardened	/proc/sys/kernel/kptr_restrict	>= 1 (report 12 6.2 wants 2)
+SEC-02	SEC	all	warn	file	kernel.dmesg_restrict set	/proc/sys/kernel/dmesg_restrict	1
+SEC-03	SEC	all	warn	file	unprivileged BPF disabled	/proc/sys/kernel/unprivileged_bpf_disabled	>= 1 (2 wanted)
+SEC-04	SEC	all	warn	file	user namespaces policy recorded	/proc/sys/user/max_user_namespaces	> 0 (browser sandbox, podman); 0 is a WARN
+SEC-05	SEC	all	warn	cmd	ssh authentication hardening	sshd -T	passwordauthentication no and permitrootlogin not yes; "yes" is the accepted known risk (user declined hardening 2026-11-11): WARN, never FAIL
+SEC-06	SEC	all	warn	cmd	a firewall is active and ssh is not locked out	ufw status, nft list ruleset	ufw active WITH an allow rule for 22/tcp (default deny incoming; an active ufw without it is flagged: Omarchy's firewall.sh allows no ssh) or a non-empty nftables ruleset; inactive and empty = WARN
+SEC-07	SEC	all	warn	file	world-writable device nodes	find /dev -perm -0002 against allowlists/world-writable-dev.allow	only the standard pseudo devices; accepted-risk entries (GPU nodes, report 12 6.1) are listed as WARN
+SEC-08	SEC	all	warn	cmd	group membership of <identity.user>	id -nG <identity.user>	video present (DRM/GPU access); docker absent (root equivalent)
+SEC-09	SEC	all	warn	file	CVE-watch hooks present	/usr/bin/arch-audit, xavier-security-update.timer, /etc/pacman.d/hooks/*cve*	at least one hook exists (report 12 6.5/6.6; not yet implemented: expect WARN)
+SEC-10	SEC	all	warn	file	other hardening sysctls	/proc/sys/{kernel/yama/ptrace_scope,kernel/sysrq,kernel/perf_event_paranoid,fs/protected_*}, /etc/sysctl.d/90-xavier-hardening.conf	ptrace_scope >= 1, sysrq != 1, perf_event_paranoid >= 2, protected_symlinks/hardlinks 1, the sysctl.d file exists
+SEC-11	SEC	all	warn	file	passwordless sudo is a recorded accepted risk	/etc/sudoers.d	NOPASSWD for <identity.user> is reported as WARN (user grant 2026-08-05)
+OMA-01	OMA	all	blocker	cmd	Omarchy is installed with the expected edition	omarchy-version, /etc/omarchy-edition, pacman -Q omarchy-desktop	omarchy-version prints a version, edition desktop, package installed (SKIP when Omarchy is not installed)
+OMA-02	OMA	all	blocker	cmd	Hyprland >= 0.57.0	pacman -Q hyprland	version >= 0.57.0 (software rendering detection for tegra, hyprwm/Hyprland#16343)
+OMA-03	OMA	all	blocker	cmd	Hyprland configuration loads without Lua errors (opt-in, --deep)	runuser -u <identity.user> -- env HYPRLAND_INSTANCE_SIGNATURE=x Hyprland --verify-config	opt-in because Hyprland 0.57.2/aarch64 SIGSEGVs after the load and leaves coredump journal lines; "Regular config at" printed and no Lua/config error line (SKIP without --deep)
+OMA-04	OMA	all	blocker	cmd	required packages and units	pacman -Q, systemctl is-enabled over baseline omarchy.packages / omarchy.units_enabled	every package installed, every unit enabled
+OMA-05	OMA	all	warn	file	remote-desktop path present	/usr/bin/omarchy-remote-vnc, /usr/lib/systemd/user/omarchy-remote-vnc.service, wayvnc	script executable, user unit present, wayvnc installed
+OMA-06	OMA	all	blocker	cmd	no failed user units	systemctl --user --failed (as <identity.user>)	empty (SKIP when <identity.user> has no running user manager)
+OMA-07	OMA	all	warn	file	Jetson software-rendering defaults applied	~<identity.user>/.local/state/omarchy/toggles/{hypr/no-animations.lua,hypr/window-opaque.lua,screensaver-off}	the three toggle files exist (patch 0007)
+OMA-08	OMA	all	warn	file	pacman repository order	/etc/pacman.conf	Arch Linux ARM repos first, xavier-os present, omarchy last (patch 0009)
+OMA-09	OMA	all	warn	file	managed 1080p monitor block	~<identity.user>/.config/hypr/monitors.lua	a "-- BEGIN xavier-omarchy monitor" block with hl.monitor mode 1920x1080@60 (omarchy.monitor_mode); --monitor-mode preferred removes it on purpose (WARN)
+OMA-10	OMA	all	blocker	file	Mesa uses kms_swrast, LIBGL_ALWAYS_SOFTWARE is not session-wide	/etc/xdg/uwsm/env.d/50-xavier-jetson, /etc/sddm.conf.d/20-xavier-greeter.conf, uwsm/profile env files	MESA_LOADER_DRIVER_OVERRIDE=kms_swrast under a *xavier* case and in GreeterEnvironment; LIBGL_ALWAYS_SOFTWARE not exported in /etc/xdg/uwsm, /etc/environment, /etc/profile.d, sddm.conf.d, ~/.config/uwsm
+OMA-11	OMA	all	blocker	cmd	SDDM runs only on the mainline kernel, with autologin	/etc/systemd/system/sddm.service.d/10-xavier-mainline.conf, /etc/sddm.conf.d/20-xavier-autologin.conf, systemctl is-active sddm	ConditionKernelVersion=*xavier*, User=<identity.user> Session=omarchy; sddm inactive on primary/rescue (by design), active on mainline-l2/l3, not judged on L1
+OMA-12	OMA	all	blocker	file	patch 0011: children of Hyprland get LIBGL_ALWAYS_SOFTWARE=1	/usr/share/omarchy/default/hypr/jetson-session.lua, /usr/share/omarchy/bin/omarchy-hw-platform	hl.on("hyprland.start") sets hl.env LIBGL_ALWAYS_SOFTWARE 1 on aarch64-jetson and omarchy-hw-platform prints aarch64-jetson
+OMA-13	OMA	all	blocker	cmd	quickshell comes from the omarchy repo	pacman -Qi quickshell	version >= omarchy.min_quickshell (0.3.2.r7) and Packager Omarchy (ALARM's 0.3.2-1 cannot satisfy omarchy-desktop)
+OMA-14	OMA	all	blocker	cmd	linux-modules-cleanup.service is masked	systemctl is-enabled linux-modules-cleanup.service, /etc/systemd/system-preset/00-xavier-omarchy.preset	masked (or not installed) and the preset says disable; the unit deletes the other kernel's /usr/lib/modules tree
+OMA-15	OMA	all	warn	file	installed set equals the Omarchy lock	pacman -Q vs xavier_os/lock/omarchy-desktop-pkglist.txt, sha256 of the files listed there	same names and versions (no missing, no extra, no version drift) and the locked config files have the locked sha256; SKIP without the lock file
+OMA-16	OMA	ml2	warn	cmd	Omarchy session is running	pgrep -x Hyprland	a Hyprland process exists (autologin finished; ~1 min after kernel start)

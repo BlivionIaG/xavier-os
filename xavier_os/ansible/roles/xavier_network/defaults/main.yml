@@ -1,0 +1,19 @@
+---
+# xavier_network - wired DHCP profile + the mainline overlay (MAC pin, EMC pin) rendered by scripts/usb/stage_mainline_e1.sh `print`
+# (that script stays the single source of the payloads; this role installs them with check mode and diff support).
+
+# no built-in MAC: set xavier_eth_mac (-e, group_vars) or XOS_BOARD_MAC (see ../../group_vars/all.yml)
+xavier_eth_mac: "{{ undef(hint='set xavier_eth_mac or XOS_BOARD_MAC (the own MAC of the board)') }}"
+xavier_lib_dir: /usr/local/libexec/xavier-os
+xavier_os_dir: "{{ playbook_dir }}/.."
+xavier_in_container: false
+
+# generator name -> destination, mode (the table of stage_mainline_e1.sh OVERLAY; verified by `config --root` in the container test)
+xavier_network_overlay:
+  - { gen: link, dest: /etc/systemd/network/10-eth0.link, mode: "0644" }
+  - { gen: networkd, dest: /etc/systemd/network/20-wired.network.d/10-xavier-mac.conf, mode: "0644" }
+  - { gen: emc-pin, dest: /usr/local/sbin/xavier-emc-pin, mode: "0755" }
+  - { gen: emc-service, dest: /etc/systemd/system/xavier-emc-pin.service, mode: "0644" }
+  - { gen: nvpmodel, dest: /etc/systemd/system/nvpmodel.service.d/10-xavier-mainline.conf, mode: "0644" }
+# user-editable: created once, never refreshed (the script's own rule); change EMC_PIN_MHZ there. No MAXN/nvpmodel change is made.
+xavier_network_emc_conf: /etc/xavier/emc-pin.conf

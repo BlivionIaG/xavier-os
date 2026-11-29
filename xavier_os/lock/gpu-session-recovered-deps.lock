@@ -1,0 +1,8 @@
+# Recovered 2026-11-19 from the private xavier-gpusession-builder image.
+# This is NOT a complete builder snapshot or a substitute for packages-base.lock.
+# Package files and signatures: ~/xavier-backups/gpu-session-dependencies-20261119/ on the Mac.
+# Builder image sha256:a138c10259dff555260227ff97354d0c23fc67c20f407dbd3df69c917bfafceb
+# filename  sha256
+meson-1.12.1-2-any.pkg.tar.xz	8b5f5b2168be053485f512debbb935f189c4b19f9a79d0e201fc91ccb5d15492
+eglexternalplatform-1.2.1-1-any.pkg.tar.xz	be74ff183890a94543860942c14daedd438061dbbf930370839da4a346e8a649
+wayland-protocols-1.50-1-any.pkg.tar.xz	f80768571ee75bb4676d3d28acc4955942c52b891d520a2edb4467cf00d75c70

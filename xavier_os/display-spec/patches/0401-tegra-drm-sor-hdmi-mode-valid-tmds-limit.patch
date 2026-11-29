@@ -1,0 +1,52 @@
+From: Xavier OS <noreply@invalid>
+Subject: [PATCH] tegra-drm: sor: reject HDMI modes the TMDS link cannot carry (> 600 MHz, > 340 MHz without SCDC)
+
+tegra_sor_connector_mode_valid() returns MODE_OK for everything. An HDMI 2.1 sink lists modes that need an FRL link
+(4096x2160@120/100, 3840x2160@120/100: 1188 MHz) and the SOR is a TMDS-only (HDMI 2.0, 600 MHz) transmitter, so
+they are offered to userspace and (when chosen) cannot work. Measured on the board (LG TV SSCR2, L4, report 28):
+`modetest -c` lists 4096x2160@120 / 3840x2160@120 at 1188000 kHz.
+
+The NVIDIA R35 driver filtered these (hdmi2.0.c: MAX_TMDS_FREQ 600000000, tegra_dc_valid_pixclock; modes above
+340 MHz are dropped when the sink has no HF-VSDB/SCDC). Same three rules here, HDMI only (DP has an AUX channel):
+
+  clock > 600000 kHz                              -> MODE_CLOCK_HIGH
+  clock > 340000 kHz and !hdmi.scdc.supported     -> MODE_CLOCK_HIGH
+  max_tmds_clock (EDID) known and clock above it  -> MODE_CLOCK_HIGH
+
+Applies to nvidia-oot (series subdir `nvidia-oot`, -p1) on top of 0300/0301. Not compiled (no OOT build by the author);
+dry-run applied against the R36.5 OOT drivers/gpu/drm/tegra/sor.c of the 6.18.63-xavier1-gpu build.
+Test: DISP-20 (xavier_os/display-spec/tests/disp2x.sh). See docs/research/omarchy-port/28-display-max-spec.md.
+
+---
+--- a/drivers/gpu/drm/tegra/sor.c
++++ b/drivers/gpu/drm/tegra/sor.c
+@@ -1818,6 +1818,29 @@
+ 			       struct drm_display_mode *mode)
+ #endif
+ {
++	struct tegra_output *output = connector_to_output(connector);
++	struct tegra_sor *sor = to_sor(output);
++	const struct drm_display_info *info = &connector->display_info;
++
++	/*
++	 * HDMI only (DP has an AUX channel). The SOR drives at most 600 MHz of
++	 * TMDS clock (HDMI 2.0; the NVIDIA R35 driver's MAX_TMDS_FREQ), and
++	 * everything above 340 MHz needs the sink to take the 1/40 clock ratio
++	 * and scrambling over SCDC. A sink's EDID can still list faster modes
++	 * (HDMI 2.1 TVs advertise 4K 100/120 Hz and 4096x2160@120 for FRL
++	 * links, 1188 MHz): do not offer what the link cannot carry.
++	 */
++	if (!sor->aux) {
++		if (mode->clock > 600000)
++			return MODE_CLOCK_HIGH;
++
++		if (mode->clock > 340000 && !info->hdmi.scdc.supported)
++			return MODE_CLOCK_HIGH;
++
++		if (info->max_tmds_clock && mode->clock > info->max_tmds_clock)
++			return MODE_CLOCK_HIGH;
++	}
++
+ 	return MODE_OK;
+ }
+ 

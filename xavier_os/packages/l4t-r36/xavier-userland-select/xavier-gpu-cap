@@ -1,0 +1,83 @@
+#!/bin/sh
+# xavier-gpu-cap - hold the GPU clock range of the out-of-tree nvgpu (mainline *-gpu kernels) to the nvpmodel MODE_15W_DESKTOP limits.
+#
+# Why : the stock 5.10.216-tegra `primary` boot runs nvpmodel mode 7 (MODE_15W_DESKTOP, /etc/nvpmodel.conf DEFAULT=7): GPU MIN_FREQ 318750000,
+#       MAX_FREQ 670000000 (`jetson_clocks --show` reports the table step 675750000). The mainline kernels have no nvpmodel: the OOT nvgpu
+#       devfreq (governor nvhost_podgov) goes up to 1377000000 on its own (E3b: llama-bench pp512 243 / tg128 11.46, about 60 % / 26 % above the
+#       15 W figures 151 / 9.07 at roughly twice the GPU power). MAXN is not approved for this board, so every *-gpu boot applies the 15 W limits.
+# How : writes the devfreq max_freq then min_freq of /sys/class/devfreq/17000000.gpu (max first: devfreq refuses min > max) and reads both back.
+#       The devfreq node exists only once nvgpu has registered it, so xavier-gpu-cap.service is started by udev
+#       (62-xavier-gpu-cap.rules: devfreq add of 17000000.gpu) and also at boot after xavier-gpu-load.service; running it twice is a no-op.
+#       Values come from /etc/xavier/gpu-cap.conf (GPU_CAP=no switches the cap off without removing anything).
+# Usage: xavier-gpu-cap [apply|status] [--dry-run]
+#   apply   (default; what the unit runs) write the limits; exit 0 when there is nothing to do (cap disabled, not a *-gpu kernel, no devfreq node yet)
+#   status  print the kernel, the config, the devfreq state (governor, cur/min/max, available steps); change nothing; exit 1 if the cap is not in effect
+# Env (tests): XAVIER_ETC XAVIER_UNAME_R XAVIER_DEVFREQ (devfreq directory, default from the config)
+set -eu
+
+ETC=${XAVIER_ETC:-/etc}
+KREL=${XAVIER_UNAME_R:-$(uname -r)}
+say() { echo "xavier-gpu-cap: $*" >&2; }
+
+mode=apply dry=0
+while [ $# -gt 0 ]; do
+  case $1 in
+    apply | status) mode=$1 ;;
+    --dry-run) dry=1 ;;
+    -h | --help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) say "unknown argument $1"; exit 2 ;;
+  esac
+  shift
+done
+
+# defaults = MODE_15W_DESKTOP of the stock nvpmodel_t194.conf (GPU MIN_FREQ 318750000, MAX_FREQ 670000000 -> table step 675750000)
+GPU_CAP=yes GPU_MIN_HZ=318750000 GPU_MAX_HZ=675750000 GPU_DEVFREQ=/sys/class/devfreq/17000000.gpu
+R36_KERNEL_GLOB='*-gpu'
+# shellcheck disable=SC1091
+[ ! -r "$ETC/xavier/userland.conf" ] || . "$ETC/xavier/userland.conf"
+# shellcheck disable=SC1091
+[ ! -r "$ETC/xavier/gpu-cap.conf" ] || . "$ETC/xavier/gpu-cap.conf"
+DEV=${XAVIER_DEVFREQ:-$GPU_DEVFREQ}
+
+num() { case $1 in '' | *[!0-9]*) return 1 ;; *) return 0 ;; esac; }
+num "$GPU_MIN_HZ" && num "$GPU_MAX_HZ" || { say "GPU_MIN_HZ/GPU_MAX_HZ in $ETC/xavier/gpu-cap.conf must be integers (Hz)"; exit 0; }
+[ "$GPU_MIN_HZ" -le "$GPU_MAX_HZ" ] || { say "GPU_MIN_HZ $GPU_MIN_HZ > GPU_MAX_HZ $GPU_MAX_HZ: refusing"; exit 0; }
+
+rd() { cat "$DEV/$1" 2>/dev/null || echo '?'; }
+# shellcheck disable=SC2254
+case $KREL in $R36_KERNEL_GLOB) gpukernel=1 ;; *) gpukernel=0 ;; esac
+
+if [ "$mode" = status ]; then
+  echo "kernel      : $KREL ($([ $gpukernel = 1 ] && echo "matches '$R36_KERNEL_GLOB'" || echo "does not match '$R36_KERNEL_GLOB': the cap does not apply"))"
+  echo "config      : GPU_CAP=$GPU_CAP GPU_MIN_HZ=$GPU_MIN_HZ GPU_MAX_HZ=$GPU_MAX_HZ ($DEV)"
+  if [ ! -d "$DEV" ]; then echo "devfreq     : $DEV does not exist (nvgpu not loaded or not yet registered)"; exit 1; fi
+  echo "governor    : $(rd governor)"
+  echo "cur_freq    : $(rd cur_freq)"
+  echo "min_freq    : $(rd min_freq)"
+  echo "max_freq    : $(rd max_freq)"
+  echo "available   : $(rd available_frequencies)"
+  [ "$(rd max_freq)" = "$GPU_MAX_HZ" ] && [ "$(rd min_freq)" = "$GPU_MIN_HZ" ] && { echo "cap         : in effect"; exit 0; }
+  echo "cap         : NOT in effect"; exit 1
+fi
+
+# ---- apply -------------------------------------------------------------------------------------------------------
+[ "$GPU_CAP" = yes ] || { say "GPU_CAP=$GPU_CAP: cap disabled in $ETC/xavier/gpu-cap.conf"; exit 0; }
+[ $gpukernel = 1 ] || { say "kernel $KREL does not match '$R36_KERNEL_GLOB': nothing to do"; exit 0; }
+[ -d "$DEV" ] || { say "$DEV does not exist yet (nvgpu registers its devfreq node on load/first power-on; udev starts this unit when it appears)"; exit 0; }
+
+if [ "$(rd max_freq)" = "$GPU_MAX_HZ" ] && [ "$(rd min_freq)" = "$GPU_MIN_HZ" ]; then
+  say "already capped: min $GPU_MIN_HZ max $GPU_MAX_HZ (governor $(rd governor), cur $(rd cur_freq))"
+  exit 0
+fi
+say "$DEV: max_freq $(rd max_freq) -> $GPU_MAX_HZ, min_freq $(rd min_freq) -> $GPU_MIN_HZ"
+[ $dry -eq 0 ] || exit 0
+rc=0
+# max first, then min: the devfreq core rejects a min above the current max, and the current max is the table top
+printf '%s\n' "$GPU_MAX_HZ" >"$DEV/max_freq" || { say "cannot write $DEV/max_freq"; rc=1; }
+printf '%s\n' "$GPU_MIN_HZ" >"$DEV/min_freq" || { say "cannot write $DEV/min_freq"; rc=1; }
+if [ "$(rd max_freq)" != "$GPU_MAX_HZ" ] || [ "$(rd min_freq)" != "$GPU_MIN_HZ" ]; then
+  say "read back min $(rd min_freq) max $(rd max_freq), wanted min $GPU_MIN_HZ max $GPU_MAX_HZ"
+  rc=1
+fi
+[ $rc -ne 0 ] || say "capped: min $(rd min_freq) max $(rd max_freq) (governor $(rd governor), cur $(rd cur_freq))"
+exit $rc

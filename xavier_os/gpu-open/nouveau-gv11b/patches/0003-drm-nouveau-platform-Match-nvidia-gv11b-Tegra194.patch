@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xavier_os gpu-open <gpu-open@xavier.invalid>
+Date: Wed, 11 Nov 2026 22:32:21 +0100
+Subject: [PATCH 3/3] drm/nouveau/platform: Match nvidia,gv11b (Tegra194)
+
+tegra194.dtsi has described the GPU as gpu@17000000, compatible
+"nvidia,gv11b", since Linux 5.9 (arm64: tegra: Add the GPU on Tegra194),
+and the binding lists it, but no driver binds to it. Add the platform
+data for it to nouveau.
+
+The GPU-visible IOMMU bit is bit 36, the same as GP10B: nvgpu's GV11B HAL
+uses gp10b_mm_get_iommu_bit() (GP10B_MM_IOMMU_BIT = 36) and its Tegra
+platform data (platform_gv11b_tegra.c) sets dma_mask 38 for the direct
+path; nouveau derives the DMA mask from the IOMMU bit, so 36 bits cover
+the 32 GiB of Xavier DRAM. No regulator is needed (the GPU power rail is
+handled by the BPMP power domain), and no "ref" clock is used (the node
+only has "gpu", "pwr" and "fuse").
+
+Binding alone does not enable anything: the device constructor refuses
+GV11B unless NvEnableUnsupportedChipsets=1 is set, see the previous
+patch. The clock rate, "nonstall" interrupt, "fuse" clock, apertures and
+coherency (the node has dma-coherent, nouveau assumes cpu_coherent=false)
+are separate work items tracked in the port plan.
+
+Verification: arm64 cross build against Linux 6.18.63 and 7.3.4
+(xavier_os/gpu-open/nouveau-gv11b/STATUS.md). Not run on hardware.
+Status: unsubmitted. No Signed-off-by is carried here; the author who
+submits this upstream adds their own DCO sign-off.
+---
+ drivers/gpu/drm/nouveau/nouveau_platform.c | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/drivers/gpu/drm/nouveau/nouveau_platform.c b/drivers/gpu/drm/nouveau/nouveau_platform.c
+index 8d5853d..87dc875 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_platform.c
++++ b/drivers/gpu/drm/nouveau/nouveau_platform.c
+@@ -58,6 +58,16 @@ static const struct nvkm_device_tegra_func gp10b_platform_data = {
+ 	.require_vdd = false,
+ };
+ 
++static const struct nvkm_device_tegra_func gv11b_platform_data = {
++	/*
++	 * Same GPU-visible IOMMU bit as GP10B (nvgpu: GP10B_MM_IOMMU_BIT, used
++	 * by the GV11B HAL via gp10b_mm_get_iommu_bit()). Power, clocks and
++	 * reset come from the BPMP power domain/clock/reset providers.
++	 */
++	.iommu_bit = 36,
++	.require_vdd = false,
++};
++
+ static const struct of_device_id nouveau_platform_match[] = {
+ 	{
+ 		.compatible = "nvidia,gk20a",
+@@ -71,6 +81,10 @@ static const struct of_device_id nouveau_platform_match[] = {
+ 		.compatible = "nvidia,gp10b",
+ 		.data = &gp10b_platform_data,
+ 	},
++	{
++		.compatible = "nvidia,gv11b",
++		.data = &gv11b_platform_data,
++	},
+ 	{ }
+ };
+ 

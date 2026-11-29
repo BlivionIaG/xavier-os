@@ -1,0 +1,58 @@
+---
+# Group vars applied to every host.
+# Override per-host with host_vars/<name>.yml.
+
+# --- SSH / target ---
+# The login account on the board: XOS_USER from the environment (same value as ansible_user in hosts.yml).
+xavier_user: "{{ lookup('env', 'XOS_USER') | default(undef(hint='set XOS_USER (login account on the board) in the environment or ~/.config/xavier-os/config'), true) }}"
+xavier_user_home: "/home/{{ xavier_user }}"
+
+# --- Power tuning ---
+# Mode 0 = MAXN (≈30W). See nvpmodel -q / -m. Refusing to pre-lock MAXN
+# if the user wants to be conservative; pass --extra-vars "nvpmodel_mode=1"
+# under site.yml to use 10W mode.
+nvpmodel_mode: 0
+nvpmodel_force: false
+
+# --- Memory ---
+# zram is wasted RAM for LLM (GPU can't use swap). Default off.
+disable_zram: true
+# NVMe swap file (only created if NVMe exists).
+swap_file_path: /mnt/16GB.swap
+swap_file_size: "16G"
+vm_swappiness: 10
+
+# --- LLM stack ---
+# JetPack / L4T tag used in dusty-nv container image references.
+jetpack_tag: "r35.4.1"
+# Where LLM models live on the Jetson (presumed NVMe mount).
+llm_models_dir: "/mnt/llm-models"
+# If unset, defaults fill in below.
+llm_image_llama_cpp: "dustynv/llama_cpp:{{ jetpack_tag }}"
+llm_image_ollama: "dustynv/ollama:{{ jetpack_tag }}"
+llm_install_ollama: false
+
+# --- Default model (Gemma 4 12B QAT Q4_0; verified 2026-08-05) ---
+# ~7 GB main + ~175 MB mmproj = ~7.2 GB total. Fits 32 GB shared memory.
+llm_default_hf_repo: "google/gemma-4-12B-it-qat-q4_0-gguf"
+llm_default_gguf: "gemma-4-12b-it-qat-q4_0.gguf"
+llm_default_mmproj: "mmproj-gemma-4-12b-it-qat-q4_0.gguf"
+
+# --- llama.cpp inference defaults for sm_72 / Volta ---
+# Research synthesis: docs/research/llm-params-xavier.md (2026-08-05).
+llm_ngl: 99
+llm_threads: 8
+llm_threads_batch: 8
+llm_batch_size: 512
+llm_ubatch_size: 512
+llm_ctx_size: 4096
+llm_flash_attn: true           # Volta FA via PR #17505 (Dec 2025)
+llm_cache_type_k: "q4_0"       # q8_0 is 2x VRAM for marginal quality
+llm_cache_type_v: "q4_0"
+llm_mlock: true
+llm_split_mode: "none"
+llm_parallel: 1
+
+# --- llama-server specific (OpenAI-compatible mode) ---
+llm_cont_batching: true
+llm_cache_prompt: true

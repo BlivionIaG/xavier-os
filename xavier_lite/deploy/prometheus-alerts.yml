@@ -1,0 +1,103 @@
+groups:
+  - name: xavier_lite_server
+    interval: 30s
+    rules:
+      - alert: XavierLiteDown
+        expr: up{job="xavier_lite"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          service: xavier_lite
+        annotations:
+          summary: "xavier_lite is down"
+          description: "The xavier_lite instance {{ $labels.instance }} has been unreachable for 2+ minutes. Check: sudo systemctl status xavier-lite && sudo journalctl -u xavier-lite -n 50."
+
+      - alert: XavierLiteNoTraffic
+        expr: rate(xavier_lite_requests_total[10m]) == 0 and xavier_lite_uptime_s > 600
+        for: 10m
+        labels:
+          severity: warning
+          service: xavier_lite
+        annotations:
+          summary: "xavier_lite receiving no requests"
+          description: "The server has been up {{ $value }}s (10+ minutes) but is processing zero requests per second. Check upstream (gateway, LLM client) or test with: curl http://{{ $labels.instance }}:8000/health."
+
+      - alert: XavierLiteHighErrorRate
+        expr: rate(xavier_lite_errors_total[5m]) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+          service: xavier_lite
+        annotations:
+          summary: "xavier_lite error rate above 0.1/s"
+          description: "More than 0.1 errors per second sustained over 5 minutes (total errors: {{ $value }}). Inspect: sudo journalctl -u xavier-lite | grep -i error."
+
+      - alert: XavierLiteSlowDecoding
+        expr: xavier_lite_p99_token_latency_ms > 200
+        for: 10m
+        labels:
+          severity: warning
+          service: xavier_lite
+        annotations:
+          summary: "xavier_lite p99 token latency > 200ms"
+          description: "p99 per-token latency is {{ $value }}ms (target: < 200ms for 7B AWQ on Xavier). Check: (1) power mode (nvpmodel -m 0; jetson_clocks), (2) concurrent slots, (3) KV cache usage."
+
+      - alert: XavierLiteKVCacheNearFull
+        expr: xavier_lite_kv_cache_usage_ratio > 0.9
+        for: 5m
+        labels:
+          severity: warning
+          service: xavier_lite
+        annotations:
+          summary: "xavier_lite KV cache > 90% full"
+          description: "KV cache usage at {{ $value | humanizePercentage }}. Increase XAVIER_LITE_BLOCKS (each block = 16 tokens) or reduce concurrent slots / context length. At 100% the server will start raising 'Out of KV cache blocks' errors."
+
+      - alert: XavierLiteKVCacheExhausted
+        expr: xavier_lite_kv_cache_usage_ratio >= 0.99
+        for: 1m
+        labels:
+          severity: critical
+          service: xavier_lite
+        annotations:
+          summary: "xavier_lite KV cache at 99%+ — new requests will fail"
+          description: "KV cache is essentially full ({{ $value | humanizePercentage }}). New requests will fail with 'Out of KV cache blocks'. Immediate: (1) increase XAVIER_LITE_BLOCKS, (2) or restart the service to free blocks held by stale slots."
+
+      - alert: XavierLiteSlotsSaturated
+        expr: xavier_lite_active_slots >= 4
+        for: 5m
+        labels:
+          severity: info
+          service: xavier_lite
+        annotations:
+          summary: "xavier_lite all 4 slots busy for 5+ min"
+          description: "All concurrent slots are saturated. New requests are queueing. Consider raising XAVIER_LITE_SLOTS (currently 4) if VRAM allows — each extra slot costs ~block_size * hidden_size * 2 bytes for the prefix-cached K/V."
+
+      - alert: XavierLiteLowThroughput
+        expr: xavier_lite_tokens_per_min < 60 and xavier_lite_requests_per_min > 1
+        for: 15m
+        labels:
+          severity: warning
+          service: xavier_lite
+        annotations:
+          summary: "xavier_lite throughput < 1 tok/s"
+          description: "Despite {{ with query }} requests/min, throughput is only {{ $value }} tokens/min. Likely cause: per-token latency degraded (check p99 metric) or model size mismatch. Expected baseline on Xavier: 25-30 tok/s decode (1 slot), 15-20 tok/s decode (4 slots) for 7B AWQ."
+
+      - alert: XavierLiteProcessRestarted
+        expr: xavier_lite_uptime_s < 60
+        for: 1m
+        labels:
+          severity: info
+          service: xavier_lite
+        annotations:
+          summary: "xavier_lite just restarted (uptime < 60s)"
+          description: "xavier_lite was restarted less than 60s ago. If unexpected, check: sudo journalctl -u xavier-lite -n 200 | grep -i 'crash\\|error\\|killed'."
+
+      - alert: XavierLiteUptimeAnomaly
+        expr: xavier_lite_uptime_s < 300 and increase(xavier_lite_uptime_s[1h]) < 0
+        for: 5m
+        labels:
+          severity: warning
+          service: xavier_lite
+        annotations:
+          summary: "xavier_lite uptime is decreasing (restart loop?)"
+          description: "uptime decreased over the last hour — process is restarting repeatedly. Check for crash loop: sudo systemctl status xavier-lite && sudo journalctl -u xavier-lite -n 200."

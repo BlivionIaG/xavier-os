@@ -1,0 +1,86 @@
+---
+# xavier_cuda — install CUDA {{ xavier_cuda_version }} beside the stock stack, opt-in only.
+# Idempotent. Never installs the `cuda` metapackage.
+
+- name: gather installed packages
+  ansible.builtin.package_facts:
+    manager: apt
+
+# nvidia-container-toolkit-base only exists on newer toolkits; hold what is installed.
+- name: hold container-runtime packages so the CUDA repo cannot replace them
+  ansible.builtin.dpkg_selections:
+    name: "{{ item }}"
+    selection: hold
+  loop: "{{ xavier_cuda_hold_packages | select('in', ansible_facts.packages) | list }}"
+
+- name: download cuda-keyring
+  ansible.builtin.get_url:
+    url: "{{ xavier_cuda_repo_url }}/{{ xavier_cuda_keyring_deb }}"
+    dest: "/tmp/{{ xavier_cuda_keyring_deb }}"
+    mode: "0644"
+  check_mode: false
+
+- name: install cuda-keyring
+  ansible.builtin.apt:
+    deb: "/tmp/{{ xavier_cuda_keyring_deb }}"
+  register: xavier_cuda_keyring
+
+- name: pin the NVIDIA CUDA repo low so it never upgrades L4T packages
+  ansible.builtin.copy:
+    dest: /etc/apt/preferences.d/cuda-low
+    mode: "0644"
+    content: |
+      Package: *
+      Pin: origin developer.download.nvidia.com
+      Pin-Priority: 100
+  register: xavier_cuda_pin
+
+- name: apt update
+  ansible.builtin.apt:
+    update_cache: true
+  when: xavier_cuda_keyring.changed or xavier_cuda_pin.changed
+
+- name: install CUDA {{ xavier_cuda_version }} toolkit + compat (no upgrades of other packages)
+  ansible.builtin.apt:
+    name: "{{ xavier_cuda_packages }}"
+    state: present
+    install_recommends: false
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+
+- name: check whether the stock default toolkit exists
+  ansible.builtin.stat:
+    path: "{{ xavier_cuda_default }}"
+  register: xavier_cuda_stock
+
+- name: keep /usr/local/cuda on the stock toolkit
+  ansible.builtin.command: "update-alternatives --set cuda {{ xavier_cuda_default }}"
+  when: xavier_cuda_stock.stat.exists
+  register: xavier_cuda_alt
+  changed_when: false  # --set is a no-op when already set
+
+- name: find /usr/local/cuda target
+  ansible.builtin.stat:
+    path: /usr/local/cuda
+  register: xavier_cuda_link
+
+- name: no stock toolkit on this host -> do not let 12.x become the system default
+  ansible.builtin.shell: |
+    update-alternatives --remove-all cuda || true
+    update-alternatives --remove-all cuda-{{ xavier_cuda_version.split('.')[0] }} || true
+    [ -L /usr/local/cuda ] && rm -f /usr/local/cuda
+    exit 0
+  when: not xavier_cuda_stock.stat.exists and xavier_cuda_link.stat.exists
+  changed_when: true
+
+- name: opt-in environment helper (sourced via /etc/profile.d; does nothing by itself)
+  ansible.builtin.template:
+    src: cuda-env.sh.j2
+    dest: "/etc/profile.d/cuda-{{ xavier_cuda_version }}.sh"
+    mode: "0644"
+
+- name: opt-in helper as an executable for non-login shells
+  ansible.builtin.template:
+    src: cuda-env-bin.j2
+    dest: "/usr/local/bin/cuda{{ xavier_cuda_version.split('.')[0] }}-env"
+    mode: "0755"

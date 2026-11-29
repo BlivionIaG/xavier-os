@@ -1,0 +1,44 @@
+From: Xavier OS <noreply@invalid>
+Subject: [PATCH] nv-p2p: a NULL free_callback must not be dereferenced on notifier teardown
+
+Symptom (L5 boot of 6.18.63-xavier4-gpu, docs/research/omarchy-port/39-evidence/gds-l5-crash-dmesg-20261123.log):
+nvidia-fs 2.31.5 opens /dev/nvidia-fs, calls nvidia_p2p_get_pages_persistent() with a NULL free_callback
+(the last argument of nvfs' wrapper is 0) and then, on its 64 KiB-page rejection path, unpins again:
+
+  Unable to handle kernel NULL pointer dereference at virtual address 0000000000000000
+  pc : 0x0   lr : nvidia_p2p_mn_release+0x1c/0x38 [nvidia_p2p]
+  Call trace: mmu_notifier_unregister -> nvidia_p2p_put_pages -> nvfs_unpin_gpu_pages -> nvfs_ioctl
+
+mmu_notifier_unregister() invokes .release unconditionally, so nvidia_p2p_mn_release() jumps to address 0.
+The notifier also stays registered against the dying mm, so the process exit repeats the fault from
+__mmu_notifier_release/exit_mmap ("Fixing recursive fault but reboot is needed!").
+
+Fix: treat "no callback" as "nothing to tell userspace". Both call sites of the callback get the guard:
+the notifier release path and the range-invalidation path.
+
+Not compiled, not booted when written: applies to the pinned nvidia-oot 36.5 tree at
+drivers/nv-p2p/nvidia-p2p.c; queued for the next `VARIANT=gds` OOT build.
+Owner: GdsPort. Report: docs/research/omarchy-port/39-gds-port.md section 6.2.
+---
+--- a/drivers/nv-p2p/nvidia-p2p.c
++++ b/drivers/nv-p2p/nvidia-p2p.c
+@@ -68,7 +68,8 @@
+ 						struct nvidia_p2p_page_table,
+ 						mn);
+ 
+-	page_table->free_callback(page_table->data);
++	if (page_table->free_callback)
++		page_table->free_callback(page_table->data);
+ }
+ 
+ static void nvidia_p2p_mn_invl_range_start_legacy(struct mmu_notifier *mn,
+@@ -90,7 +91,8 @@
+ #else
+ 		mmu_notifier_unregister_no_release(&page_table->mn, page_table->mm);
+ #endif
+-		page_table->free_callback(page_table->data);
++		if (page_table->free_callback)
++			page_table->free_callback(page_table->data);
+ 	}
+ }
+ 

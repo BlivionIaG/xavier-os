@@ -1,0 +1,26 @@
+[Unit]
+Description=NVIDIA nvfancontrol (thermal fan curve from /etc/nvfancontrol.conf)
+After=nvpower.service
+Requires=nvpower.service
+# Stock (NVIDIA downstream) kernel only: not started on the mainline xavier kernels (6.18.x-xavier*, extlinux labels L1-L4; the same glob as
+# omarchy-desktop's SDDM drop-in). Three measured reasons (report 25, finding F9):
+#  1. on the *-gpu kernels xavier-userland-select puts the R36 userland first in ld.so, so this R35 daemon loads the R36 libjetsonpower.so,
+#     whose parser copies the first line of the R35 /etc/nvpower/libjetsonpower/jetsonpower_t194.conf (65 characters) into a 64-byte buffer:
+#     SIGABRT in __stpcpy_chk under init_libjetsonpower, 5 restarts, unit failed;
+#  2. the daemon's inputs only exist on the NVIDIA kernel: the thermal zones CPU-therm/GPU-therm/AUX-therm/thermal_fan_est and the pwm_tach
+#     hwmon (stock). The mainline kernel names its zones cpu-/gpu-/aux-thermal and has no tegra tachometer driver;
+#  3. the in-kernel pwm-fan cooling device runs the fan there from the thermal trips (measured on L4: cooling state 0/1 following 41-46 C).
+# A condition that is not met leaves the unit inactive, not failed.
+ConditionKernelVersion=!*xavier*
+StartLimitIntervalSec=60
+StartLimitBurst=5
+ConditionVirtualization=!container
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/nvfancontrol
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

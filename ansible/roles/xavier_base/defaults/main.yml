@@ -1,0 +1,7 @@
+---
+xavier_base_packages:
+  - smartmontools
+  - nvme-cli
+  - curl
+  - build-essential
+  - xz-utils

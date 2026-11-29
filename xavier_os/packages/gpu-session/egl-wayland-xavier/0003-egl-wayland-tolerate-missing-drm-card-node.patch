@@ -1,0 +1,39 @@
+diff --git a/src/wayland-egldevice.c b/src/wayland-egldevice.c
+index c927d5b..9949442 100644
+--- a/src/wayland-egldevice.c
++++ b/src/wayland-egldevice.c
+@@ -80,16 +80,6 @@ WlEglDeviceDpy *wlGetInternalDisplay(WlEglPlatformData *data, EGLDeviceEXT devic
+      * We will be getting the dev_t for the render node and the normal node, since
+      * we don't know for sure which one the compositor will happen to use.
+      */
+-    drmName = data->egl.queryDeviceString(devDpy->eglDevice,
+-                                          EGL_DRM_DEVICE_FILE_EXT);
+-    if (!drmName) {
+-        goto fail;
+-    }
+-    /* Then use stat to get the dev_t for this device */
+-    if (stat(drmName, &sb) != 0) {
+-        goto fail;
+-    }
+-
+     renderName = data->egl.queryDeviceString(devDpy->eglDevice,
+                                              EGL_DRM_RENDER_NODE_FILE_EXT);
+     if (!renderName) {
+@@ -99,6 +89,17 @@ WlEglDeviceDpy *wlGetInternalDisplay(WlEglPlatformData *data, EGLDeviceEXT devic
+         goto fail;
+     }
+ 
++    /*
++     * R36.5.2's EGL names /dev/dri/card0 for the tegra-drm device even when the kernel numbered it card1 (simpledrm owned minor 0 at boot),
++     * so the card node may not exist. The render node is the one that matters (it is what the compositor's dmabuf feedback names): when the
++     * card node cannot be stat'ed, use the render node's dev_t for both.
++     */
++    drmName = data->egl.queryDeviceString(devDpy->eglDevice,
++                                          EGL_DRM_DEVICE_FILE_EXT);
++    if (!drmName || stat(drmName, &sb) != 0) {
++        sb = render_sb;
++    }
++
+     devDpy->dev = sb.st_rdev;
+     devDpy->renderNode = render_sb.st_rdev;
+ 

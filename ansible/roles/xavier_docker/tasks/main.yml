@@ -1,0 +1,49 @@
+---
+# xavier_docker — install Docker engine + nvidia-container-runtime.
+# Uses geerlingguy.docker for the heavy lifting (compose, user, etc.)
+# then layers the nvidia runtime config on top.
+
+- name: install docker via geerlingguy.docker
+  ansible.builtin.include_role:
+    name: geerlingguy.docker
+    apply: { tags: always }
+  vars:
+    docker_install_compose: true
+    docker_compose_version: "v2.32.4"
+    docker_users:
+      - "{{ xavier_user }}"
+
+- name: ensure nvidia-container is installed
+  ansible.builtin.apt:
+    name: nvidia-container
+    state: present
+    update_cache: true
+  failed_when: false  # pre-installed on JP5; no-op if missing
+
+- name: configure docker daemon — nvidia default runtime
+  ansible.builtin.copy:
+    dest: /etc/docker/daemon.json
+    content: |
+      {
+          "runtimes": {
+              "nvidia": {
+                  "path": "nvidia-container-runtime",
+                  "runtimeArgs": []
+              }
+          },
+          "default-runtime": "nvidia"
+      }
+    mode: "0644"
+  notify: restart docker
+
+- name: flush handlers — restart docker to pick up nvidia runtime
+  ansible.builtin.meta: flush_handlers
+
+- name: verify docker daemon uses nvidia runtime
+  ansible.builtin.command: docker info
+  register: docker_info
+  changed_when: false
+
+- name: debug — default runtime
+  ansible.builtin.debug:
+    msg: "{{ docker_info.stdout_lines | select('match', '.*Default Runtime.*') | list | default(['unknown']) }}"

@@ -1,0 +1,108 @@
+---
+# xavier_llm_build — compile llama.cpp natively on the Jetson with
+# sm_72 CUDA support, then install to /usr/local/bin/.
+#
+# Replaces the stale llama.cpp shipped in dustynv/llama_cpp:r35.4.1
+# (b4835, Sep 2024) with a fresh build that supports newer model
+# architectures (Gemma 4, etc.).
+#
+# Idempotent: skips everything if /usr/local/bin/llama-cli already
+# exists. To force a rebuild, delete the binary (or the source dir).
+#
+# Where the build runs: INSIDE the dustynv container (which has
+# cmake 3.30.3, nvcc 11.4, g++). The host's cmake is 3.16.3 (too
+# old — llama.cpp needs >= 3.18) and the host has no nvcc. The
+# container's CUDA 11.4 matches the JetPack 5.1.7 BSP, so the
+# resulting binaries work on the host AND inside the container.
+
+- name: check if llama-cli is already installed
+  ansible.builtin.stat:
+    path: "{{ llama_cpp_install_prefix }}/bin/llama-cli"
+  register: llama_cpp_binary
+  changed_when: false
+
+- name: remove any partial build directory from a previous failed run
+  ansible.builtin.file:
+    path: "{{ llama_cpp_source_dir }}/build"
+    state: absent
+  when: not llama_cpp_binary.stat.exists
+
+- name: clone llama.cpp source
+  ansible.builtin.git:
+    repo: "{{ llama_cpp_repo }}"
+    dest: "{{ llama_cpp_source_dir }}"
+    version: "{{ llama_cpp_ref }}"
+    force: false
+  when: not llama_cpp_binary.stat.exists
+
+- name: build llama.cpp inside dustynv container (20-30 min on AGX Xavier)
+  ansible.builtin.command:
+    cmd: >-
+      docker run --rm
+      -v {{ llama_cpp_source_dir }}:{{ llama_cpp_source_dir }}
+      {{ llm_image_llama_cpp }}
+      bash -c 'cmake -S {{ llama_cpp_source_dir }} -B {{ llama_cpp_source_dir }}/build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=72 -DGGML_NATIVE=ON -DGGML_LLAMAFILE=ON -DCMAKE_BUILD_TYPE=Release && cmake --build {{ llama_cpp_source_dir }}/build --config Release -j{{ llama_cpp_build_jobs }}'
+  when: not llama_cpp_binary.stat.exists
+  async: 3600
+  poll: 60
+  register: llama_cpp_build
+
+- name: install inference + bench + server binaries
+  ansible.builtin.copy:
+    src: "{{ llama_cpp_source_dir }}/build/bin/{{ item }}"
+    dest: "{{ llama_cpp_install_prefix }}/bin/{{ item }}"
+    mode: "0755"
+    remote_src: true
+    owner: root
+    group: root
+  loop:
+    - llama-cli
+    - llama-bench
+    - llama-server
+  when: not llama_cpp_binary.stat.exists
+  notify: refresh ldconfig
+
+- name: install CUDA 11.4 runtime libraries on the host
+  ansible.builtin.apt:
+    name: "{{ llama_cpp_runtime_deps }}"
+    state: present
+    update_cache: true
+  when: not llama_cpp_binary.stat.exists
+
+- name: install full llama.cpp utility set
+  ansible.builtin.shell: |
+    set -e
+    cd {{ llama_cpp_source_dir }}/build/bin
+    for b in *; do
+      install -m 0755 -o root -g root "$b" {{ llama_cpp_install_prefix }}/bin/"$b"
+    done
+  args:
+    executable: /bin/bash
+  when:
+    - not llama_cpp_binary.stat.exists
+    - not llama_cpp_install_minimal
+  changed_when: true
+  notify: refresh ldconfig
+
+- name: verify llama-cli runs
+  ansible.builtin.command: "{{ llama_cpp_install_prefix }}/bin/llama-cli --version"
+  register: llama_cpp_verify
+  changed_when: false
+
+- name: show installed llama.cpp version
+  ansible.builtin.debug:
+    msg: "llama.cpp installed: {{ llama_cpp_verify.stdout | default('(version check failed)') }}"
+
+- name: show build commit hash
+  ansible.builtin.command: git rev-parse --short HEAD
+  args:
+    chdir: "{{ llama_cpp_source_dir }}"
+  register: llama_cpp_commit
+  changed_when: false
+  failed_when: false
+  when: not llama_cpp_binary.stat.exists
+
+- name: report build commit
+  ansible.builtin.debug:
+    msg: "Built from commit: {{ llama_cpp_commit.stdout | default('(unknown)') }}"
+  when: llama_cpp_commit is defined

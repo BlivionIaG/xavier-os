@@ -1,0 +1,339 @@
+From: Xavier OS <xavier-os@local>
+Subject: [PATCH] nvme-pci: add nvfs v2 blk-mq DMA ops for GPUDirect Storage on Linux 7.3
+
+Port the nvfs v2 blk-mq DMA iterator hooks from 6.18 (xavier-0003) to Linux 7.3
+drivers/nvme/host/pci.c (tracking the IOD_DATA_P2P and 3-arg blk_rq_dma_map_iter_next
+changes in 7.3). Allows out-of-tree nvidia-fs (GDS 1.20+) to register and DMA-map
+GPU shadow pages on a 64 KiB host page kernel without touching ordinary CPU I/O.
+
+--- a/drivers/nvme/host/nvfs-dma.h
++++ b/drivers/nvme/host/nvfs-dma.h
+@@ -0,0 +1,51 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Kernel-side mirror of the NVIDIA nvfs 1.20 "v2" blk-mq DMA iterator ABI.
++ *
++ * nvidia-fs resolves and calls nvme_v2_register_nvfs_dma_ops() at load time
++ * and then hands us its ops table.  The table layout must stay byte-identical
++ * to struct nvfs_dma_rw_blk_iter_ops in nvidia-fs' src/nvfs-dma.h: same
++ * members, same order, same types.  Only pointers are exchanged, so the
++ * struct tag is deliberately identical as well.
++ */
++#ifndef _NVME_NVFS_DMA_H
++#define _NVME_NVFS_DMA_H
++
++#include <linux/blk-mq-dma.h>
++#include <linux/blkdev.h>
++#include <linux/dma-mapping.h>
++#include <linux/types.h>
++
++struct nvfs_rdma_info;
++
++/* Feature bits published by nvfs in ft_bmap (bit positions fixed by nvfs). */
++#define NVFS_FT_IS_GPU_PAGE		(1ULL << 2)
++#define NVFS_FT_DEVICE_PRIORITY		(1ULL << 3)
++#define NVFS_FT_BLK_DMA_MAP_ITER_START	(1ULL << 5)
++#define NVFS_FT_BLK_DMA_MAP_ITER_NEXT	(1ULL << 6)
++
++struct nvfs_dma_rw_blk_iter_ops {
++	unsigned long long ft_bmap;
++
++	int (*nvfs_blk_rq_dma_map_iter_start)(struct request *req,
++					      struct device *dma_dev,
++					      struct dma_iova_state *state,
++					      struct blk_dma_iter *iter,
++					      void **cookie);
++	int (*nvfs_blk_rq_dma_map_iter_next)(struct request *req,
++					     struct device *dma_dev,
++					     struct dma_iova_state *state,
++					     struct blk_dma_iter *iter);
++	int (*nvfs_dma_unmap_page)(struct device *device, void *cookie,
++				   dma_addr_t addr, size_t size,
++				   enum dma_data_direction dir);
++	bool (*nvfs_is_gpu_page)(struct page *page);
++	unsigned int (*nvfs_gpu_index)(struct page *page);
++	unsigned int (*nvfs_device_priority)(struct device *dev,
++					     unsigned int gpu_index);
++	int (*nvfs_get_gpu_sglist_rdma_info)(struct scatterlist *sglist,
++					     int nents,
++					     struct nvfs_rdma_info *rdma_infop);
++};
++
++#endif /* _NVME_NVFS_DMA_H */
+--- a/drivers/nvme/host/pci.c
++++ b/drivers/nvme/host/pci.c
+@@ -29,6 +29,7 @@
+ 
+ #include "trace.h"
+ #include "nvme.h"
++#include "nvfs-dma.h"
+ 
+ #define SQ_SIZE(q)	((q)->q_depth << (q)->sqes)
+ #define CQ_SIZE(q)	((q)->q_depth * sizeof(struct nvme_completion))
+@@ -449,6 +450,11 @@
+ 	size_t meta_total_len;
+ 	struct dma_iova_state meta_dma_state;
+ 	struct nvme_sgl_desc *meta_descriptor;
++
++	/* set when nvfs mapped the data; cookie holds one reference per segment */
++	void *nvfs_cookie;
++	unsigned int nvfs_nr_segments;
++	struct nvfs_dma_rw_blk_iter_ops *nvfs_ops;
+ };
+ 
+ static inline unsigned int nvme_dbbuf_size(struct nvme_dev *dev)
+@@ -935,6 +941,181 @@
+ 			      iod->meta_descriptor, iod->meta_dma);
+ }
+ 
++/*
++ * GPUDirect Storage: nvidia-fs ("nvfs") data path.
++ *
++ * nvfs owns the GPU page tables; it registers this ops table at load time and
++ * then maps I/O whose pages are GPU pages.  cuFile's O_DIRECT reads arrive
++ * here as ordinary NVMe requests whose bio_vec pages are nvfs shadow pages.
++ */
++static struct nvfs_dma_rw_blk_iter_ops *nvme_nvfs_ops;
++static DEFINE_STATIC_KEY_FALSE(nvme_nvfs_ops_enabled);
++
++int nvme_v2_register_nvfs_dma_ops(struct nvfs_dma_rw_blk_iter_ops *ops)
++{
++	unsigned long long required = NVFS_FT_IS_GPU_PAGE |
++		NVFS_FT_BLK_DMA_MAP_ITER_START | NVFS_FT_BLK_DMA_MAP_ITER_NEXT;
++
++	if (!ops || (ops->ft_bmap & required) != required ||
++	    !ops->nvfs_blk_rq_dma_map_iter_start ||
++	    !ops->nvfs_blk_rq_dma_map_iter_next ||
++	    !ops->nvfs_dma_unmap_page || !ops->nvfs_is_gpu_page)
++		return -EINVAL;
++
++	if (READ_ONCE(nvme_nvfs_ops))
++		return -EBUSY;
++
++	WRITE_ONCE(nvme_nvfs_ops, ops);
++	static_branch_enable(&nvme_nvfs_ops_enabled);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(nvme_v2_register_nvfs_dma_ops);
++
++/*
++ * Only called when nvfs is unloaded, i.e. with no I/O in flight.  Clearing the
++ * pointer before the static key keeps a racing reader from using a stale ops
++ * table; the module unload ordering is nvfs' responsibility.
++ */
++void nvme_v2_unregister_nvfs_dma_ops(void)
++{
++	WRITE_ONCE(nvme_nvfs_ops, NULL);
++	static_branch_disable(&nvme_nvfs_ops_enabled);
++}
++EXPORT_SYMBOL_GPL(nvme_v2_unregister_nvfs_dma_ops);
++
++static inline bool nvme_nvfs_mapped(struct nvme_iod *iod)
++{
++	return iod->nvfs_cookie != NULL;
++}
++
++static inline struct nvfs_dma_rw_blk_iter_ops *nvme_nvfs_get_ops(void)
++{
++	return READ_ONCE(nvme_nvfs_ops);
++}
++
++/*
++ * A request may only be handed to nvfs when every page in it is a GPU page:
++ * one nvfs segment list carries a single mgroup cookie, and a CPU page would
++ * be mapped through the GPU's address space.  Mixed requests therefore take
++ * the ordinary block mapping.
++ */
++static bool nvme_nvfs_req_all_gpu(struct request *req,
++				  struct nvfs_dma_rw_blk_iter_ops *ops)
++{
++	struct bio *bio;
++	struct bio_vec bv;
++	struct bvec_iter bi;
++
++	__rq_for_each_bio(bio, req) {
++		bio_for_each_bvec(bv, bio, bi) {
++			if (!ops->nvfs_is_gpu_page(bv.bv_page))
++				return false;
++		}
++	}
++
++	return true;
++}
++
++/*
++ * Map @req through nvfs.  Returns 0 when the request is not an nvfs request
++ * (caller falls back to the normal mapping), 1 when nvfs mapped the first
++ * segment into @iter, -EIO on failure (iter->status holds the status).
++ *
++ * Only the PRP data path is used.  nvfs coalesces physically contiguous GPU
++ * pages into one segment of arbitrary length; the PRP builder consumes such a
++ * segment page by page, and an nvfs segment always ends on a page boundary,
++ * so every PRP after the first is controller-page aligned.  The SGL builder
++ * bounds its entry count by blk_rq_nr_phys_segments(), a bound nvfs'
++ * contiguity-based segments do not honour.
++ */
++static int nvme_nvfs_map_data(struct request *req, struct device *dma_dev,
++			      struct blk_dma_iter *iter,
++			      enum nvme_use_sgl use_sgl)
++{
++	struct nvme_iod *iod = blk_mq_rq_to_pdu(req);
++	struct nvfs_dma_rw_blk_iter_ops *ops;
++	int ret;
++
++	if (!static_branch_unlikely(&nvme_nvfs_ops_enabled))
++		return 0;
++	if (use_sgl != SGL_UNSUPPORTED)
++		return 0;
++
++	ops = nvme_nvfs_get_ops();
++	if (!ops || !nvme_nvfs_req_all_gpu(req, ops))
++		return 0;
++
++	memset(&iod->dma_state, 0, sizeof(iod->dma_state));
++	iter->status = BLK_STS_OK;
++	ret = ops->nvfs_blk_rq_dma_map_iter_start(req, dma_dev,
++						  &iod->dma_state, iter,
++						  &iod->nvfs_cookie);
++	if (ret > 0) {
++		iod->nvfs_nr_segments = 1;
++		iod->nvfs_ops = ops;
++		return 1;
++	}
++
++	/*
++	 * nvfs collapses its negative errors into a 0 return and reports them
++	 * through iter->status instead.
++	 */
++	iod->nvfs_cookie = NULL;
++	iod->nvfs_ops = NULL;
++	if (ret < 0 || iter->status != BLK_STS_OK)
++		return -EIO;
++	return 0;
++}
++
++static bool nvme_nvfs_iter_next(struct request *req, struct device *dma_dev,
++				struct blk_dma_iter *iter)
++{
++	struct nvme_iod *iod = blk_mq_rq_to_pdu(req);
++	struct nvfs_dma_rw_blk_iter_ops *ops = nvme_nvfs_get_ops();
++	int ret;
++
++	if (!ops) {
++		iter->status = BLK_STS_IOERR;
++		return false;
++	}
++
++	iter->status = BLK_STS_OK;
++	ret = ops->nvfs_blk_rq_dma_map_iter_next(req, dma_dev, &iod->dma_state,
++						 iter);
++	if (ret > 0) {
++		iod->nvfs_nr_segments++;
++		return true;
++	}
++
++	/* 0 means done or an error; iter->status tells them apart */
++	return false;
++}
++
++/*
++ * Drop the nvfs mapping: every start/next call took one reference on the
++ * request's mgroup, and nvfs_dma_unmap_page() only drops that reference (its
++ * addr/size arguments are unused).
++ */
++static void nvme_nvfs_unmap_data(struct request *req)
++{
++	struct nvme_iod *iod = blk_mq_rq_to_pdu(req);
++	struct nvme_queue *nvmeq = req->mq_hctx->driver_data;
++	struct nvfs_dma_rw_blk_iter_ops *ops = iod->nvfs_ops;
++	enum dma_data_direction dir = rq_dma_dir(req);
++	unsigned int i;
++
++	if (!ops)
++		return;
++
++	for (i = 0; i < iod->nvfs_nr_segments; i++)
++		ops->nvfs_dma_unmap_page(nvmeq->dev->dev, iod->nvfs_cookie,
++					 0, 0, dir);
++
++	iod->nvfs_cookie = NULL;
++	iod->nvfs_nr_segments = 0;
++	iod->nvfs_ops = NULL;
++}
++
+ static void nvme_unmap_data(struct request *req)
+ {
+ 	enum pci_p2pdma_map_type map = PCI_P2PDMA_MAP_NONE;
+@@ -949,6 +1130,13 @@
+ 		return;
+ 	}
+ 
++	if (nvme_nvfs_mapped(iod)) {
++		nvme_nvfs_unmap_data(req);
++		if (iod->nr_descriptors)
++			nvme_free_descriptors(req);
++		return;
++	}
++
+ 	if (iod->flags & IOD_DATA_P2P)
+ 		map = PCI_P2PDMA_MAP_BUS_ADDR;
+ 	else if (iod->flags & IOD_DATA_MMIO) {
+@@ -976,6 +1164,9 @@
+ {
+ 	struct nvme_iod *iod = blk_mq_rq_to_pdu(req);
+ 
++	if (nvme_nvfs_mapped(iod))
++		return true;
++
+ 	if (dma_use_iova(&iod->dma_state) || !dma_need_unmap(dma_dev) ||
+ 	    (iod->flags & IOD_DATA_P2P))
+ 		return true;
+@@ -1003,6 +1194,11 @@
+ {
+ 	if (iter->len)
+ 		return true;
++	if (nvme_nvfs_mapped(blk_mq_rq_to_pdu(req))) {
++		if (!nvme_nvfs_iter_next(req, dma_dev, iter))
++			return false;
++		return nvme_pci_prp_save_mapping(req, dma_dev, iter);
++	}
+ 	if (!blk_rq_dma_map_iter_next(req, dma_dev, iter))
+ 		return false;
+ 	return nvme_pci_prp_save_mapping(req, dma_dev, iter);
+@@ -1257,6 +1453,12 @@
+ 	struct blk_dma_iter iter;
+ 	blk_status_t ret;
+ 
++	ret = nvme_nvfs_map_data(req, dev->dev, &iter, use_sgl);
++	if (ret > 0)
++		return nvme_pci_setup_data_prp(req, &iter);
++	if (ret < 0)
++		return iter.status;
++
+ 	/*
+ 	 * Try to skip the DMA iterator for single segment requests, as that
+ 	 * significantly improves performances for small I/O sizes.
+@@ -1411,6 +1613,9 @@
+ 	iod->total_len = 0;
+ 	iod->meta_total_len = 0;
+ 	iod->nr_dma_vecs = 0;
++	iod->nvfs_cookie = NULL;
++	iod->nvfs_nr_segments = 0;
++	iod->nvfs_ops = NULL;
+ 
+ 	ret = nvme_setup_cmd(req->q->queuedata, req);
+ 	if (ret)
+@@ -3567,7 +3772,12 @@
+ static const struct nvme_ctrl_ops nvme_pci_ctrl_ops = {
+ 	.name			= "pcie",
+ 	.module			= THIS_MODULE,
+-	.flags			= NVME_F_METADATA_SUPPORTED,
++	/*
++	 * BLOCKING: nvfs (GPUDirect Storage) maps GPU pages from queue_rq and
++	 * its first-touch path takes GFP_KERNEL and nvidia_p2p_dma_map_pages(),
++	 * so blk-mq must not call queue_rq from atomic context.
++	 */
++	.flags			= NVME_F_METADATA_SUPPORTED | NVME_F_BLOCKING,
+ 	.dev_attr_groups	= nvme_pci_dev_attr_groups,
+ 	.reg_read32		= nvme_pci_reg_read32,
+ 	.reg_write32		= nvme_pci_reg_write32,

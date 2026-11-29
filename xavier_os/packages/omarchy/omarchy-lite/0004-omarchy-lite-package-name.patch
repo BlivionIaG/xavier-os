@@ -1,0 +1,46 @@
+From 61ba667acc497bf0c551999722e09997dfe1a152 Mon Sep 17 00:00:00 2001
+From: OmarchyLayer <omarchylayer@xavier.local>
+Date: Wed, 11 Nov 2026 03:16:01 +0100
+Subject: [PATCH 4/4] Report a headless omarchy-lite package in omarchy-version
+ and update-available
+
+A server build packaged as omarchy-lite replaces the omarchy/omarchy-settings
+pair and is not named either of them, so `omarchy version` exited 1 and the
+update-available check never found its package.
+---
+ bin/omarchy-update-available | 2 ++
+ bin/omarchy-version          | 5 +++--
+ 2 files changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/bin/omarchy-update-available b/bin/omarchy-update-available
+index f1a70b2..12b0892 100755
+--- a/bin/omarchy-update-available
++++ b/bin/omarchy-update-available
+@@ -23,6 +23,8 @@ fi
+ package=""
+ if pacman -Qq omarchy-dev >/dev/null 2>&1; then
+   package=omarchy-dev
++elif pacman -Qq omarchy-lite >/dev/null 2>&1; then
++  package=omarchy-lite
+ elif pacman -Qq omarchy >/dev/null 2>&1; then
+   package=omarchy
+ fi
+diff --git a/bin/omarchy-version b/bin/omarchy-version
+index 40b10a3..704dc5a 100755
+--- a/bin/omarchy-version
++++ b/bin/omarchy-version
+@@ -17,8 +17,9 @@ if [[ $omarchy_path != "/usr/share/omarchy" ]]; then
+   exit 0
+ fi
+ 
+-# The edge channel installs omarchy-dev instead of omarchy, so check both.
+-for package in omarchy-dev omarchy; do
++# The edge channel installs omarchy-dev instead of omarchy, and a headless
++# omarchy-lite build replaces the pair, so check all three.
++for package in omarchy-dev omarchy-lite omarchy; do
+   version=$(pacman -Q "$package" 2>/dev/null | awk '{ print $2 }')
+   [[ -n $version ]] && break
+ done
+-- 
+2.55.0
+

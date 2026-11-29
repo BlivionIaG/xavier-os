@@ -1,0 +1,58 @@
+# Maintainer: Xavier OS <xavier-os@invalid>
+#
+# egl-wayland 1.1.24 (NVIDIA, MIT, EGL_KHR_platform_wayland for NVIDIA's EGL) + our two patches, for the OPT-IN GPU-composited session
+# (report 33 §14/§15, ADR 0016).
+#   0002 explicit sync is opt-in (EGL_WAYLAND_EXPLICIT_SYNC=1): R36.5.2's EGL spins in eglQueryStreamConsumerEventNV once
+#        wp_linux_drm_syncobj is used (phase3 C3.1), so the default must be the implicit-sync path.
+#   0003 tolerate the missing /dev/dri/card0: tegra-drm is card1 after boot because simpledrm owns minor 0 and NVIDIA's EGL names card0;
+#        the library falls back to the render node's device number. This is the whole "card0 problem" fix: no boot parameter, no tmpfiles node.
+#
+# PRIVATE, NOT A REPLACEMENT: the library goes to /usr/lib, but the EGL external-platform JSON goes to
+# /usr/share/xavier-gpu/egl_platform.d/ (NOT glvnd's /usr/share/egl/egl_external_platform.d), so Mesa clients of the default
+# (software-rendered) session never load it. The GPU session / chromium-gpu / the Xwayland wrapper select it per process through
+# __EGL_EXTERNAL_PLATFORM_CONFIG_DIRS (xavier-gpu-session's env.sh, gpuc_env_client). provides/conflicts egl-wayland only so the two
+# cannot be installed together (same soname, same file names).
+pkgname=egl-wayland-xavier
+pkgver=1.1.24
+pkgrel=1
+pkgdesc='egl-wayland with the xavier-gpu patches (explicit sync opt-in, no card0 requirement); private JSON, opt-in GPU session only'
+arch=('aarch64')
+url='https://github.com/NVIDIA/egl-wayland'
+license=('MIT')
+depends=('glibc' 'libdrm' 'wayland' 'libglvnd')
+makedepends=('meson' 'ninja' 'eglexternalplatform' 'wayland-protocols' 'pkgconf')
+provides=("egl-wayland=$pkgver" 'libnvidia-egl-wayland.so')
+conflicts=('egl-wayland')
+options=('!debug' '!lto')
+source=("egl-wayland-$pkgver.tar.gz::https://github.com/NVIDIA/egl-wayland/archive/refs/tags/$pkgver.tar.gz"
+        '0002-egl-wayland-explicit-sync-opt-in.patch'
+        '0003-egl-wayland-tolerate-missing-drm-card-node.patch')
+sha256sums=('4297ebcbe1476347519971c41be648e748aee0e2fdbff4a84bd3b52ef665dcab'
+            '8233714d7a33198e30a35c42e2700dde2f07687a31234efc8ef0e316593d4737'
+            'e3e587d255e5f5549f9652a148f4422eaadf494aacf9c8f9b0fa753de7dafea2')
+
+prepare() {
+  cd "$srcdir/egl-wayland-$pkgver"
+  local p
+  for p in "$srcdir"/000*.patch; do patch -Np1 -i "$p"; done
+}
+
+build() {
+  CFLAGS="${CFLAGS} -ffile-prefix-map=$srcdir=." \
+  arch-meson "egl-wayland-$pkgver" build
+  meson compile -C build
+}
+
+package() {
+  DESTDIR="$pkgdir" meson install -C build
+  # glvnd's system-wide external-platform dir must stay empty of NVIDIA entries: move our JSON to the private dir.
+  rm -rf "$pkgdir/usr/share/egl"
+  local d
+  for d in wayland wayland+gbm; do
+    install -d "$pkgdir/usr/share/xavier-gpu/egl_platform.d/$d"
+    printf '%s\n' '{' '    "file_format_version" : "1.0.0",' '    "ICD" : {' \
+      '        "library_path" : "/usr/lib/libnvidia-egl-wayland.so.1"' '    }' '}' \
+      >"$pkgdir/usr/share/xavier-gpu/egl_platform.d/$d/10_nvidia_wayland.json"
+  done
+  install -Dm644 "egl-wayland-$pkgver/COPYING" "$pkgdir/usr/share/licenses/$pkgname/COPYING"
+}

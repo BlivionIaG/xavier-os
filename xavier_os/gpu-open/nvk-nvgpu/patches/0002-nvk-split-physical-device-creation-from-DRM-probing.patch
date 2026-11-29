@@ -1,0 +1,88 @@
+From a13285acbdd1b8ca141469bf6b74b6c5de095656 Mon Sep 17 00:00:00 2001
+From: xavier-nvk-port <noreply@invalid>
+Date: Wed, 11 Nov 2026 21:58:41 +0000
+Subject: [PATCH 2/4] nvk: split physical device creation from DRM probing
+
+Move everything after nvkmd_try_create_pdev_for_drm() in
+nvk_create_drm_physical_device() into
+nvk_create_physical_device_from_nvkmd(), which takes ownership of an
+already created nvkmd_pdev.  Lets a backend that has no drmDevice
+(nvgpu on Tegra) reuse the same code.  No functional change.
+
+Unsubmitted; no Signed-off-by.
+---
+ src/nouveau/vulkan/nvk_physical_device.c | 32 ++++++++++++++++--------
+ src/nouveau/vulkan/nvk_physical_device.h |  6 +++++
+ 2 files changed, 28 insertions(+), 10 deletions(-)
+
+diff --git a/src/nouveau/vulkan/nvk_physical_device.c b/src/nouveau/vulkan/nvk_physical_device.c
+index 1447c85311e..f10199ec94a 100644
+--- a/src/nouveau/vulkan/nvk_physical_device.c
++++ b/src/nouveau/vulkan/nvk_physical_device.c
+@@ -1527,20 +1527,14 @@ nvk_get_vram_heap_available(struct nvk_physical_device *pdev)
+    return pdev->info.vram_size_B - used;
+ }
+ 
++/* Takes ownership of nvkmd (destroyed on failure) */
+ VkResult
+-nvk_create_drm_physical_device(struct vk_instance *_instance,
+-                               struct _drmDevice *drm_device,
+-                               struct vk_physical_device **pdev_out)
++nvk_create_physical_device_from_nvkmd(struct nvk_instance *instance,
++                                      struct nvkmd_pdev *nvkmd,
++                                      struct vk_physical_device **pdev_out)
+ {
+-   struct nvk_instance *instance = (struct nvk_instance *)_instance;
+    VkResult result;
+ 
+-   struct nvkmd_pdev *nvkmd;
+-   result = nvkmd_try_create_pdev_for_drm(drm_device, &instance->vk.base,
+-                                          instance->debug_flags, &nvkmd);
+-   if (result != VK_SUCCESS)
+-      return result;
+-
+    /* We don't support anything pre-Kepler */
+    if (nvkmd->dev_info.cls_eng3d < KEPLER_A) {
+       result = VK_ERROR_INCOMPATIBLE_DRIVER;
+@@ -1759,6 +1753,24 @@ fail_nvkmd:
+    return result;
+ }
+ 
++VkResult
++nvk_create_drm_physical_device(struct vk_instance *_instance,
++                               struct _drmDevice *drm_device,
++                               struct vk_physical_device **pdev_out)
++{
++   struct nvk_instance *instance = (struct nvk_instance *)_instance;
++
++   struct nvkmd_pdev *nvkmd;
++   VkResult result = nvkmd_try_create_pdev_for_drm(drm_device,
++                                                   &instance->vk.base,
++                                                   instance->debug_flags,
++                                                   &nvkmd);
++   if (result != VK_SUCCESS)
++      return result;
++
++   return nvk_create_physical_device_from_nvkmd(instance, nvkmd, pdev_out);
++}
++
+ void
+ nvk_physical_device_destroy(struct vk_physical_device *vk_pdev)
+ {
+diff --git a/src/nouveau/vulkan/nvk_physical_device.h b/src/nouveau/vulkan/nvk_physical_device.h
+index 69cbe0326dc..7d2b21c4206 100644
+--- a/src/nouveau/vulkan/nvk_physical_device.h
++++ b/src/nouveau/vulkan/nvk_physical_device.h
+@@ -93,6 +93,12 @@ nvk_video_enabled(const struct nvk_instance *instance,
+           info->has_video && VIDEO_CODEC_H264DEC;
+ }
+ 
++struct nvkmd_pdev;
++
++VkResult nvk_create_physical_device_from_nvkmd(struct nvk_instance *instance,
++                                               struct nvkmd_pdev *nvkmd,
++                                               struct vk_physical_device **pdev_out);
++
+ VkResult nvk_create_drm_physical_device(struct vk_instance *vk_instance,
+                                         struct _drmDevice *drm_device,
+                                         struct vk_physical_device **pdev_out);

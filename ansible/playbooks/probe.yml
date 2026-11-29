@@ -1,0 +1,33 @@
+---
+# probe.yml — snapshot the current state of the Jetson.
+# This does NOT mutate the board. It runs scripts/probe/probe.sh
+# on the control machine and writes the snapshot to
+# docs/research/state-snapshots/.
+
+- name: Snapshot Jetson AGX state via probe.sh
+  hosts: xavier
+  gather_facts: false
+  vars:
+    snapshot_dir: "{{ playbook_dir }}/../docs/research/state-snapshots"
+  tasks:
+    - name: Ensure snapshot directory exists
+      ansible.builtin.file:
+        path: "{{ snapshot_dir }}"
+        state: directory
+        mode: "0755"
+      delegate_to: localhost
+      become: false
+
+    - name: Run probe.sh and capture snapshot
+      ansible.builtin.command:
+        cmd: "./scripts/probe/probe.sh docs/research/state-snapshots/ansible-{{ ansible_date_time.date }}-{{ ansible_date_time.time | replace(':', '') }}.txt"
+      args:
+        chdir: "{{ playbook_dir }}/../.."
+      delegate_to: localhost
+      become: false
+      changed_when: false
+      register: probe
+
+    - name: Show first 30 lines of snapshot
+      ansible.builtin.debug:
+        msg: "{{ probe.stdout_lines[:30] }}"

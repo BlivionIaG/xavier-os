@@ -1,0 +1,90 @@
+From 39df57ff6715608a12255762713f29fbca4bdfd4 Mon Sep 17 00:00:00 2001
+From: OmarchyDesktop <omarchydesktop@xavier.local>
+Date: Wed, 11 Nov 2026 17:30:29 +0100
+Subject: [PATCH] Report an omarchy-desktop package in omarchy-version and
+ update-available
+
+A desktop build that carries its own platform patches replaces the omarchy and
+omarchy-settings pair, so neither command found its package, as for the
+headless omarchy-lite build. Look for omarchy-desktop as well, and test both
+names.
+---
+ bin/omarchy-update-available      |  2 ++
+ bin/omarchy-version               |  7 ++++---
+ test/shell.d/package-name-test.sh | 33 +++++++++++++++++++++++++++++++
+ 3 files changed, 39 insertions(+), 3 deletions(-)
+ create mode 100755 test/shell.d/package-name-test.sh
+
+diff --git a/bin/omarchy-update-available b/bin/omarchy-update-available
+index 12b0892..6148920 100755
+--- a/bin/omarchy-update-available
++++ b/bin/omarchy-update-available
+@@ -23,6 +23,8 @@ fi
+ package=""
+ if pacman -Qq omarchy-dev >/dev/null 2>&1; then
+   package=omarchy-dev
++elif pacman -Qq omarchy-desktop >/dev/null 2>&1; then
++  package=omarchy-desktop
+ elif pacman -Qq omarchy-lite >/dev/null 2>&1; then
+   package=omarchy-lite
+ elif pacman -Qq omarchy >/dev/null 2>&1; then
+diff --git a/bin/omarchy-version b/bin/omarchy-version
+index 704dc5a..16d9503 100755
+--- a/bin/omarchy-version
++++ b/bin/omarchy-version
+@@ -17,9 +17,10 @@ if [[ $omarchy_path != "/usr/share/omarchy" ]]; then
+   exit 0
+ fi
+ 
+-# The edge channel installs omarchy-dev instead of omarchy, and a headless
+-# omarchy-lite build replaces the pair, so check all three.
+-for package in omarchy-dev omarchy-lite omarchy; do
++# The edge channel installs omarchy-dev instead of omarchy, and an
++# omarchy-desktop or headless omarchy-lite build replaces the pair, so check
++# all four.
++for package in omarchy-dev omarchy-desktop omarchy-lite omarchy; do
+   version=$(pacman -Q "$package" 2>/dev/null | awk '{ print $2 }')
+   [[ -n $version ]] && break
+ done
+diff --git a/test/shell.d/package-name-test.sh b/test/shell.d/package-name-test.sh
+new file mode 100755
+index 0000000..0d59ae6
+--- /dev/null
++++ b/test/shell.d/package-name-test.sh
+@@ -0,0 +1,33 @@
++#!/bin/bash
++
++set -euo pipefail
++
++source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/base-test.sh"
++
++tmp=$(mktemp -d)
++trap 'rm -rf "$tmp"' EXIT
++mkdir -p "$tmp/bin"
++
++# An omarchy-desktop or omarchy-lite build replaces the omarchy and
++# omarchy-settings pair, so version and update-available look for its name.
++cat >"$tmp/bin/pacman" <<'SH'
++#!/bin/bash
++case $1 in
++  -Qq) [[ $2 == "$TEST_PACKAGE" ]] ;;
++  -Q) [[ $2 == "$TEST_PACKAGE" ]] && echo "$2 0.1.0-1" ;;
++esac
++SH
++cat >"$tmp/bin/checkupdates" <<'SH'
++#!/bin/bash
++printf 'linux 6.1-1 -> 6.1-2\n%s 0.1.0-1 -> 0.1.1-1\n' "$TEST_PACKAGE"
++SH
++chmod +x "$tmp/bin/pacman" "$tmp/bin/checkupdates"
++
++for package in omarchy omarchy-desktop omarchy-lite; do
++  export TEST_PACKAGE=$package
++  version=$(OMARCHY_PATH=/usr/share/omarchy PATH="$tmp/bin:$PATH" "$ROOT/bin/omarchy-version") || fail "omarchy-version finds $package"
++  [[ $version == "0.1.0-1" ]] || fail "omarchy-version prints $package's version" "$version"
++  update=$(OMARCHY_PATH=/usr/share/omarchy PATH="$tmp/bin:$PATH" "$ROOT/bin/omarchy-update-available") || fail "omarchy-update-available finds $package's update"
++  [[ $update == "$package 0.1.0-1 -> 0.1.1-1" ]] || fail "omarchy-update-available reports only $package's update" "$update"
++done
++pass "omarchy-version and omarchy-update-available know omarchy-desktop and omarchy-lite"
+-- 
+2.55.0
+

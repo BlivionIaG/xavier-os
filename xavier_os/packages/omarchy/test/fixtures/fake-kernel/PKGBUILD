@@ -1,0 +1,18 @@
+# Test-only stand-in for the L4T kernel package: ships what omarchy-jetson-boot
+# looks for (see ../../../omarchy-jetson-platform/omarchy-jetson-boot), so the
+# pacman hook can be exercised in a container. Not a kernel; never installed anywhere real.
+pkgname=linux-xavier-fake
+pkgver=5.10.999
+pkgrel=1
+pkgdesc='Fake kernel package for omarchy-jetson-platform hook tests'
+arch=('aarch64')
+license=('custom')
+package() {
+  local kver=5.10.999-fake
+  install -d "$pkgdir/usr/lib/modules/$kver" "$pkgdir/usr/share/dtbs" "$pkgdir/boot"
+  # arm64 EFI-stub Image header: "MZ" at 0, "ARM\x64" at 56
+  { printf 'MZ'; head -c 54 /dev/zero; printf '\x41\x52\x4d\x64'; head -c 4096 /dev/zero; echo fake-kernel-1; } >"$pkgdir/usr/lib/modules/$kver/vmlinuz"
+  echo linux-xavier-fake >"$pkgdir/usr/lib/modules/$kver/pkgbase"
+  { printf '\xd0\x0d\xfe\xed'; head -c 1024 /dev/zero; } >"$pkgdir/usr/share/dtbs/tegra194-p2888-0001-p2822-0000.dtb"
+  echo fake-initramfs >"$pkgdir/boot/initramfs-linux-xavier-fake.img"
+}

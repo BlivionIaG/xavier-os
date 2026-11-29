@@ -1,0 +1,520 @@
+From 18498091da1eb87990aab072d195c54cb952fa5e Mon Sep 17 00:00:00 2001
+From: xavier-nvk-port <noreply@invalid>
+Date: Wed, 11 Nov 2026 21:58:41 +0000
+Subject: [PATCH 3/4] nvk/nvkmd: add a description of the nvgpu/nvmap kernel
+ ABI
+
+Hand-written MIT description of the ioctl numbers and argument
+layouts of NVIDIA's downstream nvgpu (ctrl, address space, TSG,
+channel) and nvmap drivers as needed by an nvkmd backend, with the
+R35 / R36 / R39 differences documented.  Not wired into the build
+yet.  The layouts were checked against ioctl request codes observed
+from the L4T R35.6.5 CUDA userland (see the xavier repo,
+xavier_os/gpu-open/nvk-nvgpu/test/abi-check.c).
+
+Needs legal review before upstream submission.  Unsubmitted.
+---
+ .../vulkan/nvkmd/nvgpu/nvkmd_nvgpu_abi.h      | 494 ++++++++++++++++++
+ 1 file changed, 494 insertions(+)
+ create mode 100644 src/nouveau/vulkan/nvkmd/nvgpu/nvkmd_nvgpu_abi.h
+
+diff --git a/src/nouveau/vulkan/nvkmd/nvgpu/nvkmd_nvgpu_abi.h b/src/nouveau/vulkan/nvkmd/nvgpu/nvkmd_nvgpu_abi.h
+new file mode 100644
+index 00000000000..19a640817fe
+--- /dev/null
++++ b/src/nouveau/vulkan/nvkmd/nvgpu/nvkmd_nvgpu_abi.h
+@@ -0,0 +1,494 @@
++/*
++ * Copyright © 2026 The xavier project contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Kernel ABI of the NVIDIA "nvgpu" driver (Tegra GM20B/GV11B/GA10B) and of
++ * "nvmap" as needed by nvkmd_nvgpu.
++ *
++ * This header is a hand-written description of the *binary interface* (ioctl
++ * request numbers, argument layouts, flag values).  It is not a copy of
++ * NVIDIA's uapi headers (which are GPL-2.0-only without a syscall exception);
++ * the layouts were taken from three published releases of the nvgpu uapi
++ * (L4T R35.6.x, R36.5 and R39.2.1) and cross-checked against the 41 ioctl
++ * request codes that the R35.6.5 CUDA userland issues on a Jetson AGX Xavier
++ * (docs/research/omarchy-port/13-board-probe-x1.md in the xavier repository;
++ * see xavier_os/gpu-open/nvk-nvgpu/test/abi-check.c).  Interface descriptions
++ * (numbers/offsets that a program must use to talk to a kernel) are not
++ * copyrightable expression, but this has NOT had a legal review: see the
++ * licensing section of xavier_os/gpu-open/nvk-nvgpu/DESIGN.md before
++ * submitting upstream.
++ *
++ * Release differences that matter here (all append-only except where noted):
++ *   OPEN_TSG:       8 B (R35) -> 24 B (R36+)           [request code changes]
++ *   SETUP_BIND:    80 B (R35) -> 104 B (R36+)          [request code changes]
++ *   NVMAP ALLOC:   16 B (R35) -> 20 B (R36) -> 32 B (R39) [request code changes]
++ *   MAP_BUFFER_EX flags: bit 8 DIRECT_KIND_CTRL and bit 4 IO_COHERENT exist
++ *       only in R35 (R36+ returns -EINVAL for them); bit 9 is PLATFORM_ATOMIC
++ *       in R35 but SYSTEM_COHERENT in R36+.  Characteristics bit 23
++ *       (MAP_DIRECT_KIND_CTRL) is reported only by R35 and tells which
++ *       dialect the kernel speaks.
++ */
++#ifndef NVKMD_NVGPU_ABI_H
++#define NVKMD_NVGPU_ABI_H
++
++#include <stdint.h>
++#include <sys/ioctl.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* ------------------------------------------------------------------------
++ * Device nodes
++ * ------------------------------------------------------------------------ */
++#define NVGPU_DEV_CTRL_PATH        "/dev/nvgpu/igpu0/ctrl"
++#define NVGPU_DEV_CTRL_PATH_LEGACY "/dev/nvhost-ctrl-gpu"
++#define NVMAP_DEV_PATH             "/dev/nvmap"
++
++/* ------------------------------------------------------------------------
++ * ctrl node ('G'): characteristics and object creation
++ * ------------------------------------------------------------------------ */
++#define NVGPU_GPU_IOCTL_MAGIC 'G'
++
++#define NVGPU_GPU_ARCH_GV110  0x00000150u
++#define NVGPU_GPU_IMPL_GV11B  0x0000000bu
++
++/* nvgpu_gpu_characteristics::flags (bit numbers) */
++#define NVGPU_GPU_FLAGS_SUPPORT_PARTIAL_MAPPINGS      (1ull << 1)
++#define NVGPU_GPU_FLAGS_SUPPORT_SPARSE_ALLOCS         (1ull << 2)
++#define NVGPU_GPU_FLAGS_SUPPORT_SYNC_FENCE_FDS        (1ull << 3)
++#define NVGPU_GPU_FLAGS_SUPPORT_USERSPACE_MANAGED_AS  (1ull << 7)
++#define NVGPU_GPU_FLAGS_SUPPORT_TSG                   (1ull << 8)
++#define NVGPU_GPU_FLAGS_SUPPORT_IO_COHERENCE          (1ull << 20)
++#define NVGPU_GPU_FLAGS_SUPPORT_TSG_SUBCONTEXTS       (1ull << 22)
++#define NVGPU_GPU_FLAGS_SUPPORT_MAP_DIRECT_KIND_CTRL  (1ull << 23) /* R35 only */
++#define NVGPU_GPU_FLAGS_SUPPORT_SYNCPOINT_ADDRESS     (1ull << 26)
++#define NVGPU_GPU_FLAGS_SUPPORT_USER_SYNCPOINT        (1ull << 28)
++#define NVGPU_GPU_FLAGS_SUPPORT_USERMODE_SUBMIT       (1ull << 30)
++#define NVGPU_GPU_FLAGS_SUPPORT_REMAP                 (1ull << 35)
++#define NVGPU_GPU_FLAGS_SUPPORT_COMPRESSION           (1ull << 36)
++
++/* R35.6.x layout, 312 bytes.  Newer kernels append fields: we always pass our
++ * own size and the kernel copies min(ours, its).
++ */
++struct nvgpu_gpu_characteristics {
++   uint32_t arch;
++   uint32_t impl;
++   uint32_t rev;
++   uint32_t num_gpc;
++
++   uint64_t L2_cache_size;
++   uint64_t on_board_video_memory_size;
++
++   uint32_t num_tpc_per_gpc;
++   uint32_t bus_type;
++
++   uint32_t big_page_size;
++   uint32_t compression_page_size;
++
++   uint32_t pde_coverage_bit_count;
++   uint32_t available_big_page_sizes;
++
++   uint64_t flags;
++
++   uint32_t twod_class;
++   uint32_t threed_class;
++   uint32_t compute_class;
++   uint32_t gpfifo_class;
++   uint32_t inline_to_memory_class;
++   uint32_t dma_copy_class;
++
++   uint32_t gpc_mask;
++
++   uint32_t sm_arch_sm_version;
++   uint32_t sm_arch_spa_version;
++   uint32_t sm_arch_warp_count;
++
++   int16_t gpu_ioctl_nr_last;
++   int16_t tsg_ioctl_nr_last;
++   int16_t dbg_gpu_ioctl_nr_last;
++   int16_t ioctl_channel_nr_last;
++   int16_t as_ioctl_nr_last;
++
++   uint8_t gpu_va_bit_count;
++   uint8_t reserved;
++
++   uint32_t max_fbps_count;
++   uint32_t fbp_en_mask;
++   uint32_t emc_en_mask;
++   uint32_t max_ltc_per_fbp;
++   uint32_t max_lts_per_ltc;
++   uint32_t max_tex_per_tpc;
++   uint32_t max_gpc_count;
++   uint32_t rop_l2_en_mask_deprecated[2];
++
++   uint8_t chipname[8];
++
++   uint64_t gr_compbit_store_base_hw;
++   uint32_t gr_gobs_per_comptagline_per_slice;
++   uint32_t num_ltc;
++   uint32_t lts_per_ltc;
++   uint32_t cbc_cache_line_size;
++   uint32_t cbc_comptags_per_line;
++
++   uint32_t map_buffer_batch_limit;
++
++   uint64_t max_freq;
++
++   uint32_t graphics_preemption_mode_flags;
++   uint32_t compute_preemption_mode_flags;
++   uint32_t default_graphics_preempt_mode;
++   uint32_t default_compute_preempt_mode;
++
++   uint64_t local_video_memory_size;
++
++   uint16_t pci_vendor_id, pci_device_id;
++   uint16_t pci_subsystem_vendor_id, pci_subsystem_device_id;
++   uint16_t pci_class;
++   uint8_t pci_revision;
++   uint8_t vbios_oem_version;
++   uint32_t vbios_version;
++
++   uint32_t reg_ops_limit;
++   uint32_t reserved1;
++
++   int16_t event_ioctl_nr_last;
++   uint16_t pad;
++
++   uint32_t max_css_buffer_size;
++
++   int16_t ctxsw_ioctl_nr_last;
++   int16_t prof_ioctl_nr_last;
++   int16_t nvs_ioctl_nr_last;
++   uint8_t reserved2[2];
++
++   uint32_t max_ctxsw_ring_buffer_size;
++   uint32_t reserved3;
++
++   uint64_t per_device_identifier;
++
++   uint32_t num_ppc_per_gpc;
++   uint32_t max_veid_count_per_tsg;
++
++   uint32_t num_sub_partition_per_fbpa;
++   uint32_t gpu_instance_id;
++
++   uint32_t gr_instance_id;
++   uint32_t max_gpfifo_entries;
++
++   uint32_t max_dbg_tsg_timeslice;
++   uint32_t reserved5;
++};
++
++struct nvgpu_gpu_get_characteristics {
++   uint64_t buf_size; /* in: our size; out: kernel size */
++   uint64_t buf_addr; /* in: pointer to struct nvgpu_gpu_characteristics */
++};
++#define NVGPU_GPU_IOCTL_GET_CHARACTERISTICS \
++   _IOWR(NVGPU_GPU_IOCTL_MAGIC, 5, struct nvgpu_gpu_get_characteristics)
++
++#define NVGPU_GPU_ALLOC_AS_FLAGS_USERSPACE_MANAGED (1u << 0)
++#define NVGPU_GPU_ALLOC_AS_FLAGS_UNIFIED_VA        (1u << 1)
++struct nvgpu_gpu_alloc_as_args {
++   uint32_t big_page_size; /* 0: no big pages */
++   int32_t as_fd;          /* out */
++   uint32_t flags;
++   uint32_t reserved;
++   uint64_t va_range_start;
++   uint64_t va_range_end;
++   uint64_t va_range_split; /* must be 0 with UNIFIED_VA */
++   uint32_t padding[6];
++};
++#define NVGPU_GPU_IOCTL_ALLOC_AS \
++   _IOWR(NVGPU_GPU_IOCTL_MAGIC, 8, struct nvgpu_gpu_alloc_as_args)
++
++/* R35: 8 bytes */
++struct nvgpu_gpu_open_tsg_args_r35 {
++   uint32_t tsg_fd; /* out */
++   uint32_t reserved;
++};
++/* R36+: 24 bytes */
++struct nvgpu_gpu_open_tsg_args {
++   uint32_t tsg_fd; /* out */
++   uint32_t flags;
++   uint64_t source_device_instance_id;
++   uint64_t share_token;
++};
++#define NVGPU_GPU_IOCTL_OPEN_TSG_R35 \
++   _IOWR(NVGPU_GPU_IOCTL_MAGIC, 9, struct nvgpu_gpu_open_tsg_args_r35)
++#define NVGPU_GPU_IOCTL_OPEN_TSG \
++   _IOWR(NVGPU_GPU_IOCTL_MAGIC, 9, struct nvgpu_gpu_open_tsg_args)
++
++struct nvgpu_gpu_get_tpc_masks_args {
++   uint32_t mask_buf_size; /* in: bytes reserved; out: kernel size */
++   uint32_t reserved;
++   uint64_t mask_buf_addr; /* one u32 TPC mask per GPC */
++};
++#define NVGPU_GPU_IOCTL_GET_TPC_MASKS \
++   _IOWR(NVGPU_GPU_IOCTL_MAGIC, 10, struct nvgpu_gpu_get_tpc_masks_args)
++
++struct nvgpu_gpu_open_channel_args {
++   union {
++      int32_t channel_fd;  /* out (deprecated alias) */
++      struct { int32_t runlist_id; } in;   /* -1: primary graphics runlist */
++      struct { int32_t channel_fd; } out;
++   };
++};
++#define NVGPU_GPU_IOCTL_OPEN_CHANNEL \
++   _IOWR(NVGPU_GPU_IOCTL_MAGIC, 11, struct nvgpu_gpu_open_channel_args)
++
++struct nvgpu_gpu_get_gpu_time_args {
++   uint64_t gpu_timestamp; /* out, ns */
++   uint64_t reserved;
++};
++#define NVGPU_GPU_IOCTL_GET_GPU_TIME \
++   _IOWR(NVGPU_GPU_IOCTL_MAGIC, 25, struct nvgpu_gpu_get_gpu_time_args)
++
++#define NVGPU_GPU_ENGINE_ID_GR         0
++#define NVGPU_GPU_ENGINE_ID_GR_COPY    1
++#define NVGPU_GPU_ENGINE_ID_ASYNC_COPY 2
++struct nvgpu_gpu_get_engine_info_item {
++   uint32_t engine_id;
++   uint32_t engine_instance;
++   int32_t runlist_id; /* -1: channels not supported */
++   uint32_t reserved;
++};
++struct nvgpu_gpu_get_engine_info_args {
++   uint32_t engine_info_buf_size; /* in: reserved; out: kernel size */
++   uint32_t reserved;
++   uint64_t engine_info_buf_addr;
++};
++#define NVGPU_GPU_IOCTL_GET_ENGINE_INFO \
++   _IOWR(NVGPU_GPU_IOCTL_MAGIC, 26, struct nvgpu_gpu_get_engine_info_args)
++
++/* ------------------------------------------------------------------------
++ * Address space fd ('A')
++ * ------------------------------------------------------------------------ */
++#define NVGPU_AS_IOCTL_MAGIC 'A'
++
++struct nvgpu_as_bind_channel_args {
++   uint32_t channel_fd;
++};
++#define NVGPU_AS_IOCTL_BIND_CHANNEL \
++   _IOWR(NVGPU_AS_IOCTL_MAGIC, 1, struct nvgpu_as_bind_channel_args)
++
++struct nvgpu_as_free_space_args {
++   uint64_t offset;
++   uint64_t pages;
++   uint32_t page_size;
++   uint32_t padding[3];
++};
++#define NVGPU_AS_IOCTL_FREE_SPACE \
++   _IOWR(NVGPU_AS_IOCTL_MAGIC, 3, struct nvgpu_as_free_space_args)
++
++struct nvgpu_as_unmap_buffer_args {
++   uint64_t offset; /* GPU VA at which the mapping starts */
++};
++#define NVGPU_AS_IOCTL_UNMAP_BUFFER \
++   _IOWR(NVGPU_AS_IOCTL_MAGIC, 5, struct nvgpu_as_unmap_buffer_args)
++
++#define NVGPU_AS_ALLOC_SPACE_FLAGS_FIXED_OFFSET 0x1u
++#define NVGPU_AS_ALLOC_SPACE_FLAGS_SPARSE       0x2u
++struct nvgpu_as_alloc_space_args {
++   uint64_t pages;
++   uint32_t page_size;
++   uint32_t flags;
++   uint64_t offset_or_align; /* in/out: offset if FIXED_OFFSET, else align */
++   uint32_t padding[2];
++};
++#define NVGPU_AS_IOCTL_ALLOC_SPACE \
++   _IOWR(NVGPU_AS_IOCTL_MAGIC, 6, struct nvgpu_as_alloc_space_args)
++
++#define NVGPU_AS_MAP_FLAGS_FIXED_OFFSET     (1u << 0)
++#define NVGPU_AS_MAP_FLAGS_CACHEABLE        (1u << 2)
++#define NVGPU_AS_MAP_FLAGS_IO_COHERENT      (1u << 4)  /* R35 only */
++#define NVGPU_AS_MAP_FLAGS_UNMAPPED_PTE     (1u << 5)
++#define NVGPU_AS_MAP_FLAGS_L3_ALLOC         (1u << 7)
++#define NVGPU_AS_MAP_FLAGS_DIRECT_KIND_CTRL (1u << 8)  /* R35 only, mandatory there */
++#define NVGPU_AS_MAP_FLAGS_PLATFORM_ATOMIC  (1u << 9)  /* R35 */
++#define NVGPU_AS_MAP_FLAGS_SYSTEM_COHERENT  (1u << 9)  /* R36+ (same bit) */
++#define NVGPU_AS_MAP_FLAGS_ACCESS_SHIFT     10u
++#define NVGPU_AS_MAP_ACCESS_DEFAULT         0u
++#define NVGPU_AS_MAP_ACCESS_READ_ONLY       1u
++#define NVGPU_AS_MAP_ACCESS_READ_WRITE      2u
++#define NVGPU_AS_MAP_FLAGS_TEGRA_RAW        (1u << 12)
++#define NVGPU_KIND_INVALID                  (-1)
++
++struct nvgpu_as_map_buffer_ex_args {
++   uint32_t flags;
++   int16_t compr_kind;
++   int16_t incompr_kind;
++   uint32_t dmabuf_fd;
++   uint32_t page_size;    /* 4096 here; 0 = best fit (not used) */
++   uint64_t buffer_offset;
++   uint64_t mapping_size;
++   uint64_t offset;       /* in (FIXED_OFFSET) / out: GPU VA */
++};
++#define NVGPU_AS_IOCTL_MAP_BUFFER_EX \
++   _IOWR(NVGPU_AS_IOCTL_MAGIC, 7, struct nvgpu_as_map_buffer_ex_args)
++
++struct nvgpu_as_va_region {
++   uint64_t offset;
++   uint32_t page_size;
++   uint32_t reserved;
++   uint64_t pages;
++};
++struct nvgpu_as_get_va_regions_args {
++   uint64_t buf_addr;
++   uint32_t buf_size;
++   uint32_t reserved;
++};
++#define NVGPU_AS_IOCTL_GET_VA_REGIONS \
++   _IOWR(NVGPU_AS_IOCTL_MAGIC, 8, struct nvgpu_as_get_va_regions_args)
++
++struct nvgpu_as_get_sync_ro_map_args {
++   uint64_t base_gpuva;
++   uint32_t sync_size;
++   uint32_t num_syncpoints;
++};
++#define NVGPU_AS_IOCTL_GET_SYNC_RO_MAP \
++   _IOR(NVGPU_AS_IOCTL_MAGIC, 12, struct nvgpu_as_get_sync_ro_map_args)
++
++/* ------------------------------------------------------------------------
++ * TSG fd ('T') and channel fd ('H')  [declared for the ctx work package;
++ * not issued by the pdev/dev/mem/va code of this series]
++ * ------------------------------------------------------------------------ */
++#define NVGPU_TSG_IOCTL_MAGIC 'T'
++
++struct nvgpu_tsg_bind_channel_ex_args {
++   int32_t channel_fd;
++   uint32_t subcontext_id;
++   uint8_t reserved[16];
++};
++#define NVGPU_TSG_IOCTL_BIND_CHANNEL_EX \
++   _IOWR(NVGPU_TSG_IOCTL_MAGIC, 11, struct nvgpu_tsg_bind_channel_ex_args)
++
++struct nvgpu_timeslice_args {
++   uint32_t timeslice_us;
++   uint32_t reserved;
++};
++#define NVGPU_TSG_IOCTL_SET_TIMESLICE \
++   _IOW(NVGPU_TSG_IOCTL_MAGIC, 9, struct nvgpu_timeslice_args)
++
++#define NVGPU_IOCTL_MAGIC 'H'
++
++struct nvgpu_channel_wdt_args {
++   uint32_t wdt_status;
++#define NVGPU_CHANNEL_DISABLE_WDT           (1u << 0)
++#define NVGPU_CHANNEL_ENABLE_WDT            (1u << 1)
++#define NVGPU_CHANNEL_WDT_FLAG_SET_TIMEOUT  (1u << 2)
++   uint32_t timeout_ms;
++};
++#define NVGPU_IOCTL_CHANNEL_WDT \
++   _IOW(NVGPU_IOCTL_MAGIC, 119, struct nvgpu_channel_wdt_args)
++
++struct nvgpu_alloc_obj_ctx_args {
++   uint32_t class_num;
++   uint32_t flags;
++   uint64_t obj_id;
++};
++#define NVGPU_IOCTL_CHANNEL_ALLOC_OBJ_CTX \
++   _IOWR(NVGPU_IOCTL_MAGIC, 108, struct nvgpu_alloc_obj_ctx_args)
++
++struct nvgpu_set_error_notifier_args {
++   uint64_t offset;
++   uint64_t size;
++   uint32_t mem; /* dmabuf fd */
++   uint32_t padding;
++};
++#define NVGPU_IOCTL_CHANNEL_SET_ERROR_NOTIFIER \
++   _IOWR(NVGPU_IOCTL_MAGIC, 111, struct nvgpu_set_error_notifier_args)
++
++struct nvgpu_get_user_syncpoint_args {
++   uint64_t gpu_va;
++   uint32_t syncpoint_id;
++   uint32_t syncpoint_max;
++};
++#define NVGPU_IOCTL_CHANNEL_GET_USER_SYNCPOINT \
++   _IOR(NVGPU_IOCTL_MAGIC, 126, struct nvgpu_get_user_syncpoint_args)
++
++#define NVGPU_CHANNEL_SETUP_BIND_FLAGS_DETERMINISTIC     (1u << 1)
++#define NVGPU_CHANNEL_SETUP_BIND_FLAGS_USERMODE_SUPPORT  (1u << 3)
++/* R35: 80 bytes */
++struct nvgpu_channel_setup_bind_args_r35 {
++   uint32_t num_gpfifo_entries;
++   uint32_t num_inflight_jobs;
++   uint32_t flags;
++   int32_t userd_dmabuf_fd;
++   int32_t gpfifo_dmabuf_fd;
++   uint32_t work_submit_token; /* out: write to doorbell */
++   uint64_t userd_dmabuf_offset;
++   uint64_t gpfifo_dmabuf_offset;
++   uint32_t reserved[9];
++};
++/* R36+: 104 bytes (appends three out fields) */
++struct nvgpu_channel_setup_bind_args {
++   uint32_t num_gpfifo_entries;
++   uint32_t num_inflight_jobs;
++   uint32_t flags;
++   int32_t userd_dmabuf_fd;
++   int32_t gpfifo_dmabuf_fd;
++   uint32_t work_submit_token;
++   uint64_t userd_dmabuf_offset;
++   uint64_t gpfifo_dmabuf_offset;
++   uint64_t gpfifo_gpu_va;
++   uint64_t userd_gpu_va;
++   uint64_t usermode_mmio_gpu_va;
++   uint32_t reserved[9];
++};
++#define NVGPU_IOCTL_CHANNEL_SETUP_BIND_R35 \
++   _IOWR(NVGPU_IOCTL_MAGIC, 128, struct nvgpu_channel_setup_bind_args_r35)
++#define NVGPU_IOCTL_CHANNEL_SETUP_BIND \
++   _IOWR(NVGPU_IOCTL_MAGIC, 128, struct nvgpu_channel_setup_bind_args)
++
++/* ------------------------------------------------------------------------
++ * nvmap ('N')
++ * ------------------------------------------------------------------------ */
++#define NVMAP_IOC_MAGIC 'N'
++
++#define NVMAP_HEAP_IOVMM           (1u << 30)
++#define NVMAP_HANDLE_WRITE_COMBINE   0x1u
++#define NVMAP_HANDLE_INNER_CACHEABLE 0x2u
++#define NVMAP_HANDLE_ZEROED_PAGES    (1u << 5)
++
++/* union { size / fd } + handle */
++struct nvmap_create_handle {
++   uint32_t size_or_fd; /* CREATE: size in; GET_FD: fd out */
++   uint32_t handle;     /* CREATE: handle out; GET_FD: handle in */
++};
++#define NVMAP_IOC_CREATE _IOWR(NVMAP_IOC_MAGIC, 0, struct nvmap_create_handle)
++#define NVMAP_IOC_GET_FD _IOWR(NVMAP_IOC_MAGIC, 15, struct nvmap_create_handle)
++/* FREE takes the handle by value as the ioctl argument (_IO, size 0). */
++#define NVMAP_IOC_FREE   _IO(NVMAP_IOC_MAGIC, 4)
++
++struct nvmap_alloc_handle_r35 {      /* 16 B */
++   uint32_t handle, heap_mask, flags, align;
++};
++struct nvmap_alloc_handle_r36 {      /* 20 B */
++   uint32_t handle, heap_mask, flags, align;
++   int32_t numa_nid;
++};
++struct nvmap_alloc_handle_r39 {      /* 32 B */
++   uint32_t handle, heap_mask, flags, align;
++   int32_t numa_nid;
++   uint32_t pad;
++   uint64_t va;
++};
++#define NVMAP_IOC_ALLOC_R35 _IOW(NVMAP_IOC_MAGIC, 3, struct nvmap_alloc_handle_r35)
++#define NVMAP_IOC_ALLOC_R36 _IOW(NVMAP_IOC_MAGIC, 3, struct nvmap_alloc_handle_r36)
++#define NVMAP_IOC_ALLOC_R39 _IOW(NVMAP_IOC_MAGIC, 3, struct nvmap_alloc_handle_r39)
++
++enum { NVMAP_CACHE_OP_WB = 0, NVMAP_CACHE_OP_INV, NVMAP_CACHE_OP_WB_INV };
++struct nvmap_cache_op {       /* 24 B on LP64 in R35, R36 and R39 */
++   uint64_t addr;
++   uint32_t handle;
++   uint32_t len;
++   int32_t op;
++};
++#define NVMAP_IOC_CACHE _IOW(NVMAP_IOC_MAGIC, 12, struct nvmap_cache_op)
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* NVKMD_NVGPU_ABI_H */

@@ -1,0 +1,5 @@
+# Groups referenced by NVIDIA's 99-tegra-devices.rules (video/render exist in Arch already).
+g debug   -
+g crypto  -
+g trusty  -
+g gpio    -

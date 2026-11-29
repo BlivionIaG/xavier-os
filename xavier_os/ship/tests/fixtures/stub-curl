@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# stub-curl - a fake `curl` for tests/run_tests.sh: no network access, ever.
+# Contract: logs the arguments to $STUB_LOG; maps an http(s) URL to the local file $STUB_SRV/<basename of the URL path> and executes the REAL curl
+#   (found after this stub on PATH, $STUB_REAL_CURL) against file://...; any URL whose basename is not in $STUB_SRV fails with exit 22 (HTTP 404 like).
+#   The real curl keeps its own -C - resume logic, so a resumed .part is exercised for real. file:// URLs pass through unchanged.
+set -u
+: "${STUB_LOG:?}" "${STUB_SRV:?}" "${STUB_REAL_CURL:?}"
+args=("$@")
+out=()
+for a in "${args[@]}"; do
+  case $a in
+    http://* | https://*)
+      base=${a%%\?*}
+      base=${base##*/}
+      if [[ ! -f $STUB_SRV/$base ]]; then printf 'curl-stub 404 %s\n' "$a" >>"$STUB_LOG"; echo "stub-curl: 404 $a" >&2; exit 22; fi
+      printf 'curl-stub %s -> %s\n' "$a" "$STUB_SRV/$base" >>"$STUB_LOG"
+      out+=("file://$STUB_SRV/$base")
+      ;;
+    *) out+=("$a") ;;
+  esac
+done
+printf 'curl-args %s\n' "${args[*]}" >>"$STUB_LOG"
+exec "$STUB_REAL_CURL" "${out[@]}"

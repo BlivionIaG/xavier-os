@@ -1,0 +1,116 @@
+From: Xavier OS <noreply@invalid>
+Subject: [PATCH] nvgpu: request firmware from a kworker, not from inside open()
+
+On a merged-/usr root (/lib -> usr/lib) the first GV11B power-on fails with
+"loading /lib/firmware/gv11b/fecs.bin failed with error -40" (ELOOP) although
+the file exists.
+
+Root cause (Linux 6.18, fs/namei.c): nvgpu powers the GPU on from
+gk20a_ctrl_dev_open() -> gk20a_busy(), i.e. inside open(), i.e. inside
+path_openat() with current->nameidata set. request_firmware() reads the blob
+with kernel_read_file_from_path_initns() -> file_open_root() -> set_nameidata(),
+which starts the nested walk with the OUTER nameidata.total_link_count and
+restore_nameidata() copies the nested count back to the outer walk. Every
+candidate path of the loader (updates/<utsname>, updates, <utsname>, plain)
+crosses the /lib symlink once: 1 hop per attempt, 4 attempts per
+request_firmware(), and nvgpu_request_firmware() does 2-3 requests per blob
+(nvidia/gv11b, gv11b, tegra19x). The power-on loads pmu x3, netlist, fecs,
+gpccs, fecs_sig, gpccs_sig, acr: the 40 hop budget (MAXSYMLINKS) is spent
+around the fifth blob and every later lookup returns -ELOOP, existing files
+included. Reproduced under QEMU on the real 6.18.63-xavier1-gpu Image
+(docs/research/omarchy-port/22-nvgpu-firmware-eloop.md).
+
+A kworker has no outer nameidata, so the count starts at 0 for each request.
+The request is synchronous (queue + wait_for_completion); firmware loading
+already uses the init task's fs root and kernel credentials, so nothing else
+changes.
+
+The rootfs/cmdline fix (firmware_class.path=/usr/lib/firmware) already removes
+the problem without a rebuild; this patch makes nvgpu independent of the
+rootfs layout. Not in `series` by default.
+---
+ drivers/gpu/nvgpu/os/linux/firmware.c | 53 ++++++++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 49 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/gpu/nvgpu/os/linux/firmware.c b/drivers/gpu/nvgpu/os/linux/firmware.c
+--- a/drivers/gpu/nvgpu/os/linux/firmware.c
++++ b/drivers/gpu/nvgpu/os/linux/firmware.c
+@@ -15,6 +15,8 @@
+  */
+ 
+ #include <linux/firmware.h>
++#include <linux/workqueue.h>
++#include <linux/completion.h>
+ 
+ #include <nvgpu/kmem.h>
+ #include <nvgpu/bug.h>
+@@ -25,6 +27,55 @@
+ #include "platform_gk20a.h"
+ #include "os_linux.h"
+ 
++/*
++ * request_firmware() resolves every candidate path with a nested path lookup. If the caller sits
++ * inside a path walk (nvgpu powers the GPU on from open("/dev/nvgpu/igpu0/ctrl"), i.e. inside
++ * path_openat()), the nested lookups inherit and accumulate the outer lookup's symlink budget
++ * (nameidata.total_link_count, MAXSYMLINKS = 40; fs/namei.c set_nameidata()/restore_nameidata()).
++ * Each search path crosses the /lib -> usr/lib symlink of a merged-/usr root, so a power-on that
++ * loads a dozen blobs (up to 8 failing lookups each) runs the budget out and the loader reports
++ * ELOOP (-40) even for files that exist. A kworker has no outer lookup, so run the request there.
++ */
++struct nvgpu_fw_request {
++	struct work_struct work;
++	struct completion done;
++	struct device *dev;
++	const char *name;
++	const struct firmware *fw;
++	bool direct;
++	int err;
++};
++
++static void nvgpu_fw_request_fn(struct work_struct *work)
++{
++	struct nvgpu_fw_request *r =
++		container_of(work, struct nvgpu_fw_request, work);
++
++	if (r->direct)
++		r->err = request_firmware_direct(&r->fw, r->name, r->dev);
++	else
++		r->err = request_firmware(&r->fw, r->name, r->dev);
++	complete(&r->done);
++}
++
++static int nvgpu_fw_request_clean(struct device *dev, const char *name,
++				  bool direct, const struct firmware **fw)
++{
++	struct nvgpu_fw_request req = {
++		.dev = dev,
++		.name = name,
++		.direct = direct,
++	};
++
++	INIT_WORK_ONSTACK(&req.work, nvgpu_fw_request_fn);
++	init_completion(&req.done);
++	queue_work(system_unbound_wq, &req.work);
++	wait_for_completion(&req.done);
++	destroy_work_on_stack(&req.work);
++	*fw = req.fw;
++	return req.err;
++}
++
+ static const struct firmware *do_request_firmware(struct device *dev,
+ 		const char *prefix, const char *fw_name, u32 flags)
+ {
+@@ -45,10 +96,9 @@
+ 		fw_name = fw_path;
+ 	}
+ 
+-	if (flags & NVGPU_REQUEST_FIRMWARE_NO_WARN)
+-		err = request_firmware_direct(&fw, fw_name, dev);
+-	else
+-		err = request_firmware(&fw, fw_name, dev);
++	err = nvgpu_fw_request_clean(dev, fw_name,
++				     !!(flags & NVGPU_REQUEST_FIRMWARE_NO_WARN),
++				     &fw);
+ 
+ 	nvgpu_kfree(get_gk20a(dev), fw_path);
+ 	if (err)

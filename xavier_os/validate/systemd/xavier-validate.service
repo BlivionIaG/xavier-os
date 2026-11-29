@@ -1,0 +1,25 @@
+# xavier-validate.service - run the base-system validation once per boot and keep the JSON (report 19 section 6).
+# NOT installed and NOT enabled by default. To install (Ansible later, or by hand on a board you own):
+#   install -d /usr/local/lib/xavier-validate && cp -a xavier_os/validate/{xavier-validate,lib.sh,catalogue.tsv,checks.d,baselines,allowlists,data} /usr/local/lib/xavier-validate/
+#   install -m 0644 xavier_os/validate/systemd/xavier-validate.{service,timer} /etc/systemd/system/ && systemctl daemon-reload
+#   systemctl enable --now xavier-validate.timer          # undo: systemctl disable --now xavier-validate.timer
+# The result is /var/log/xavier-validate/<boot-id>.json (+ .txt). Exit code 1 (a check FAILed) is a valid outcome of a successful run, so it does
+# not turn the unit failed (SVC-01 would then flag the validator itself); exit code 2 (a check crashed / bad usage) does.
+# Owner: BaseValidation.
+
+[Unit]
+Description=Xavier base-system validation (read-only checks, JSON report per boot)
+Documentation=file:///usr/local/lib/xavier-validate/README.md
+After=multi-user.target network-online.target
+Wants=network-online.target
+ConditionPathExists=/usr/local/lib/xavier-validate/xavier-validate
+
+[Service]
+Type=oneshot
+LogsDirectory=xavier-validate
+Nice=19
+IOSchedulingClass=idle
+# --no-gpu: the periodic run must not compile or launch CUDA work; GPU checks stay manual (run_on_board.sh)
+ExecStart=/bin/bash -c 'exec /usr/local/lib/xavier-validate/xavier-validate --profile auto --no-gpu --json "/var/log/xavier-validate/$(cat /proc/sys/kernel/random/boot_id).json" > "/var/log/xavier-validate/$(cat /proc/sys/kernel/random/boot_id).txt" 2>&1'
+SuccessExitStatus=1
+TimeoutStartSec=300

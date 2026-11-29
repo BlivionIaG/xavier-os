@@ -1,0 +1,36 @@
+---
+# xavier_base - what scripts/build_rootfs.sh bakes into the image (identity, locale, user, sudo, zram, services), kept true on the live system.
+# Everything is idempotent and honours --check. Passwords and ssh daemon policy are NOT managed unless asked (see xavier_sshd_*).
+
+xavier_hostname: xavier
+xavier_timezone: UTC
+xavier_locale: en_US.UTF-8
+# no built-in account: set xavier_user (-e, group_vars) or XOS_USER (see ../../group_vars/all.yml)
+xavier_user: "{{ undef(hint='set xavier_user or XOS_USER (login account on the board)') }}"
+xavier_uid: 1000
+xavier_user_shell: /bin/bash
+xavier_user_groups: [wheel, video, render, debug, gpio]
+xavier_extra_groups: [debug, crypto, trusty, gpio]       # created if missing (the L4T userland expects them)
+
+# public key lines for the user's authorized_keys; empty list = authorized_keys is left alone (supply with -e @local.yml, never commit)
+xavier_authorized_keys: []
+xavier_sudo_nopasswd: true                                # same as the image: /etc/sudoers.d/10-<user>
+xavier_zram_size: ram / 2
+
+# sshd policy. `unmanaged` (default) = this role does not touch sshd; the effective PasswordAuthentication is reported as a WARN only
+# (the owner declined hardening on 2026-11-12: password login stays). `yes`/`no` write /etc/ssh/sshd_config.d/10-xavier.conf.
+xavier_sshd_password_auth: unmanaged
+
+xavier_services_enabled:
+  - systemd-networkd.service
+  - systemd-resolved.service
+  - sshd.service
+  - systemd-timesyncd.service
+  - serial-getty@ttyTCU0.service
+  - xavier-cve-watch.timer
+  - xavier-podman-cdi.service
+
+# packages the image installs through BASE_EXTRA/the base group; checked with `pacman -Q` (never installed here: the rootfs build owns the set)
+xavier_base_required_packages: [sudo, openssh, nvme-cli, zram-generator, iproute2, python, git]
+
+xavier_in_container: false

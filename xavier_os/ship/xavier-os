@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# xavier-os - one entry point to install the Arch Linux ARM + Omarchy system on YOUR Jetson AGX Xavier from this source tree.
+#
+# Purpose: check the machines (doctor), fetch the pinned third-party inputs from their vendors (fetch), build packages/rootfs/kernel locally (build), print or run the
+#   flash/image steps (flash-plan, image), install the on-board software over ssh (install-onboard), validate the board (validate), make a clean source export
+#   (export) and show where you are (status). Nothing personal is hard-coded: your values come from ~/.config/xavier-os/config ('xavier-os init') or the environment.
+# Why: the repository's Makefile and scripts are the pipeline of one builder and one board (docs/ship/DEVELOPER.md section 1 lists every assumption); this wrapper is
+#   the part a second person runs. It wraps the existing pipeline, it does not replace it, and it never uploads anything.
+# Usage: xavier-os [-n|--dry-run] [-y|--yes] [--config FILE] COMMAND [ARGS]      xavier-os COMMAND --help
+#   Commands: init doctor fetch build flash-plan image install-onboard validate export status help version
+#   Mutating commands (flash-plan, image, install-onboard, validate tier 2) print their plan and run nothing unless --yes is given; --dry-run always runs nothing.
+# Exit codes: 0 ok | 1 failed | 2 usage | 3 refused (consent/precondition/unsupported host) | 4 blocked on a pending decision.
+# Everything not exercised on real hardware by the authors is marked [UNTESTED] in the output and in the docs. Owner: ShipInstaller.
+set -euo pipefail
+
+if ((BASH_VERSINFO[0] < 4)); then
+  echo "xavier-os: bash >= 4 is required (this is $BASH_VERSION). macOS: brew install bash." >&2
+  exit 2
+fi
+
+# resolve this file through symlinks (a user may link it into ~/bin)
+src=${BASH_SOURCE[0]}
+while [[ -L $src ]]; do
+  dir=$(cd "$(dirname "$src")" && pwd)
+  src=$(readlink "$src")
+  [[ $src == /* ]] || src=$dir/$src
+done
+XOS_SHIP=$(cd "$(dirname "$src")" && pwd)
+XOS_SELF=$XOS_SHIP/$(basename "$src")
+export XOS_SHIP XOS_SELF
+
+# shellcheck source=lib/common.sh
+source "$XOS_SHIP/lib/common.sh"
+for f in doctor fetch build image onboard validate export status init; do
+  # shellcheck source=/dev/null
+  source "$XOS_SHIP/lib/$f.sh"
+done
+
+help_main() {
+  cat <<EOF
+xavier-os $XOS_VERSION: install Arch Linux ARM + Omarchy on your Jetson AGX Xavier (32 GB devkit; other SKUs are untested [INFERENCE]).
+
+Usage: $XOS_PROG [-n|--dry-run] [-y|--yes] [--config FILE] COMMAND [ARGS]
+
+  init            write ~/.config/xavier-os/config (your board address, user name, ssh key, USB device, work dir)
+  doctor          check this machine and (read-only, over ssh) the board: OS, tools, disk, docker, qemu, L4T release, root device, serial, boot slot, power mode
+  fetch           download the pinned NVIDIA / Arch Linux ARM / upstream inputs from their vendors, sha256-verified; records your NVIDIA licence acknowledgement
+  build           packages, rootfs and (build --target kernel --kernel build) your own signed kernel, by wrapping the Makefile
+  flash-plan      the exact commands to flash a bare board with NVIDIA's BSP (prints; --yes runs the host side)
+  image           the Arch USB key + NVMe migration plan (prints; --yes runs the host side only)
+  install-onboard Omarchy desktop, firewall (ufw, ssh first) and the GPU service units on the board, over ssh (prints; --yes runs)
+  validate        run the board validation suite (tier 1 read-only; tier 2 and cuda need --yes)
+  export          clean, scrubbed, deterministic export of the committed source tree: export --out DIR (never uploads)
+  status          what is done and what is next
+  help [CMD]      this text, or the help of one command
+  version         print the version
+
+Global flags: -n/--dry-run (print, run nothing)  -y/--yes (execute the mutating commands)  --config FILE.
+Config precedence: environment > $XOS_CONFIG_FILE > defaults. Exit codes: 0 ok, 1 failed, 2 usage, 3 refused, 4 blocked on a decision.
+Start here: $XOS_PROG init && \$EDITOR $XOS_CONFIG_FILE && $XOS_PROG doctor. Docs: docs/ship/INSTALL.md (flow), docs/ship/DEVELOPER.md (how this tool works).
+EOF
+}
+
+# ---- global flags (accepted anywhere before or after the command) ------------------------------------------------------------------------
+args=()
+while (($#)); do
+  case $1 in
+    -n | --dry-run) DRY=1 ;;
+    -y | --yes) YES=1 ;;
+    --config) XOS_CONFIG_FILE=${2:?--config needs a file}; shift ;;
+    *) args+=("$1") ;;
+  esac
+  shift
+done
+set -- "${args[@]+"${args[@]}"}"
+export DRY YES
+
+if (($# == 0)); then help_main; exit 2; fi
+cmd=$1
+shift
+
+xos_config_load
+
+case $cmd in
+  -h | --help | help)
+    if (($# > 0)); then
+      sub=$1
+      declare -F "help_${sub//-/_}" >/dev/null 2>&1 || xos_usage_err "no help for '$sub'"
+      "help_${sub//-/_}"
+    else help_main; fi
+    ;;
+  version | --version | -V) echo "xavier-os $XOS_VERSION" ;;
+  init | doctor | fetch | build | image | validate | export | status | flash-plan | install-onboard)
+    "cmd_${cmd//-/_}" "$@"
+    ;;
+  *) xos_usage_err "unknown command '$cmd'" ;;
+esac

@@ -1,0 +1,18 @@
+# After a kernel or an initramfs-building hook changed something, copy the
+# newest kernel, its initramfs and the device tree to where L4TLauncher boots
+# from and refresh the extlinux entries. Runs after mkinitcpio's own hook
+# (90-mkinitcpio-install.hook). Writes boot entries only; see the README.
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Path
+Target = usr/lib/modules/*/vmlinuz
+Target = usr/lib/initcpio/*
+Target = usr/share/dtbs/*
+Target = usr/lib/modules/*/dtb/*
+
+[Action]
+Description = Updating the Jetson boot entries (extlinux)...
+When = PostTransaction
+Exec = /usr/bin/omarchy-jetson-boot update --hook

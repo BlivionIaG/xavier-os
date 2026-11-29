@@ -1,0 +1,15 @@
+# {{ ansible_managed }}
+# Opt-in: run `use-cuda-{{ xavier_cuda_version }}` to enable CUDA {{ xavier_cuda_version }} (+compat) in this shell.
+# `unuse-cuda-{{ xavier_cuda_version }}` reverts. Nothing is changed at login.
+use-cuda-{{ xavier_cuda_version }}() {
+  export _CUDA_PATH_BEFORE="$PATH" _CUDA_LD_BEFORE="${LD_LIBRARY_PATH:-}"
+  export CUDA_HOME=/usr/local/cuda-{{ xavier_cuda_version }}
+  export PATH="$CUDA_HOME/bin:$PATH"
+  export LD_LIBRARY_PATH="$CUDA_HOME/compat:$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+}
+unuse-cuda-{{ xavier_cuda_version }}() {
+  [ -n "${_CUDA_PATH_BEFORE+x}" ] || return 0
+  export PATH="$_CUDA_PATH_BEFORE"
+  if [ -n "$_CUDA_LD_BEFORE" ]; then export LD_LIBRARY_PATH="$_CUDA_LD_BEFORE"; else unset LD_LIBRARY_PATH; fi
+  unset CUDA_HOME _CUDA_PATH_BEFORE _CUDA_LD_BEFORE
+}

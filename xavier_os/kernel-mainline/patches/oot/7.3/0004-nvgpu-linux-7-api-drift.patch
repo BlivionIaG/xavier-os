@@ -1,0 +1,141 @@
+Subject: [PATCH] nvgpu: adapt to Linux 7.x (strncpy, zap_vma_ptes, of_gpio.h, clk_ops.round_rate)
+
+* strncpy() was removed from <linux/string.h>: compat header (force-included) maps it to strscpy_pad() (always NUL-terminates).
+* of_gpio.h was removed: compat of_get_named_gpio() on top of fwnode_gpiod_get_index() + desc_to_gpio() (CONFIG_GPIOLIB_LEGACY);
+  only used for the thermal-alert GPIO and the PCI dGPU power path, neither is used on Xavier.
+* zap_vma_ptes() became zap_vma_range().
+* clk_ops.round_rate was removed: gm20b gpcclk uses .determine_rate.
+
+--- a/nvgpu/drivers/gpu/nvgpu/Makefile
++++ b/nvgpu/drivers/gpu/nvgpu/Makefile
+@@ -14,6 +14,7 @@
+ ccflags-y += -I$(srctree.nvgpu)/drivers/gpu/nvgpu
+ ccflags-y += -I$(srctree.nvgpu)/include
+ ccflags-y += -I$(srctree.nvgpu)/include/uapi
++ccflags-y += -include $(srctree.nvgpu)/drivers/gpu/nvgpu/include/nvgpu/compat_linux7.h
+ 
+ ccflags-y += -I$(srctree)/drivers/devfreq
+ 
+--- a/nvgpu/drivers/gpu/nvgpu/os/linux/module.c
++++ b/nvgpu/drivers/gpu/nvgpu/os/linux/module.c
+@@ -26,7 +26,7 @@
+ #include <linux/platform/tegra/common.h>
+ #endif
+ #include <linux/pci.h>
+-#include <linux/of_gpio.h>
++#include <linux/gpio.h>
+ 
+ #include <uapi/linux/nvgpu.h>
+ #ifdef CONFIG_NVGPU_TEGRA_FUSE
+--- a/nvgpu/drivers/gpu/nvgpu/os/linux/pci_power.c
++++ b/nvgpu/drivers/gpu/nvgpu/os/linux/pci_power.c
+@@ -5,7 +5,7 @@
+ #include <linux/list.h>
+ #include <linux/pci.h>
+ #include <linux/platform_device.h>
+-#include <linux/of_gpio.h>
++#include <linux/gpio.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/ktime.h>
+ #include <linux/debugfs.h>
+--- a/nvgpu/drivers/gpu/nvgpu/os/linux/ioctl_ctrl.c
++++ b/nvgpu/drivers/gpu/nvgpu/os/linux/ioctl_ctrl.c
+@@ -2919,11 +2919,12 @@
+ 
+ 	if (poweroff) {
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 18, 0)
+-		zap_vma_ptes(vma, vma->vm_start, vma->vm_end - vma->vm_start);
++		zap_vma_range(vma, vma->vm_start, vma->vm_end - vma->vm_start);
+ 		err = 0;
+ #else
+-		err = zap_vma_ptes(vma, vma->vm_start,
++		zap_vma_range(vma, vma->vm_start,
+ 				   vma->vm_end - vma->vm_start);
++		err = 0;
+ #endif
+ 		if (err == 0) {
+ 			priv->usermode_vma.vma_mapped = false;
+--- a/nvgpu/drivers/gpu/nvgpu/os/linux/dmabuf_nvs.c
++++ b/nvgpu/drivers/gpu/nvgpu/os/linux/dmabuf_nvs.c
+@@ -49,10 +49,11 @@
+ 	#endif
+ 
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 18, 0)
+-		zap_vma_ptes(vma, vma->vm_start, vma->vm_end - vma->vm_start);
++		zap_vma_range(vma, vma->vm_start, vma->vm_end - vma->vm_start);
+ #else
+-		err = zap_vma_ptes(vma, vma->vm_start,
++		zap_vma_range(vma, vma->vm_start,
+ 				   vma->vm_end - vma->vm_start);
++		err = 0;
+ #endif
+ 
+ 	#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 8, 0)
+--- a/nvgpu/drivers/gpu/nvgpu/os/linux/platform_gk20a_tegra.c
++++ b/nvgpu/drivers/gpu/nvgpu/os/linux/platform_gk20a_tegra.c
+@@ -797,11 +797,15 @@
+ 	return gm20b_gpcclk_set_rate(clk, rate, parent_rate);
+ }
+ 
+-static long gm20b_round_rate_ops(struct clk_hw *hw, unsigned long rate,
+-			     unsigned long *parent_rate)
++static int gm20b_determine_rate_ops(struct clk_hw *hw, struct clk_rate_request *req)
+ {
+ 	struct clk_gk20a *clk = clk_gk20a_from_hw(hw);
+-	return gm20b_round_rate(clk, rate, parent_rate);
++	long rate = gm20b_round_rate(clk, req->rate, &req->best_parent_rate);
++
++	if (rate < 0)
++		return (int)rate;
++	req->rate = rate;
++	return 0;
+ }
+ 
+ static const struct clk_ops gm20b_clk_ops = {
+@@ -810,7 +814,7 @@
+ 	.is_prepared = gm20b_clk_is_prepared_ops,
+ 	.recalc_rate = gm20b_recalc_rate_ops,
+ 	.set_rate = gm20b_gpcclk_set_rate_ops,
+-	.round_rate = gm20b_round_rate_ops,
++	.determine_rate = gm20b_determine_rate_ops,
+ };
+ 
+ static int gm20b_register_gpcclk(struct gk20a *g)
+--- /dev/null
++++ b/nvgpu/drivers/gpu/nvgpu/include/nvgpu/compat_linux7.h
+@@ -0,0 +1,35 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Linux 7.x compatibility for nvgpu, force-included from the Makefile (ccflags-y).
++ * Added by the xavier_os mainline recipe (patches/oot/7.3/0004-nvgpu-linux-7-api-drift.patch).
++ */
++#ifndef NVGPU_COMPAT_LINUX7_H
++#define NVGPU_COMPAT_LINUX7_H
++
++#include <linux/err.h>
++#include <linux/gpio.h>
++#include <linux/gpio/consumer.h>
++#include <linux/of.h>
++#include <linux/string.h>
++
++/* strncpy() is gone since Linux 7.0; strscpy_pad() keeps the zero padding and always terminates. */
++#define strncpy(d, s, n) strscpy_pad((d), (s), (n))
++
++/* <linux/of_gpio.h> is gone: of_get_named_gpio(np, "<con>-gpios", idx) via the descriptor API. Returns the legacy GPIO number. */
++static inline int of_get_named_gpio(const struct device_node *np, const char *propname, int index)
++{
++	char con_id[64];
++	size_t len = strlen(propname);
++	struct gpio_desc *desc;
++
++	if (len <= 6 || len - 6 >= sizeof(con_id) || strcmp(propname + len - 6, "-gpios") != 0)
++		return -EINVAL;
++	memcpy(con_id, propname, len - 6);
++	con_id[len - 6] = '\0';
++	desc = fwnode_gpiod_get_index(of_fwnode_handle((struct device_node *)np), con_id, index, GPIOD_ASIS, "nvgpu");
++	if (IS_ERR(desc))
++		return PTR_ERR(desc);
++	return desc_to_gpio(desc);
++}
++
++#endif /* NVGPU_COMPAT_LINUX7_H */

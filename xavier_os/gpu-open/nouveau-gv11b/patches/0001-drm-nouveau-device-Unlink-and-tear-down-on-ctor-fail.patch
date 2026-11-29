@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xavier_os gpu-open <gpu-open@xavier.invalid>
+Date: Wed, 11 Nov 2026 22:28:43 +0100
+Subject: [PATCH 1/3] drm/nouveau/device: Unlink and tear down on ctor failure
+
+nvkm_device_ctor() publishes the device on nv_devices very early. When it
+fails afterwards (unknown chipset, subdev constructor error, IRQ install
+failure) it returns with the device still on the list, while the callers
+(nvkm_device_tegra_new(), nvkm_device_pci_new()) free the structure that
+embeds it. The next nvkm_device_find_locked() then walks freed memory, and
+the subdevs and interrupt registrations built so far leak.
+
+This was harmless while a failed constructor meant "the machine has no
+supported GPU" and the module was never loaded again. It is not harmless
+once binding can legitimately fail with -ENODEV and be retried (for
+example for a chipset that is identified but gated off, see the following
+patches), so undo the registration on the error path exactly like
+nvkm_device_del() does: nvkm_intr_dtor() (only if nvkm_intr_ctor() ran),
+delete the subdevs in reverse order, then list_del().
+
+Verification: arm64 cross build of nouveau.ko against Linux 6.18.63
+(xavier_os/gpu-open/nouveau-gv11b/STATUS.md). Not exercised at runtime.
+Status: unsubmitted. No Signed-off-by is carried here; the author who
+submits this upstream adds their own DCO sign-off.
+---
+ .../gpu/drm/nouveau/nvkm/engine/device/base.c   | 17 ++++++++++++++++-
+ 1 file changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/device/base.c b/drivers/gpu/drm/nouveau/nvkm/engine/device/base.c
+index 305b16d..5b7dfbe 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/device/base.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/device/base.c
+@@ -3144,10 +3144,11 @@ nvkm_device_ctor(const struct nvkm_device_func *func,
+ 		 const char *name, const char *cfg, const char *dbg,
+ 		 struct nvkm_device *device)
+ {
+-	struct nvkm_subdev *subdev;
++	struct nvkm_subdev *subdev, *subtmp;
+ 	u64 mmio_base, mmio_size;
+ 	u32 boot0, boot1, strap;
+ 	int ret = -EEXIST, j;
++	bool listed = false, intr = false;
+ 	unsigned chipset;
+ 
+ 	mutex_lock(&nv_devices_mutex);
+@@ -3163,6 +3164,7 @@ nvkm_device_ctor(const struct nvkm_device_func *func,
+ 	device->dbgopt = dbg;
+ 	device->name = name;
+ 	list_add_tail(&device->head, &nv_devices);
++	listed = true;
+ 	device->debug = nvkm_dbgopt(device->dbgopt, "device");
+ 	INIT_LIST_HEAD(&device->subdev);
+ 
+@@ -3409,6 +3411,7 @@ nvkm_device_ctor(const struct nvkm_device_func *func,
+ 
+ 	mutex_init(&device->mutex);
+ 	nvkm_intr_ctor(device);
++	intr = true;
+ 
+ #define NVKM_LAYOUT_ONCE(type,data,ptr)                                                      \
+ 	if (device->chip->ptr.inst) {                                                        \
+@@ -3452,6 +3455,18 @@ nvkm_device_ctor(const struct nvkm_device_func *func,
+ 
+ 	ret = nvkm_intr_install(device);
+ done:
++	if (ret && listed) {
++		/*
++		 * The caller frees the device when we fail, so it must not stay
++		 * reachable from nv_devices, and the subdevs constructed so far
++		 * (and their interrupt registrations) are ours to release.
++		 */
++		if (intr)
++			nvkm_intr_dtor(device);
++		list_for_each_entry_safe_reverse(subdev, subtmp, &device->subdev, head)
++			nvkm_subdev_del(&subdev);
++		list_del(&device->head);
++	}
+ 	if (ret && device->pri) {
+ 		iounmap(device->pri);
+ 		device->pri = NULL;

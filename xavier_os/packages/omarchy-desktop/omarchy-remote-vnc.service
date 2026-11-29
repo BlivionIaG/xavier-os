@@ -1,0 +1,17 @@
+[Unit]
+Description=Omarchy remote desktop over VNC (wayvnc)
+# Needs the compositor's environment, which UWSM imports before the session
+# target; and the toggle that `omarchy-remote-vnc enable` sets.
+After=graphical-session.target
+PartOf=graphical-session.target
+ConditionEnvironment=WAYLAND_DISPLAY
+ConditionPathExists=%h/.local/state/omarchy/toggles/remote-vnc
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/omarchy-remote-vnc run
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

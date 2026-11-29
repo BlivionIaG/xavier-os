@@ -1,0 +1,8 @@
+# /etc/sddm.conf.d/autologin.conf: log the owner straight into the Omarchy
+# session, which is what Omarchy's installer writes when the disk is
+# encrypted. A Jetson with no monitor has nobody to type a password at the
+# greeter, and the remote desktop (omarchy-remote-vnc, gliff) needs the session
+# to exist. Replace USER, and install the file on the image, not in the package.
+[Autologin]
+User=USER
+Session=omarchy

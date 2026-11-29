@@ -1,0 +1,2 @@
+# World regulatory domain for cfg80211 set-wireless-regdom (report 52, B19/K07)
+WIRELESS_REGDOM="00"

@@ -1,0 +1,400 @@
+--- a/onnxruntime/core/providers/cuda/math/qlinear_matmul.h
++++ b/onnxruntime/core/providers/cuda/math/qlinear_matmul.h
+@@ -0,0 +1,26 @@
++// Copyright (c) Microsoft Corporation. All rights reserved.
++// Licensed under the MIT License.
++
++#pragma once
++
++#include "core/providers/cuda/cuda_kernel.h"
++
++namespace onnxruntime {
++namespace cuda {
++
++// QLinearMatMul (opset 10-20). Registered per T1 like the CPU EP; the b (T2) and y (T3) element types are dispatched
++// at run time, so all eight int8/uint8 combinations go through the templated ComputeImpl.
++template <typename T1>
++class QLinearMatMul final : public CudaKernel {
++ public:
++  QLinearMatMul(const OpKernelInfo& info) : CudaKernel(info) {}
++
++  Status ComputeInternal(OpKernelContext* context) const override;
++
++ private:
++  template <typename T2, typename T3>
++  Status ComputeImpl(OpKernelContext* context) const;
++};
++
++}  // namespace cuda
++}  // namespace onnxruntime
+--- a/onnxruntime/core/providers/cuda/math/qlinear_matmul.cc
++++ b/onnxruntime/core/providers/cuda/math/qlinear_matmul.cc
+@@ -0,0 +1,203 @@
++// Copyright (c) Microsoft Corporation. All rights reserved.
++// Licensed under the MIT License.
++
++#include "core/providers/cuda/math/qlinear_matmul.h"
++
++#include <type_traits>
++
++#include "core/providers/common.h"
++#include "core/providers/cpu/math/matmul_helper.h"
++#include "core/providers/cuda/math/matmul_integer.cuh"
++#include "core/providers/cuda/math/qlinear_matmul_impl.h"
++#include "core/providers/cuda/shared_inc/integer_gemm.h"
++
++namespace onnxruntime {
++namespace cuda {
++
++#define REGISTER_QLINEAR_MATMUL(T1)                                                                           \
++  ONNX_OPERATOR_VERSIONED_TYPED_KERNEL_EX(                                                                    \
++      QLinearMatMul,                                                                                          \
++      kOnnxDomain,                                                                                            \
++      10,                                                                                                     \
++      20,                                                                                                     \
++      T1,                                                                                                     \
++      kCudaExecutionProvider,                                                                                 \
++      (*KernelDefBuilder::Create())                                                                           \
++          .TypeConstraint("T1", DataTypeImpl::GetTensorType<T1>())                                            \
++          .TypeConstraint("T2", std::vector<MLDataType>{DataTypeImpl::GetTensorType<uint8_t>(),               \
++                                                        DataTypeImpl::GetTensorType<int8_t>()})               \
++          .TypeConstraint("T3", std::vector<MLDataType>{DataTypeImpl::GetTensorType<uint8_t>(),               \
++                                                        DataTypeImpl::GetTensorType<int8_t>()}),              \
++      QLinearMatMul<T1>);
++
++REGISTER_QLINEAR_MATMUL(uint8_t)
++REGISTER_QLINEAR_MATMUL(int8_t)
++
++namespace {
++
++enum InputTensors : int {
++  IN_A = 0,
++  IN_A_SCALE = 1,
++  IN_A_ZERO_POINT = 2,
++  IN_B = 3,
++  IN_B_SCALE = 4,
++  IN_B_ZERO_POINT = 5,
++  IN_Y_SCALE = 6,
++  IN_Y_ZERO_POINT = 7
++};
++
++// a and y parameters: per tensor (scalar or 1 element) or per row (1-D with one element per row of a single matrix of a,
++// shared by every matrix of a batched a). Returns the element stride, 0 or 1.
++Status RowParamStride(const Tensor& param, int64_t rows, const char* name, int32_t& stride) {
++  const TensorShape& shape = param.Shape();
++  if (IsScalarOr1ElementVector(&param)) {
++    stride = 0;
++    return Status::OK();
++  }
++  ORT_RETURN_IF_NOT(shape.NumDimensions() == 1 && shape[0] == rows,
++                    "QLinearMatMul : ", name, " must be a scalar, a 1-D tensor of size 1, or a 1-D tensor with one "
++                    "element per row of a (", rows, "); got shape ", shape.ToString());
++  stride = 1;
++  return Status::OK();
++}
++
++// b parameters: per tensor, per column (1-D with N elements, shared by every matrix of a batched b), or one row of N
++// per matrix of a batched b (b's shape with the second-to-last dimension 1; the per-matrix offsets come from
++// MatMulComputeHelper). Returns the element stride, 0 or 1.
++Status ColParamStride(const Tensor& param, const TensorShape& b_shape, int64_t N, const char* name, int32_t& stride) {
++  const TensorShape& shape = param.Shape();
++  const size_t rank = shape.NumDimensions();
++  if (IsScalarOr1ElementVector(&param)) {
++    stride = 0;
++    return Status::OK();
++  }
++  bool valid = rank == 1 && shape[0] == N;
++  if (!valid && rank > 1 && rank == b_shape.NumDimensions() && shape[rank - 2] == 1) {
++    valid = true;
++    for (size_t i = 0; i < rank; ++i) {
++      if (i != rank - 2 && shape[i] != b_shape[i]) {
++        valid = false;
++      }
++    }
++  }
++  ORT_RETURN_IF_NOT(valid, "QLinearMatMul : ", name, " must be a scalar, a 1-D tensor of size 1 or N (", N,
++                    "), or b's shape with the second-to-last dimension 1; got shape ", shape.ToString(),
++                    " for b of shape ", b_shape.ToString());
++  stride = 1;
++  return Status::OK();
++}
++
++// uint8 operands are shifted into an int8 scratch copy (u - 128) so the int8 GEMM and the row/column sums apply.
++template <typename T>
++Status Int8DomainData(const CudaKernel& kernel, OpKernelContext* ctx, const Tensor& tensor,
++                      IAllocatorUniquePtr<int8_t>& shifted, const int8_t*& data) {
++  if constexpr (std::is_same_v<T, uint8_t>) {
++    const size_t size = static_cast<size_t>(tensor.Shape().Size());
++    shifted = kernel.GetScratchBuffer<int8_t>(size, ctx->GetComputeStream());
++    data = shifted.get();
++    return ShiftUint8ToInt8(kernel.Stream(ctx), tensor.Data<uint8_t>(), shifted.get(), size);
++  } else {
++    data = tensor.Data<int8_t>();
++    return Status::OK();
++  }
++}
++
++}  // namespace
++
++template <typename T1>
++Status QLinearMatMul<T1>::ComputeInternal(OpKernelContext* ctx) const {
++  const bool b_is_signed = ctx->Input<Tensor>(IN_B)->IsDataType<int8_t>();
++  const bool y_is_signed = ctx->Input<Tensor>(IN_Y_ZERO_POINT)->IsDataType<int8_t>();
++  if (b_is_signed) {
++    return y_is_signed ? ComputeImpl<int8_t, int8_t>(ctx) : ComputeImpl<int8_t, uint8_t>(ctx);
++  }
++  return y_is_signed ? ComputeImpl<uint8_t, int8_t>(ctx) : ComputeImpl<uint8_t, uint8_t>(ctx);
++}
++
++template <typename T1>
++template <typename T2, typename T3>
++Status QLinearMatMul<T1>::ComputeImpl(OpKernelContext* ctx) const {
++  const Tensor* a = ctx->Input<Tensor>(IN_A);
++  const Tensor* a_scale = ctx->Input<Tensor>(IN_A_SCALE);
++  const Tensor* a_zero_point = ctx->Input<Tensor>(IN_A_ZERO_POINT);
++  const Tensor* b = ctx->Input<Tensor>(IN_B);
++  const Tensor* b_scale = ctx->Input<Tensor>(IN_B_SCALE);
++  const Tensor* b_zero_point = ctx->Input<Tensor>(IN_B_ZERO_POINT);
++  const Tensor* y_scale = ctx->Input<Tensor>(IN_Y_SCALE);
++  const Tensor* y_zero_point = ctx->Input<Tensor>(IN_Y_ZERO_POINT);
++
++  MatMulComputeHelper helper;
++  ORT_RETURN_IF_ERROR(helper.Compute(a->Shape(), b->Shape(), &b_scale->Shape(), &b_zero_point->Shape()));
++  const int64_t M = helper.M();
++  const int64_t N = helper.N();
++  const int64_t K = helper.K();
++  // Rows of one matrix of a; a batched a times a 2-D b runs as a single GEMM with M = batch * rows.
++  const size_t a_rank = a->Shape().NumDimensions();
++  const int64_t a_rows = a_rank >= 2 ? a->Shape()[a_rank - 2] : 1;
++
++  QLinearMatMulRequantizeArgs<T1, T2, T3> args{};
++  ORT_RETURN_IF_ERROR(RowParamStride(*a_scale, a_rows, "a_scale", args.a_scale_stride));
++  ORT_RETURN_IF_ERROR(RowParamStride(*a_zero_point, a_rows, "a_zero_point", args.a_zero_point_stride));
++  ORT_RETURN_IF_ERROR(ColParamStride(*b_scale, b->Shape(), N, "b_scale", args.b_scale_stride));
++  ORT_RETURN_IF_ERROR(ColParamStride(*b_zero_point, b->Shape(), N, "b_zero_point", args.b_zero_point_stride));
++  ORT_RETURN_IF_ERROR(RowParamStride(*y_scale, a_rows, "y_scale", args.y_scale_stride));
++  ORT_RETURN_IF_ERROR(RowParamStride(*y_zero_point, a_rows, "y_zero_point", args.y_zero_point_stride));
++
++  Tensor* y = ctx->Output(0, helper.OutputShape());
++  if (y->Shape().Size() == 0) {
++    return Status::OK();
++  }
++
++  IAllocatorUniquePtr<int8_t> a_shifted;
++  const int8_t* a_ptr = nullptr;
++  ORT_RETURN_IF_ERROR(Int8DomainData<T1>(*this, ctx, *a, a_shifted, a_ptr));
++  IAllocatorUniquePtr<int8_t> b_shifted;
++  const int8_t* b_ptr = nullptr;
++  ORT_RETURN_IF_ERROR(Int8DomainData<T2>(*this, ctx, *b, b_shifted, b_ptr));
++
++  // Zero points are applied in the requantize kernel from the plain product and the row/column sums of the int8-domain
++  // operands, which handles per-row a and per-column b zero points alike.
++  const size_t num_gemms = helper.OutputOffsets().size();
++  auto a_row_sum = GetScratchBuffer<int32_t>(num_gemms * static_cast<size_t>(M), ctx->GetComputeStream());
++  auto b_col_sum = GetScratchBuffer<int32_t>(num_gemms * static_cast<size_t>(N), ctx->GetComputeStream());
++  auto gemm = GetScratchBuffer<int32_t>(num_gemms * static_cast<size_t>(M * N), ctx->GetComputeStream());
++  ORT_RETURN_IF_ERROR(ReduceRowSumOnMatrixA(Stream(ctx), a_ptr, a_row_sum.get(), 1, helper));
++  ORT_RETURN_IF_ERROR(ReduceColSumOnMatrixB(Stream(ctx), b_ptr, b_col_sum.get(), 1, helper));
++
++  args.a_scale = a_scale->Data<float>();
++  args.a_zero_point = a_zero_point->Data<T1>();
++  args.y_scale = y_scale->Data<float>();
++  args.y_zero_point = y_zero_point->Data<T3>();
++  args.a_rows = static_cast<int32_t>(a_rows);
++  args.M = static_cast<int32_t>(M);
++  args.N = static_cast<int32_t>(N);
++  args.K = static_cast<int32_t>(K);
++
++  const float* b_scale_data = b_scale->Data<float>();
++  const T2* b_zero_point_data = b_zero_point->Data<T2>();
++  T3* y_data = y->MutableData<T3>();
++  for (size_t batch = 0; batch < num_gemms; batch++) {
++    int32_t* gemm_batch = gemm.get() + batch * static_cast<size_t>(M * N);
++    if (K == 0) {
++      CUDA_RETURN_IF_ERROR(cudaMemsetAsync(gemm_batch, 0, static_cast<size_t>(M * N) * sizeof(int32_t), Stream(ctx)));
++    } else {
++      ORT_RETURN_IF_ERROR(GemmInt8(args.M, args.N, args.K, 1, 0,
++                                   a_ptr + helper.LeftOffsets()[batch], args.K,
++                                   b_ptr + helper.RightOffsets()[batch], args.N,
++                                   gemm_batch, args.N,
++                                   this, ctx->GetComputeStream()));
++    }
++    args.gemm = gemm_batch;
++    args.a_row_sum = a_row_sum.get() + batch * static_cast<size_t>(M);
++    args.b_col_sum = b_col_sum.get() + batch * static_cast<size_t>(N);
++    args.b_scale = b_scale_data + helper.RightScaleOffsets()[batch];
++    args.b_zero_point = b_zero_point_data + helper.RightZeroPointOffsets()[batch];
++    args.y = y_data + helper.OutputOffsets()[batch];
++    ORT_RETURN_IF_ERROR(QLinearMatMulRequantize(Stream(ctx), args));
++  }
++
++  return Status::OK();
++}
++
++}  // namespace cuda
++}  // namespace onnxruntime
+--- a/onnxruntime/core/providers/cuda/math/qlinear_matmul_impl.h
++++ b/onnxruntime/core/providers/cuda/math/qlinear_matmul_impl.h
+@@ -0,0 +1,49 @@
++// Copyright (c) Microsoft Corporation. All rights reserved.
++// Licensed under the MIT License.
++
++#pragma once
++
++#include <cstdint>
++
++#include "core/providers/cuda/cuda_common.h"
++#include "core/providers/cuda/shared_inc/cuda_utils.h"
++
++namespace onnxruntime {
++namespace cuda {
++
++// Inputs of the requantize step for one M x N GEMM of the batch. Scales and zero points are device pointers; a stride
++// of 0 broadcasts the single (per-tensor) value, 1 walks the rows (a, y) or the columns (b). Per-row parameters hold
++// one value per row of a single matrix of a (a_rows); a batched a times a 2-D b runs as one GEMM whose M stacks the
++// batch, so GEMM row m uses parameter m % a_rows.
++template <typename T1, typename T2, typename T3>
++struct QLinearMatMulRequantizeArgs {
++  const int32_t* gemm;       // M x N product of the int8-domain operands (uint8 data shifted by -128)
++  const int32_t* a_row_sum;  // M row sums of the int8-domain a
++  const int32_t* b_col_sum;  // N column sums of the int8-domain b
++  const float* a_scale;
++  const T1* a_zero_point;
++  const float* b_scale;
++  const T2* b_zero_point;
++  const float* y_scale;
++  const T3* y_zero_point;
++  T3* y;
++  int32_t a_scale_stride;
++  int32_t a_zero_point_stride;
++  int32_t b_scale_stride;
++  int32_t b_zero_point_stride;
++  int32_t y_scale_stride;
++  int32_t y_zero_point_stride;
++  int32_t a_rows;
++  int32_t M;
++  int32_t N;
++  int32_t K;
++};
++
++// y[m, n] = saturate_T3(round_half_even(acc[m, n] * (a_scale * b_scale / y_scale)) + y_zero_point), where
++// acc[m, n] = sum_k (a[m, k] - a_zero_point) * (b[k, n] - b_zero_point) is rebuilt from the product and the row/column
++// sums. The float operations match the CPU EP (MLAS) bit for bit.
++template <typename T1, typename T2, typename T3>
++Status QLinearMatMulRequantize(cudaStream_t stream, const QLinearMatMulRequantizeArgs<T1, T2, T3>& args);
++
++}  // namespace cuda
++}  // namespace onnxruntime
+--- a/onnxruntime/core/providers/cuda/math/qlinear_matmul_impl.cu
++++ b/onnxruntime/core/providers/cuda/math/qlinear_matmul_impl.cu
+@@ -0,0 +1,90 @@
++// Copyright (c) Microsoft Corporation. All rights reserved.
++// Licensed under the MIT License.
++
++#include "core/providers/cuda/math/qlinear_matmul_impl.h"
++
++#include <algorithm>
++#include <type_traits>
++
++#include "core/providers/cuda/cu_inc/common.cuh"
++
++namespace onnxruntime {
++namespace cuda {
++
++namespace {
++
++// Zero point in the int8 domain of the GEMM operands: uint8 data is shifted by -128, so its zero point is too.
++template <typename T>
++__device__ __forceinline__ int32_t Int8DomainZeroPoint(T zero_point) {
++  return std::is_same<T, uint8_t>::value ? static_cast<int32_t>(zero_point) - 128 : static_cast<int32_t>(zero_point);
++}
++
++// One thread per column n walks the rows m = blockIdx.y, blockIdx.y + gridDim.y, ...: the column terms (b zero point,
++// b column sum, b scale and, for per-tensor a/y scales, the combined scale) are loaded and computed once per thread.
++template <typename T1, typename T2, typename T3>
++__global__ void QLinearMatMulRequantizeKernel(const QLinearMatMulRequantizeArgs<T1, T2, T3> args) {
++  constexpr int32_t kMin = std::is_same<T3, uint8_t>::value ? 0 : -128;
++  constexpr int32_t kMax = std::is_same<T3, uint8_t>::value ? 255 : 127;
++  const int32_t n = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
++  if (n >= args.N) {
++    return;
++  }
++
++  const int32_t b_zero_point = Int8DomainZeroPoint(__ldg(args.b_zero_point + n * args.b_zero_point_stride));
++  const float b_scale = __ldg(args.b_scale + n * args.b_scale_stride);
++  const int32_t b_col_sum = __ldg(args.b_col_sum + n);
++  // The CPU EP's float operations, each rounded to nearest (no FMA contraction): the scale is a_scale * b_scale /
++  // y_scale, float(acc) * scale is rounded half to even and saturated to int32 (NaN -> 0) like vcvtnq_s32_f32, then the
++  // zero point is added and the sum saturated to T3.
++  const bool per_row_scale = args.a_scale_stride != 0 || args.y_scale_stride != 0;
++  float scale = per_row_scale ? 0.0f : __fdiv_rn(__fmul_rn(__ldg(args.a_scale), b_scale), __ldg(args.y_scale));
++
++  for (int32_t m = static_cast<int32_t>(blockIdx.y); m < args.M; m += static_cast<int32_t>(gridDim.y)) {
++    const int32_t row = m % args.a_rows;
++    if (per_row_scale) {
++      scale = __fdiv_rn(__fmul_rn(__ldg(args.a_scale + row * args.a_scale_stride), b_scale),
++                        __ldg(args.y_scale + row * args.y_scale_stride));
++    }
++    const int32_t a_zero_point = Int8DomainZeroPoint(__ldg(args.a_zero_point + row * args.a_zero_point_stride));
++    const int32_t y_zero_point = static_cast<int32_t>(__ldg(args.y_zero_point + row * args.y_zero_point_stride));
++    const size_t index = static_cast<size_t>(m) * static_cast<size_t>(args.N) + static_cast<size_t>(n);
++    // sum_k (a - a_zp) * (b - b_zp) = sum_k a * b - b_zp * sum_k a - a_zp * sum_k b + K * a_zp * b_zp
++    const int32_t acc = __ldg(args.gemm + index) - b_zero_point * __ldg(args.a_row_sum + m) -
++                        a_zero_point * b_col_sum + args.K * a_zero_point * b_zero_point;
++    const int32_t rounded = __float2int_rn(__fmul_rn(__int2float_rn(acc), scale));
++    // Pre-clamping to +-512 keeps the zero point addition from overflowing and does not change the T3 result.
++    const int32_t value = max(min(rounded, 512), -512) + y_zero_point;
++    args.y[index] = static_cast<T3>(max(min(value, kMax), kMin));
++  }
++}
++
++}  // namespace
++
++template <typename T1, typename T2, typename T3>
++Status QLinearMatMulRequantize(cudaStream_t stream, const QLinearMatMulRequantizeArgs<T1, T2, T3>& args) {
++  if (args.M == 0 || args.N == 0) {
++    return Status::OK();
++  }
++  constexpr int kThreadsPerBlock = GridDim::maxThreadsPerBlock;
++  constexpr int kRowsPerThread = 8;
++  constexpr int kMaxGridY = 65535;
++  const dim3 grid(static_cast<unsigned int>(CeilDiv(args.N, kThreadsPerBlock)),
++                  static_cast<unsigned int>(std::min(CeilDiv(args.M, kRowsPerThread), kMaxGridY)));
++  QLinearMatMulRequantizeKernel<T1, T2, T3><<<grid, kThreadsPerBlock, 0, stream>>>(args);
++  return CUDA_CALL(cudaGetLastError());
++}
++
++#define INSTANTIATE_QLINEAR_MATMUL_REQUANTIZE(T1, T2, T3) \
++  template Status QLinearMatMulRequantize<T1, T2, T3>(cudaStream_t, const QLinearMatMulRequantizeArgs<T1, T2, T3>&);
++
++INSTANTIATE_QLINEAR_MATMUL_REQUANTIZE(uint8_t, uint8_t, uint8_t)
++INSTANTIATE_QLINEAR_MATMUL_REQUANTIZE(uint8_t, uint8_t, int8_t)
++INSTANTIATE_QLINEAR_MATMUL_REQUANTIZE(uint8_t, int8_t, uint8_t)
++INSTANTIATE_QLINEAR_MATMUL_REQUANTIZE(uint8_t, int8_t, int8_t)
++INSTANTIATE_QLINEAR_MATMUL_REQUANTIZE(int8_t, uint8_t, uint8_t)
++INSTANTIATE_QLINEAR_MATMUL_REQUANTIZE(int8_t, uint8_t, int8_t)
++INSTANTIATE_QLINEAR_MATMUL_REQUANTIZE(int8_t, int8_t, uint8_t)
++INSTANTIATE_QLINEAR_MATMUL_REQUANTIZE(int8_t, int8_t, int8_t)
++
++}  // namespace cuda
++}  // namespace onnxruntime
+--- a/onnxruntime/core/providers/cuda/cuda_execution_provider.cc
++++ b/onnxruntime/core/providers/cuda/cuda_execution_provider.cc
+@@ -508,6 +508,8 @@
+ class ONNX_OPERATOR_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 10, int8_t, MatMulInteger);
+ class ONNX_OPERATOR_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 10, uint8_t, int8_t, MatMulInteger);
+ class ONNX_OPERATOR_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 10, uint8_t, uint8_t, MatMulInteger);
++class ONNX_OPERATOR_VERSIONED_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 10, 20, uint8_t, QLinearMatMul);
++class ONNX_OPERATOR_VERSIONED_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 10, 20, int8_t, QLinearMatMul);
+ class ONNX_OPERATOR_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 6, float, Elu);
+ class ONNX_OPERATOR_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 6, double, Elu);
+ class ONNX_OPERATOR_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 6, MLFloat16, Elu);
+@@ -1500,6 +1502,8 @@
+       BuildKernelCreateInfo<ONNX_OPERATOR_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 10, int8_t, MatMulInteger)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 10, uint8_t, int8_t, MatMulInteger)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 10, uint8_t, uint8_t, MatMulInteger)>,
++      BuildKernelCreateInfo<ONNX_OPERATOR_VERSIONED_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 10, 20, uint8_t, QLinearMatMul)>,
++      BuildKernelCreateInfo<ONNX_OPERATOR_VERSIONED_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 10, 20, int8_t, QLinearMatMul)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_VERSIONED_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 6, 10, float, Clip)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 6, float, Elu)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 6, double, Elu)>,

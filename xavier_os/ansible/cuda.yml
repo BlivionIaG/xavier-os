@@ -1,0 +1,9 @@
+---
+# cuda.yml - apply role xavier_cuda alone (ADR 0012). Check first:  ansible-playbook cuda.yml --check --diff
+- name: Xavier OS - xavier_cuda
+  hosts: "{{ xavier_hosts | default('xavier_os') }}"
+  become: true
+  gather_facts: true
+  roles:
+    - role: xavier_cuda
+      tags: [cuda]

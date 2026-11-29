@@ -1,0 +1,486 @@
+--- a/onnxruntime/core/providers/cuda/cuda_execution_provider.cc
++++ b/onnxruntime/core/providers/cuda/cuda_execution_provider.cc
+@@ -506,6 +506,8 @@
+ class ONNX_OPERATOR_VERSIONED_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 9, 12, double, MatMul);
+ class ONNX_OPERATOR_VERSIONED_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 9, 12, MLFloat16, MatMul);
+ class ONNX_OPERATOR_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 10, int8_t, MatMulInteger);
++class ONNX_OPERATOR_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 10, uint8_t, int8_t, MatMulInteger);
++class ONNX_OPERATOR_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 10, uint8_t, uint8_t, MatMulInteger);
+ class ONNX_OPERATOR_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 6, float, Elu);
+ class ONNX_OPERATOR_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 6, double, Elu);
+ class ONNX_OPERATOR_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 6, MLFloat16, Elu);
+@@ -934,6 +936,7 @@
+ class ONNX_OPERATOR_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 11, float, Round);
+ class ONNX_OPERATOR_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 11, double, Round);
+ class ONNX_OPERATOR_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 11, MLFloat16, Round);
++class ONNX_OPERATOR_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 11, uint8_t, DynamicQuantizeLinear);
+ class ONNX_OPERATOR_VERSIONED_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 10, 12, int8_t, QuantizeLinear);
+ class ONNX_OPERATOR_VERSIONED_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 10, 12, uint8_t, QuantizeLinear);
+ class ONNX_OPERATOR_VERSIONED_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 10, 12, int8_t, DequantizeLinear);
+@@ -1495,6 +1498,8 @@
+       BuildKernelCreateInfo<ONNX_OPERATOR_VERSIONED_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 9, 12, double, MatMul)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_VERSIONED_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 9, 12, MLFloat16, MatMul)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 10, int8_t, MatMulInteger)>,
++      BuildKernelCreateInfo<ONNX_OPERATOR_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 10, uint8_t, int8_t, MatMulInteger)>,
++      BuildKernelCreateInfo<ONNX_OPERATOR_TWO_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 10, uint8_t, uint8_t, MatMulInteger)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_VERSIONED_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 6, 10, float, Clip)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 6, float, Elu)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 6, double, Elu)>,
+@@ -1929,6 +1934,7 @@
+       BuildKernelCreateInfo<ONNX_OPERATOR_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 11, float, Round)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 11, double, Round)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 11, MLFloat16, Round)>,
++      BuildKernelCreateInfo<ONNX_OPERATOR_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 11, uint8_t, DynamicQuantizeLinear)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_VERSIONED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 11, 13, CumSum)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 11, int64_t_int64_t_int64_t, OneHot)>,
+       BuildKernelCreateInfo<ONNX_OPERATOR_TYPED_KERNEL_CLASS_NAME(kCudaExecutionProvider, kOnnxDomain, 11, int64_t_float_int64_t, OneHot)>,
+--- a/onnxruntime/core/providers/cuda/math/matmul_integer.cc
++++ b/onnxruntime/core/providers/cuda/math/matmul_integer.cc
+@@ -1,6 +1,8 @@
+ // Copyright (c) Microsoft Corporation. All rights reserved.
+ // Licensed under the MIT License.
+ 
++#include <type_traits>
++
+ #include "matmul_integer.h"
+ #include "matmul_integer.cuh"
+ #include "core/providers/cpu/math/matmul_helper.h"
+@@ -26,8 +28,48 @@
+         .TypeConstraint("T3", DataTypeImpl::GetTensorType<int32_t>()),
+     MatMulInteger<int8_t, int8_t>);
+ 
+-template <>
+-Status MatMulInteger<int8_t, int8_t>::ComputeInternal(OpKernelContext* ctx) const {
++#define REGISTER_UINT8_MATMUL_INTEGER(T2)                                \
++  ONNX_OPERATOR_TWO_TYPED_KERNEL_EX(                                     \
++      MatMulInteger,                                                     \
++      kOnnxDomain,                                                       \
++      10,                                                                \
++      uint8_t,                                                           \
++      T2,                                                                \
++      kCudaExecutionProvider,                                            \
++      (*KernelDefBuilder::Create())                                      \
++          .InputMemoryType(OrtMemTypeCPUInput, 2)                        \
++          .InputMemoryType(OrtMemTypeCPUInput, 3)                        \
++          .TypeConstraint("T1", DataTypeImpl::GetTensorType<uint8_t>())  \
++          .TypeConstraint("T2", DataTypeImpl::GetTensorType<T2>())       \
++          .TypeConstraint("T3", DataTypeImpl::GetTensorType<int32_t>()), \
++      MatMulInteger<uint8_t, T2>);
++
++REGISTER_UINT8_MATMUL_INTEGER(int8_t)
++REGISTER_UINT8_MATMUL_INTEGER(uint8_t)
++
++namespace {
++
++// Reads the scalar zero point of input `index` (0 when absent) and returns it in the int8 domain of the GEMM:
++// unchanged for int8 operands, shifted by -128 for uint8 operands (whose data ShiftUint8ToInt8 shifts the same way).
++template <typename T>
++int8_t ZeroPointAsInt8(OpKernelContext* ctx, bool has_zero_point, int index, const char* name) {
++  int zero_point = 0;
++  if (has_zero_point) {
++    const Tensor* zero_point_tensor = ctx->Input<Tensor>(index);
++    ORT_ENFORCE(IsScalarOr1ElementVector(zero_point_tensor),
++                "MatmulInteger : ", name, " zero point must be a scalar or 1D tensor of size 1");
++    zero_point = static_cast<int>(*(zero_point_tensor->Data<T>()));
++  }
++  if constexpr (std::is_same_v<T, uint8_t>) {
++    zero_point -= 128;
++  }
++  return static_cast<int8_t>(zero_point);
++}
++
++}  // namespace
++
++template <typename T1, typename T2>
++Status MatMulInteger<T1, T2>::ComputeInternal(OpKernelContext* ctx) const {
+   auto a = ctx->Input<Tensor>(0);
+   auto b = ctx->Input<Tensor>(1);
+   ORT_ENFORCE(a != nullptr && b != nullptr);
+@@ -40,25 +82,34 @@
+   if (Y->Shape().Size() == 0)
+     return Status::OK();
+ 
+-  const int8_t* a_ptr = a->Data<int8_t>();
+-  const int8_t* b_ptr = b->Data<int8_t>();
++  // uint8 operands are shifted into int8 scratch copies so the int8 GEMM and offset kernels apply unchanged.
++  const int8_t* a_ptr = nullptr;
++  IAllocatorUniquePtr<int8_t> a_shifted;
++  if constexpr (std::is_same_v<T1, uint8_t>) {
++    const size_t a_size = static_cast<size_t>(a->Shape().Size());
++    a_shifted = GetScratchBuffer<int8_t>(a_size, ctx->GetComputeStream());
++    ORT_RETURN_IF_ERROR(ShiftUint8ToInt8(Stream(ctx), a->Data<uint8_t>(), a_shifted.get(), a_size));
++    a_ptr = a_shifted.get();
++  } else {
++    a_ptr = a->Data<int8_t>();
++  }
++
++  const int8_t* b_ptr = nullptr;
++  IAllocatorUniquePtr<int8_t> b_shifted;
++  if constexpr (std::is_same_v<T2, uint8_t>) {
++    const size_t b_size = static_cast<size_t>(b->Shape().Size());
++    b_shifted = GetScratchBuffer<int8_t>(b_size, ctx->GetComputeStream());
++    ORT_RETURN_IF_ERROR(ShiftUint8ToInt8(Stream(ctx), b->Data<uint8_t>(), b_shifted.get(), b_size));
++    b_ptr = b_shifted.get();
++  } else {
++    b_ptr = b->Data<int8_t>();
++  }
++
+   int32_t* output_ptr = Y->MutableData<int32_t>();
+ 
+   // validate zero points
+-  int8_t a_offset = 0;
+-  int8_t b_offset = 0;
+-  if (has_a_zero_point_) {
+-    auto a_zero_point = ctx->Input<Tensor>(2);
+-    ORT_ENFORCE(IsScalarOr1ElementVector(a_zero_point),
+-                "MatmulInteger : input1 zero point must be a scalar or 1D tensor of size 1");
+-    a_offset = *(a_zero_point->Data<int8_t>());
+-  }
+-  if (has_b_zero_point_) {
+-    auto b_zero_point = ctx->Input<Tensor>(3);
+-    ORT_ENFORCE(IsScalarOr1ElementVector(b_zero_point),
+-                "MatmulInteger : input2 zero point must be a scalar or 1D tensor of size 1");
+-    b_offset = *(b_zero_point->Data<int8_t>());
+-  }
++  const int8_t a_offset = ZeroPointAsInt8<T1>(ctx, has_a_zero_point_, 2, "input1");
++  const int8_t b_offset = ZeroPointAsInt8<T2>(ctx, has_b_zero_point_, 3, "input2");
+ 
+   // offset output c[i,j] to
+   // k*a_offset*b_offset -
+--- a/onnxruntime/core/providers/cuda/math/matmul_integer.cu
++++ b/onnxruntime/core/providers/cuda/math/matmul_integer.cu
+@@ -3,6 +3,7 @@
+ 
+ #include "matmul_integer.cuh"
+ 
++#include <algorithm>
+ #include <cub/cub.cuh>
+ #include "core/providers/cuda/cu_inc/common.cuh"
+ 
+@@ -37,30 +38,45 @@
+   return CUDA_CALL(cudaGetLastError());
+ }
+ 
+-template <int TPB>
++// One block per kCols adjacent columns: threadIdx.x picks the column, threadIdx.y strides the rows, so each warp reads
++// kCols consecutive bytes of a row (coalesced) instead of one byte per row of a single column.
++template <int kCols, int kRows>
+ __global__ void ReduceColSumOnMatrixBKernel(const int8_t* matrix, int32_t* col_sum, const int8_t offset, int32_t row, int32_t col) {
++  const int32_t c = static_cast<int32_t>(blockIdx.x) * kCols + static_cast<int32_t>(threadIdx.x);
+   int32_t thread_data = 0;
+-  const int8_t* col_ptr = matrix + blockIdx.x;
+-  for (int i = threadIdx.x; i < row; i += TPB) {
+-    thread_data += *(col_ptr + i * col);
++  if (c < col) {
++    for (int32_t r = threadIdx.y; r < row; r += kRows) {
++      thread_data += matrix[static_cast<size_t>(r) * col + c];
++    }
+   }
+ 
+-  using BlockReduce = cub::BlockReduce<int32_t, TPB>;
+-  __shared__ typename BlockReduce::TempStorage temp_storage;
+-  int32_t sum = BlockReduce(temp_storage).Sum(thread_data);
+-
+-  if (threadIdx.x == 0) {
+-    col_sum[blockIdx.x] = offset * sum;
++  __shared__ int32_t partial[kRows][kCols + 1];
++  partial[threadIdx.y][threadIdx.x] = thread_data;
++  __syncthreads();
++
++  if (threadIdx.y == 0 && c < col) {
++    int32_t sum = 0;
++#pragma unroll
++    for (int y = 0; y < kRows; y++) {
++      sum += partial[y][threadIdx.x];
++    }
++    col_sum[c] = offset * sum;
+   }
+ }
+ 
+ Status ReduceColSumOnMatrixB(cudaStream_t stream, const int8_t* matrix, int32_t* col_sum, const int8_t offset, const MatMulComputeHelper& helper) {
++  constexpr int kCols = 32;
++  constexpr int kRows = 16;
++  const int32_t K = static_cast<int32_t>(helper.K());
++  const int32_t N = static_cast<int32_t>(helper.N());
++  const dim3 block(kCols, kRows);
++  const dim3 grid(static_cast<unsigned int>(CeilDiv(N, kCols)));
+   for (size_t batch = 0; batch < helper.OutputOffsets().size(); batch++) {
+-    ReduceColSumOnMatrixBKernel<static_cast<int>(GridDim::maxThreadsPerBlock)><<<static_cast<int>(helper.N()), GridDim::maxThreadsPerBlock, 0, stream>>>(matrix + helper.RightOffsets()[batch],
+-                                                                                                                                                 col_sum + batch * helper.N(),
+-                                                                                                                                                 offset,
+-                                                                                                                                                 static_cast<int32_t>(helper.K()),
+-                                                                                                                                                 static_cast<int32_t>(helper.N()));
++    ReduceColSumOnMatrixBKernel<kCols, kRows><<<grid, block, 0, stream>>>(matrix + helper.RightOffsets()[batch],
++                                                                         col_sum + batch * helper.N(),
++                                                                         offset,
++                                                                         K,
++                                                                         N);
+   }
+ 
+   return CUDA_CALL(cudaGetLastError());
+@@ -127,5 +143,35 @@
+   return CUDA_CALL(cudaGetLastError());
+ }
+ 
++__global__ void ShiftUint8ToInt8Kernel(const uint8_t* input, int8_t* output, size_t count, bool vectorized) {
++  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
++  const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
++
++  // 4 bytes per word: flipping bit 7 of every byte maps u to u - 128 in two's complement.
++  const size_t num_words = vectorized ? count / 4 : 0;
++  const uint32_t* input4 = reinterpret_cast<const uint32_t*>(input);
++  uint32_t* output4 = reinterpret_cast<uint32_t*>(output);
++  for (size_t i = tid; i < num_words; i += stride) {
++    output4[i] = input4[i] ^ 0x80808080u;
++  }
++  for (size_t i = num_words * 4 + tid; i < count; i += stride) {
++    output[i] = static_cast<int8_t>(input[i] ^ 0x80u);
++  }
++}
++
++Status ShiftUint8ToInt8(cudaStream_t stream, const uint8_t* input, int8_t* output, size_t count) {
++  if (count == 0) {
++    return Status::OK();
++  }
++  constexpr int kThreadsPerBlock = GridDim::maxThreadsPerBlock;
++  constexpr size_t kMaxBlocks = 4096;
++  const bool vectorized = (reinterpret_cast<uintptr_t>(input) % sizeof(uint32_t)) == 0 &&
++                          (reinterpret_cast<uintptr_t>(output) % sizeof(uint32_t)) == 0;
++  const size_t work_items = vectorized ? CeilDiv(count, sizeof(uint32_t)) : count;
++  const int blocks = static_cast<int>(std::min(CeilDiv(work_items, static_cast<size_t>(kThreadsPerBlock)), kMaxBlocks));
++  ShiftUint8ToInt8Kernel<<<blocks, kThreadsPerBlock, 0, stream>>>(input, output, count, vectorized);
++  return CUDA_CALL(cudaGetLastError());
++}
++
+ }  // namespace cuda
+ }  // namespace onnxruntime
+--- a/onnxruntime/core/providers/cuda/math/matmul_integer.cuh
++++ b/onnxruntime/core/providers/cuda/math/matmul_integer.cuh
+@@ -21,5 +21,9 @@
+                     const int8_t b_offset,
+                     const MatMulComputeHelper& helper);
+ 
++// output[i] = input[i] - 128 as int8 (flips the sign bit). (a - zp) == ((a - 128) - (zp - 128)) exactly, so uint8
++// operands run through the int8 kernels with the zero point shifted by -128.
++Status ShiftUint8ToInt8(cudaStream_t stream, const uint8_t* input, int8_t* output, size_t count);
++
+ }  // namespace cuda
+ }  // namespace onnxruntime
+--- /dev/null
++++ b/onnxruntime/core/providers/cuda/tensor/dynamic_quantize_linear.h
+@@ -0,0 +1,25 @@
++// Copyright (c) Microsoft Corporation. All rights reserved.
++// Licensed under the MIT License.
++
++#pragma once
++
++#include "core/providers/cuda/cuda_kernel.h"
++
++namespace onnxruntime {
++namespace cuda {
++
++// DynamicQuantizeLinear (opset 11): T1 = float, T2 = uint8.
++// y_scale = (max(0, max(x)) - min(0, min(x))) / 255 (1 when the range is empty),
++// y_zero_point = round_half_even(clamp(-min'/y_scale, 0, 255)),
++// y = saturate(round_half_even(x / y_scale) + y_zero_point).
++// scale and zero point stay on the device; nothing is synchronized to the host.
++template <typename T>
++class DynamicQuantizeLinear final : public CudaKernel {
++ public:
++  explicit DynamicQuantizeLinear(const OpKernelInfo& info) : CudaKernel(info) {}
++
++  Status ComputeInternal(OpKernelContext* ctx) const override;
++};
++
++}  // namespace cuda
++}  // namespace onnxruntime
+--- /dev/null
++++ b/onnxruntime/core/providers/cuda/tensor/dynamic_quantize_linear.cuh
+@@ -0,0 +1,25 @@
++// Copyright (c) Microsoft Corporation. All rights reserved.
++// Licensed under the MIT License.
++
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++
++#include "core/providers/cuda/cuda_common.h"
++
++namespace onnxruntime {
++namespace cuda {
++
++// Number of per-block (min, max) partials CudaDynamicQuantizeLinearParams needs for num_of_element inputs;
++// 0 when num_of_element is 0.
++int DynamicQuantizeLinearMinMaxBlocks(size_t num_of_element);
++
++// Computes the uint8 DynamicQuantizeLinear scale and zero point of input[0..num_of_element) into the device
++// scalars scale / zero_point. partials must hold DynamicQuantizeLinearMinMaxBlocks(num_of_element) float2 values
++// (nullptr when that is 0). num_of_element == 0 yields scale 1, zero point 0.
++Status CudaDynamicQuantizeLinearParams(cudaStream_t stream, const float* input, size_t num_of_element,
++                                       float2* partials, float* scale, uint8_t* zero_point);
++
++}  // namespace cuda
++}  // namespace onnxruntime
+--- /dev/null
++++ b/onnxruntime/core/providers/cuda/tensor/dynamic_quantize_linear.cu
+@@ -0,0 +1,107 @@
++// Copyright (c) Microsoft Corporation. All rights reserved.
++// Licensed under the MIT License.
++
++#include "dynamic_quantize_linear.cuh"
++
++#include <algorithm>
++#include <cub/cub.cuh>
++
++#include "core/providers/cuda/cu_inc/common.cuh"
++
++namespace onnxruntime {
++namespace cuda {
++
++namespace {
++
++constexpr int kMinMaxThreadsPerBlock = 256;
++constexpr int kMinMaxMaxBlocks = 256;
++constexpr int kMinMaxElementsPerThread = 16;
++
++struct MinMaxOp {
++  __device__ __forceinline__ float2 operator()(const float2& a, const float2& b) const {
++    return make_float2(fminf(a.x, b.x), fmaxf(a.y, b.y));
++  }
++};
++
++__device__ __forceinline__ void Accumulate(float2& acc, float v) {
++  acc.x = fminf(acc.x, v);
++  acc.y = fmaxf(acc.y, v);
++}
++
++// Per-block (min, max) of the input. Accumulators start at 0, which folds in min' = min(0, min(x)) and
++// max' = max(0, max(x)).
++template <int TPB>
++__global__ void MinMaxKernel(const float* input, size_t num_of_element, bool vectorized, float2* partials) {
++  float2 acc = make_float2(0.f, 0.f);
++  const size_t stride = static_cast<size_t>(gridDim.x) * TPB;
++  const size_t tid = static_cast<size_t>(blockIdx.x) * TPB + threadIdx.x;
++
++  const size_t num_vec = vectorized ? num_of_element / 4 : 0;
++  const float4* input4 = reinterpret_cast<const float4*>(input);
++  for (size_t i = tid; i < num_vec; i += stride) {
++    const float4 v = input4[i];
++    Accumulate(acc, v.x);
++    Accumulate(acc, v.y);
++    Accumulate(acc, v.z);
++    Accumulate(acc, v.w);
++  }
++  for (size_t i = num_vec * 4 + tid; i < num_of_element; i += stride) {
++    Accumulate(acc, input[i]);
++  }
++
++  using BlockReduce = cub::BlockReduce<float2, TPB>;
++  __shared__ typename BlockReduce::TempStorage temp_storage;
++  const float2 block_acc = BlockReduce(temp_storage).Reduce(acc, MinMaxOp());
++  if (threadIdx.x == 0) {
++    partials[blockIdx.x] = block_acc;
++  }
++}
++
++// Reduces the partials and writes scale / zero point with the same float operations as the CPU kernel
++// (core/util/qmath.h GetQuantizationParameter, qmin = 0, qmax = 255).
++template <int TPB>
++__global__ void FinalizeKernel(const float2* partials, int num_partials, float* scale_out, uint8_t* zero_point_out) {
++  float2 acc = make_float2(0.f, 0.f);
++  for (int i = threadIdx.x; i < num_partials; i += TPB) {
++    acc = MinMaxOp()(acc, partials[i]);
++  }
++
++  using BlockReduce = cub::BlockReduce<float2, TPB>;
++  __shared__ typename BlockReduce::TempStorage temp_storage;
++  const float2 range = BlockReduce(temp_storage).Reduce(acc, MinMaxOp());
++  if (threadIdx.x == 0) {
++    const float min_v = range.x;
++    const float max_v = range.y;
++    const float scale = max_v == min_v ? 1.0f : (max_v - min_v) / 255.0f;
++    const float initial_zero_point = 0.0f - min_v / scale;
++    const float clamped = fmaxf(0.0f, fminf(255.0f, initial_zero_point));
++    *scale_out = scale;
++    *zero_point_out = static_cast<uint8_t>(__float2int_rn(clamped));
++  }
++}
++
++}  // namespace
++
++int DynamicQuantizeLinearMinMaxBlocks(size_t num_of_element) {
++  if (num_of_element == 0) {
++    return 0;
++  }
++  const size_t per_block = static_cast<size_t>(kMinMaxThreadsPerBlock) * kMinMaxElementsPerThread;
++  return static_cast<int>(std::min<size_t>(CeilDiv(num_of_element, per_block), kMinMaxMaxBlocks));
++}
++
++Status CudaDynamicQuantizeLinearParams(cudaStream_t stream, const float* input, size_t num_of_element,
++                                       float2* partials, float* scale, uint8_t* zero_point) {
++  const int num_blocks = DynamicQuantizeLinearMinMaxBlocks(num_of_element);
++  if (num_blocks > 0) {
++    const bool vectorized = (reinterpret_cast<uintptr_t>(input) % alignof(float4)) == 0;
++    MinMaxKernel<kMinMaxThreadsPerBlock><<<num_blocks, kMinMaxThreadsPerBlock, 0, stream>>>(
++        input, num_of_element, vectorized, partials);
++  }
++  FinalizeKernel<kMinMaxThreadsPerBlock><<<1, kMinMaxThreadsPerBlock, 0, stream>>>(
++      partials, num_blocks, scale, zero_point);
++  return CUDA_CALL(cudaGetLastError());
++}
++
++}  // namespace cuda
++}  // namespace onnxruntime
+--- /dev/null
++++ b/onnxruntime/core/providers/cuda/tensor/dynamic_quantize_linear.cc
+@@ -0,0 +1,49 @@
++// Copyright (c) Microsoft Corporation. All rights reserved.
++// Licensed under the MIT License.
++
++#include "dynamic_quantize_linear.h"
++#include "dynamic_quantize_linear.cuh"
++#include "quantize_linear.cuh"
++
++namespace onnxruntime {
++namespace cuda {
++
++ONNX_OPERATOR_TYPED_KERNEL_EX(
++    DynamicQuantizeLinear,
++    kOnnxDomain,
++    11,
++    uint8_t,
++    kCudaExecutionProvider,
++    (*KernelDefBuilder::Create())
++        .TypeConstraint("T1", DataTypeImpl::GetTensorType<float>())
++        .TypeConstraint("T2", DataTypeImpl::GetTensorType<uint8_t>()),
++    DynamicQuantizeLinear<uint8_t>);
++
++template <>
++Status DynamicQuantizeLinear<uint8_t>::ComputeInternal(OpKernelContext* ctx) const {
++  const Tensor& x = *ctx->Input<Tensor>(0);
++  const size_t num_of_element = static_cast<size_t>(x.Shape().Size());
++
++  Tensor& y = *ctx->Output(0, x.Shape());
++  Tensor& y_scale = *ctx->Output(1, TensorShape{});
++  Tensor& y_zero_point = *ctx->Output(2, TensorShape{});
++
++  const float* x_data = x.Data<float>();
++  float* scale = y_scale.MutableData<float>();
++  uint8_t* zero_point = y_zero_point.MutableData<uint8_t>();
++
++  cudaStream_t stream = Stream(ctx);
++  const int num_partials = DynamicQuantizeLinearMinMaxBlocks(num_of_element);
++  IAllocatorUniquePtr<float2> partials;
++  if (num_partials > 0) {
++    partials = GetScratchBuffer<float2>(num_partials, ctx->GetComputeStream());
++  }
++  ORT_RETURN_IF_ERROR(CudaDynamicQuantizeLinearParams(stream, x_data, num_of_element, partials.get(), scale,
++                                                      zero_point));
++
++  // CudaQuantizeLinearStd returns early for an empty input.
++  return CudaQuantizeLinearStd(stream, x_data, y.MutableData<uint8_t>(), scale, zero_point, num_of_element);
++}
++
++}  // namespace cuda
++}  // namespace onnxruntime

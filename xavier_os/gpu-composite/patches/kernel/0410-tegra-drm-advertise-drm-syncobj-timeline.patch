@@ -1,0 +1,30 @@
+From: Xavier OS <noreply@invalid>
+Subject: [PATCH] tegra-drm: advertise DRIVER_SYNCOBJ_TIMELINE (DRM_CAP_SYNCOBJ_TIMELINE = 1)
+
+PROPOSED, NOT BUILT INTO ANY KERNEL, NOT BOOTED (gpu-composite, report 33).
+
+Report 28 measured DRM_CAP_SYNCOBJ = 1 and DRM_CAP_SYNCOBJ_TIMELINE = 0 on tegra-drm. The DRM core implements the timeline
+ioctls (DRM_IOCTL_SYNCOBJ_TIMELINE_*, WAIT/SIGNAL/QUERY/TRANSFER) for any driver with DRIVER_SYNCOBJ; the extra feature flag only
+promises the driver does not hand out syncobjs in a way that breaks them. tegra-drm uses syncobjs through the core helpers only
+(submit.c uses drm_syncobj_find_fence()/drm_syncobj_find()/drm_syncobj_replace_fence() only), so the flag is an accounting statement, not new code.
+
+What the cap changes for the Wayland stack:
+  * aquamarine: drmProps.supportsTimelines (DRM.cpp) -> output->supportsExplicit (needs out_fence_ptr / in_fence_fd as well)
+  * hyprland: wp_linux_drm_syncobj_manager_v1 global only exists when DRM_CAP_SYNCOBJ_TIMELINE is set on the KMS fd AND the render node
+    (ProtocolManager.cpp); clients (GL, Vulkan) get explicit sync instead of relying on implicit sync that nvgpu does not provide.
+
+Not needed for stage 1 (compositor-only GPU rendering): aquamarine's scanout-copy mode waits on the copy fence on the CPU.
+Applies to nvidia-oot (series subdir `nvidia-oot`, -p1).
+---
+--- a/drivers/gpu/drm/tegra/drm.c	2026-11-13 14:30:48.045432000 +0100
++++ b/drivers/gpu/drm/tegra/drm.c	2026-11-13 14:31:06.927963410 +0100
+@@ -907,7 +907,8 @@
+ 
+ static const struct drm_driver tegra_drm_driver = {
+ 	.driver_features = DRIVER_MODESET | DRIVER_GEM |
+-			   DRIVER_ATOMIC | DRIVER_RENDER | DRIVER_SYNCOBJ,
++			   DRIVER_ATOMIC | DRIVER_RENDER | DRIVER_SYNCOBJ |
++			   DRIVER_SYNCOBJ_TIMELINE,
+ 	.open = tegra_drm_open,
+ 	.postclose = tegra_drm_postclose,
+ 

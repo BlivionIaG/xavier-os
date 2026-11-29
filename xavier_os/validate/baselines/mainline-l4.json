@@ -1,0 +1,19 @@
+{
+  "_comment": "Entry arch-mainline-L4 (menu 4): gpu-profile kernel 6.18.63-xavier1-gpu with the out-of-tree host1x/tegra-drm/nvgpu/nvmap stack: HDMI desktop (Hyprland, CPU rendering) AND CUDA on one kernel (report 24). Cmdline measured on the board 2026-11-12: the OOT modules are blacklisted for udev autoload and loaded in order by xavier-gpu-load.service (GPU_AUTOLOAD=yes in /etc/xavier/gpu.conf; ordered before sddm, so a plain boot reaches the greeter with /dev/dri/card0 present, report 25 section 9); video=HDMI-A-1:e forces the connector while no TV is attached. When that label is dropped (TV on), change kernel.cmdline_expect with it; the L4 profile is told apart from L3 by the tegra_drm blacklist, not by video=. nvfancontrol.service is skipped by its ConditionKernelVersion on xavier kernels (l4t-nvfancontrol 35.6.5-2, report 25 finding F9), so it is neither required nor allowed to fail here; the in-kernel pwm-fan cooling device runs the fan (PWR-05).",
+  "_comment_promotion": "2026-11-28 (report 51): arch-mainline-L4 DEFAULT promoted to 7.3.6-xavier1-gpu (+ tegra194-p2972-0000-dla.dtb, DT MAC addr_assign_type=0, DeepStream/DLA/CUDA 12.6 parity); 6.18.63-xavier3-gpu is arch-mainline-L4-prev (menu 5); 7.3.6-xavier4k-gpu (64 KiB GDS) is arch-mainline-L5 (menu 7).",
+  "kernel.release": "7.3.6-xavier1-gpu",
+  "kernel.taint_allowed_mask": 4096,
+  "kernel.cmdline_expect": "root=PARTUUID=@{boot.app_partuuid} rw rootwait rootfstype=ext4 console=tty0 console=ttyTCU0,115200n8 net.ifnames=0 efi=noruntime loglevel=7 firmware_class.path=/usr/lib/firmware cma=512M modprobe.blacklist=host1x,host1x_fence,host1x_nvhost,nvmap,nvgpu,nvhwpm,nvidia,tegra_dce,tsecriscv,tegra_drm video=HDMI-A-1:e",
+  "kernel.cmdline_forbid": "video=efifb:off",
+  "kernel.modules_dirs": "5.10.216-tegra 6.18.63-xavier1 6.18.63-xavier3-gpu 7.3.6-xavier1-gpu",
+  "dt.model": "NVIDIA Jetson AGX Xavier Developer Kit",
+  "boot.root_partuuid": "@{boot.app_partuuid}",
+  "boot.root_dev": "nvme0n1p1",
+  "net.addr_assign_type": "0",
+  "emc.rate_hz": "1331200000",
+  "emc.pin_mhz": 1331,
+  "cpu.online": "0-7",
+  "services.extra": "xavier-emc-pin.service xavier-gpu-load.service",
+  "services.failed_allowed": "nvpmodel.service",
+  "display.modeset_classes": "1920x1080@60 3840x2160@30 3840x2160@60 1280x720@60"
+}

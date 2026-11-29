@@ -1,0 +1,29 @@
+# Maintainer: xavier_os <local>
+#
+# NVIDIA "CUDA Upgrade Package" 12.6 for Jetson (jetson/common apt feed, the one NVIDIA lists for JetPack 6.x): a user-mode libcuda.so.1 12.6
+# that sits on top of the R36.5.2 Jetson driver stack (l4t-r36-*). OPTIONAL on E3: nvidia-l4t-cuda 36.5.2 already carries a libcuda that is
+# newer than the CUDA 12.2 toolkit this OS ships; this package is the fallback / A-B variant (xavier-userland-select: R36_CUDA_COMPAT=12.6).
+# Installed under /usr/local/cuda-12.6/compat and NEVER added to /etc/ld.so.conf.d (it must not shadow libcuda for every process).
+# Distinct from cuda-compat-12-2 (R35 pairing, ../../cuda/cuda-compat-12-2).
+pkgname=cuda-compat-12-6
+pkgver=12.6.36890662
+pkgrel=1
+pkgdesc='CUDA 12.6 forward-compat driver libs (libcuda 12.6 over the R36.5.2 Jetson driver stack), Jetson aarch64'
+arch=(aarch64)
+url='https://docs.nvidia.com/deploy/cuda-compatibility/'
+license=(LicenseRef-NVIDIA-CUDA)
+depends=(l4t-r36-core glibc)
+# bsdtar/zstd/xz come with pacman (libarchive): no makedepends, see ../l4t-r36/PKGBUILD
+options=(!strip !debug !lto !emptydirs)
+_deb=cuda-compat-12-6_${pkgver}-1_arm64.deb
+source=("https://repo.download.nvidia.com/jetson/common/pool/main/c/cuda-compat/$_deb")
+noextract=("$_deb")
+sha256sums=('a5bc64122f78abd2e87cf4282803e40ccef3aae4362d1b8ae87914e2970adc4b')
+
+package() {
+  bsdtar -xOf "$srcdir/$_deb" 'data.tar.*' |
+    bsdtar -xpf - --no-same-owner -C "$pkgdir" --exclude '*/usr/share/doc*'
+  bsdtar -xOf "$srcdir/$_deb" 'data.tar.*' |
+    bsdtar -xOf - ./usr/share/doc/cuda-compat-12-6/copyright |
+    install -Dm644 /dev/stdin "$pkgdir/usr/share/licenses/$pkgname/copyright"
+}

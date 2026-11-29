@@ -1,0 +1,247 @@
+# Maintainer: Xavier OS <xavier-os@invalid>
+#
+# omarchy-lite: Omarchy 4.5.0's runtime without the Wayland desktop, for the
+# Jetson AGX Xavier (headless; see ../README.md for why and what is left out).
+#
+# Built from the pinned upstream release plus four patches (000*.patch, each a
+# `git format-patch` against v4.5.0, offered upstream under MIT). It replaces
+# the upstream `omarchy` + `omarchy-settings` pair and conflicts with them:
+# upstream's settings payload is boot-chain and desktop specific (Limine,
+# plymouth, SDDM, mkinitcpio hooks) and unsafe on an L4TLauncher machine.
+#
+# Versioning: pkgver is OUR version (0.1.0), not upstream's. The upstream
+# release it is built from is in _upstream/_commit below; bump pkgrel to
+# repackage, bump pkgver for a new upstream base or a patch-set change.
+pkgname=omarchy-lite
+pkgver=0.1.0
+pkgrel=1
+_upstream=4.5.0
+_commit=ac2690cd7be4f47e4a255f5e2e78d904d436b068
+pkgdesc='Headless Omarchy (terminal toolbox, themes, omarchy-* commands) for Jetson AGX Xavier; no Hyprland, Quickshell, SDDM or uwsm'
+arch=('aarch64')
+url='https://github.com/omacom/omarchy'
+license=('MIT')
+# One edition at a time: this package owns the files omarchy and
+# omarchy-settings would, and sets /etc/omarchy-edition to "server".
+conflicts=('omarchy' 'omarchy-dev' 'omarchy-settings' 'omarchy-settings-dev')
+# Hard depends are the server edition's list (install/omarchy-server.packages
+# in the patched tree) minus what Arch Linux ARM does not ship (ufw-docker,
+# below). `mise` comes from this repo's mise-bin package: Arch Linux ARM has no
+# mise. `nvim`/`vi` are not provided either, so neovim is a plain dependency.
+depends=(
+  'bash'
+  'bash-completion'
+  'bat'
+  'btop'
+  'curl'
+  'docker'
+  'docker-buildx'
+  'docker-compose'
+  'eza'
+  'fakeroot'
+  'fastfetch'
+  'fd'
+  'fzf'
+  'git'
+  'github-cli'
+  'gum'
+  'inetutils'
+  'inotify-tools'
+  'inxi'
+  'jq'
+  'lazydocker'
+  'lazygit'
+  'less'
+  'man-db'
+  'mise'
+  'neovim'
+  'networkmanager'
+  'openssh'
+  'pacman-contrib'
+  'perl'
+  'ripgrep'
+  'snapper'
+  'starship'
+  'sudo'
+  'tldr'
+  'tmux'
+  'ufw'
+  'unzip'
+  'usage'
+  'whois'
+  'zoxide'
+  'zram-generator'
+)
+optdepends=(
+  'omarchy-jetson-platform: boot entries, nvbootctrl verify and Tegra udev rules on a Jetson (required there)'
+  'omarchy-nvim: Omarchy'\''s Neovim distribution (not in Arch Linux ARM; from the omarchy repo)'
+  'ufw-docker: ufw rules that keep Docker-published ports behind the firewall (not in Arch Linux ARM)'
+)
+# User-editable files this package installs under /etc (kept on upgrade).
+backup=(
+  'etc/omarchy-edition'
+  'etc/fastfetch/config.jsonc'
+  'etc/gnupg/dirmngr.conf'
+  'etc/sysctl.d/90-omarchy-file-watchers.conf'
+  'etc/sysctl.d/99-omarchy-sysctl.conf'
+  'etc/sudoers.d/omarchy-passwd-tries'
+  'etc/sudoers.d/omarchy-sudo-timeout'
+  'etc/systemd/resolved.conf.d/10-disable-multicast.conf'
+  'etc/systemd/system.conf.d/10-faster-shutdown.conf'
+  'etc/systemd/system.conf.d/20-omarchy-nofile.conf'
+  'etc/systemd/system/docker.service.d/no-block-boot.conf'
+  'etc/systemd/system/user@.service.d/10-faster-shutdown.conf'
+  'etc/systemd/user.conf.d/20-omarchy-nofile.conf'
+)
+install=omarchy-lite.install
+
+# `omarchy-ac2690c.tar.gz` is GitHub's generated archive of the pinned commit.
+# GitHub does not promise byte-stable archives; if the sha256 ever drifts, the
+# content check is `git archive`-independent: compare the extracted tree with
+# `git -C omarchy diff --stat v4.5.0` (README, "Rebuilding the source pin").
+source=(
+  "omarchy-${_commit:0:7}.tar.gz::https://github.com/omacom/omarchy/archive/${_commit}.tar.gz"
+  '0001-aarch64-jetson-platform.patch'
+  '0002-omarchy-edition-and-server-packages.patch'
+  '0003-server-edition-update-and-theme-guards.patch'
+  '0004-omarchy-lite-package-name.patch'
+  '80-omarchy-lite.preset'
+)
+sha256sums=('9e50de71792bff128070905a48258171e5a482c540f515e96ced30a50f88ddc6'
+            '32a12865c7fb0482171bdeb91353149dbbed8f6a8ae267b346d614efe025efad'
+            '416f8659c96ce88bfe85c02d46bf0bb16d5db90cf65b282fd541bf94895961d3'
+            '65b9df01384fd3dc05e6be38e2f96bbcdd434cf5351e0eaf4a06cff28fce211a'
+            '5e74b244a087aae453ad16a34cc9fbb62098003ad608430217199c608451d0c6'
+            '2f1dfa0f7a0690a5d3fa3d46a5845dcb9f8c388fdf79c2cff2baceac5cb3d49d')
+
+# default/ subtrees that make sense without a desktop. Everything else under
+# default/ (hypr, sddm, plymouth, chromium, audio, fonts, ...) is not shipped.
+_default_keep=(agents bash bashrc gpg i18n omarchy pacman regions settings-runtime-profile snapper systemd themed)
+# config/ subtrees seeded into new users' ~/.config.
+_config_keep=(btop git herdr lazygit omarchy opencode starship.toml tmux)
+
+# OMARCHY_SRC=/path/to/patched/checkout makepkg  builds from a local tree
+# instead (the patches are then NOT applied: the tree is taken as is).
+_srcdir() {
+  if [[ -n ${OMARCHY_SRC:-} ]]; then
+    echo "$srcdir/omarchy-local"
+  else
+    echo "$srcdir/omarchy-${_commit}"
+  fi
+}
+
+prepare() {
+  if [[ -n ${OMARCHY_SRC:-} ]]; then
+    rm -rf "$srcdir/omarchy-local"
+    mkdir -p "$srcdir/omarchy-local"
+    cp -a "${OMARCHY_SRC}/." "$srcdir/omarchy-local/"
+    return
+  fi
+  cd "$(_srcdir)"
+  local patch
+  for patch in "$srcdir"/000*.patch; do
+    echo "Applying ${patch##*/}"
+    patch -Np1 -i "$patch"
+  done
+}
+
+package() {
+  cd "$(_srcdir)"
+
+  # Commands: everything in bin/ except the temporary passwordless-sudo grant
+  # helper, whose revocation hook and boot cleanup live in upstream's
+  # omarchy-settings and are not shipped here (the grant would never expire).
+  install -d "$pkgdir/usr/bin" "$pkgdir/usr/share/omarchy/bin"
+  local bin base
+  for bin in bin/*; do
+    [[ -f $bin ]] || continue
+    base=${bin##*/}
+    [[ $base != omarchy-sudo-passwordless ]] || continue
+    install -Dm755 "$bin" "$pkgdir/usr/bin/$base"
+    ln -s "/usr/bin/$base" "$pkgdir/usr/share/omarchy/bin/$base"
+  done
+
+  # Setup scripts and package lists (omarchy-pkg-defaults reads install/*.packages),
+  # themes, and the migration runner's tree.
+  cp -a install themes migrations "$pkgdir/usr/share/omarchy/"
+  install -Dm644 version "$pkgdir/usr/share/omarchy/version"
+  install -Dm644 logo.txt "$pkgdir/usr/share/omarchy/logo.txt"
+  install -Dm644 icon.txt "$pkgdir/usr/share/omarchy/icon.txt"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+
+  # default/: the headless subset.
+  install -d "$pkgdir/usr/share/omarchy/default"
+  local d
+  for d in "${_default_keep[@]}"; do
+    cp -a "default/$d" "$pkgdir/usr/share/omarchy/default/"
+  done
+  install -Dm644 default/snapper/root "$pkgdir/etc/snapper/config-templates/omarchy"
+  install -Dm644 default/systemd/zram-generator.conf.d/90-omarchy.conf \
+    "$pkgdir/usr/lib/systemd/zram-generator.conf.d/90-omarchy.conf"
+  install -Dm755 default/systemd/system-sleep/unmount-fuse \
+    "$pkgdir/usr/lib/systemd/system-sleep/unmount-fuse"
+  install -Dm644 default/omarchy/omarchy-menu.jsonc \
+    "$pkgdir/usr/share/omarchy/default/omarchy/omarchy-menu.jsonc"
+
+  # config/: the headless subset, under /usr/share/omarchy/config (what the
+  # omarchy-refresh-* commands copy from) and seeded into /etc/skel.
+  install -d "$pkgdir/usr/share/omarchy/config" "$pkgdir/etc/skel/.config"
+  for d in "${_config_keep[@]}"; do
+    cp -a "config/$d" "$pkgdir/usr/share/omarchy/config/"
+    cp -a "config/$d" "$pkgdir/etc/skel/.config/"
+  done
+  # The shell's settings file is not part of a headless install.
+  rm -f "$pkgdir/usr/share/omarchy/config/omarchy/shell.json" \
+    "$pkgdir/etc/skel/.config/omarchy/shell.json"
+  install -Dm644 logo.txt "$pkgdir/etc/skel/.config/omarchy/branding/screensaver.txt"
+  install -Dm644 icon.txt "$pkgdir/etc/skel/.config/omarchy/branding/about.txt"
+
+  # Fresh users are already on this build's layout: seed the migration
+  # markers through /etc/skel, as upstream does. Existing users keep their own.
+  install -d "$pkgdir/etc/skel/.local/state/omarchy/migrations"
+  local migration
+  for migration in migrations/*.sh; do
+    touch "$pkgdir/etc/skel/.local/state/omarchy/migrations/${migration##*/}"
+  done
+
+  # /etc: a curated subset of upstream's etc/ (the rest is desktop, Limine,
+  # mkinitcpio, plymouth, cups or x86 specific; see README).
+  install -d -m750 "$pkgdir/etc/sudoers.d"
+  local f
+  for f in \
+    etc/fastfetch/config.jsonc \
+    etc/gnupg/dirmngr.conf \
+    etc/mise/conf.d/omarchy.toml \
+    etc/profile.d/omarchy.sh \
+    etc/sysctl.d/90-omarchy-file-watchers.conf \
+    etc/sysctl.d/99-omarchy-sysctl.conf \
+    etc/systemd/resolved.conf.d/10-disable-multicast.conf \
+    etc/systemd/system.conf.d/10-faster-shutdown.conf \
+    etc/systemd/system.conf.d/20-omarchy-nofile.conf \
+    etc/systemd/system/docker.service.d/no-block-boot.conf \
+    etc/systemd/system/user@.service.d/10-faster-shutdown.conf \
+    etc/systemd/user.conf.d/20-omarchy-nofile.conf; do
+    install -Dm644 "$f" "$pkgdir/$f"
+  done
+  install -m440 etc/sudoers.d/omarchy-passwd-tries etc/sudoers.d/omarchy-sudo-timeout \
+    -t "$pkgdir/etc/sudoers.d"
+  printf 'server\n' >"$pkgdir/etc/omarchy-edition"
+  chmod 644 "$pkgdir/etc/omarchy-edition"
+
+  # Docker's daemon.json and the resolved stub listener that goes with it
+  # (172.17.0.1) are NOT installed live: /etc/docker/daemon.json is shared with
+  # the NVIDIA container runtime configuration, which another package owns.
+  # They ship as reference for the image builder to merge.
+  install -Dm644 etc/docker/daemon.json "$pkgdir/usr/share/omarchy/docker/daemon.json"
+  install -Dm644 etc/systemd/resolved.conf.d/20-docker-dns.conf \
+    "$pkgdir/usr/share/omarchy/docker/20-docker-dns.conf"
+
+  # /etc/skel/.bashrc is not ours to own (the filesystem package does); the
+  # scriptlet copies it, like upstream's omarchy-settings does.
+  install -Dm644 default/bashrc "$pkgdir/usr/share/omarchy/etc-overrides/dot.bashrc"
+
+  # Services the headless edition wants on; applied by `systemctl preset-all`
+  # in the image builder (pacman never runs presets by itself).
+  install -Dm644 "$srcdir/80-omarchy-lite.preset" \
+    "$pkgdir/usr/lib/systemd/system-preset/80-omarchy-lite.preset"
+}

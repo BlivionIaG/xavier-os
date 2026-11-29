@@ -1,0 +1,249 @@
+---
+- name: Assert the target is Arch Linux (ARM)
+  ansible.builtin.assert:
+    that: ansible_facts['os_family'] == 'Archlinux'
+    fail_msg: "xavier_base targets Arch Linux ARM (pacman); this host reports {{ ansible_facts['os_family'] }}"
+    quiet: true
+
+- name: Required base packages are installed (pacman -Q; installing them is the rootfs build's job)
+  ansible.builtin.command: pacman -Q {{ item }}
+  loop: "{{ xavier_base_required_packages }}"
+  register: xavier_base_pkgq
+  changed_when: false
+  failed_when: xavier_base_pkgq.rc != 0
+  check_mode: false
+
+# ---- identity --------------------------------------------------------------------------------------------------------------------
+- name: Hostname file
+  ansible.builtin.copy:
+    content: "{{ xavier_hostname }}\n"
+    dest: /etc/hostname
+    owner: root
+    group: root
+    mode: "0644"
+    unsafe_writes: "{{ xavier_in_container }}"   # /etc/hostname is a docker bind mount: rename(2) onto it fails; atomic replace everywhere else
+
+- name: Running hostname
+  ansible.builtin.hostname:
+    name: "{{ xavier_hostname }}"
+    use: systemd
+  when: not xavier_in_container
+
+- name: Hosts file carries the 127.0.1.1 alias
+  ansible.builtin.lineinfile:
+    path: /etc/hosts
+    regexp: '^127\.0\.1\.1\s'
+    line: "127.0.1.1 {{ xavier_hostname }}"
+    create: true
+    unsafe_writes: "{{ xavier_in_container }}"   # /etc/hosts is a docker bind mount: rename(2) onto it fails; atomic replace everywhere else
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Timezone
+  ansible.builtin.file:
+    src: "/usr/share/zoneinfo/{{ xavier_timezone }}"
+    dest: /etc/localtime
+    state: link
+    force: true
+
+- name: Locale is enabled in locale.gen
+  ansible.builtin.lineinfile:
+    path: /etc/locale.gen
+    regexp: '^#?\s*{{ xavier_locale | regex_escape }}\b'
+    line: "{{ xavier_locale }} UTF-8"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Generate locales
+
+- name: Default locale
+  ansible.builtin.copy:
+    content: "LANG={{ xavier_locale }}\n"
+    dest: /etc/locale.conf
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Machine-id exists and is not empty (read only, systemd creates it at first boot)
+  ansible.builtin.stat:
+    path: /etc/machine-id
+  register: xavier_base_machine_id
+
+- name: Warn when machine-id is empty
+  ansible.builtin.debug:
+    msg: "WARN: /etc/machine-id is empty or missing; it is generated at the next boot"
+  when: not xavier_base_machine_id.stat.exists or xavier_base_machine_id.stat.size == 0
+
+# ---- user ------------------------------------------------------------------------------------------------------------------------
+- name: Groups the L4T userland expects
+  ansible.builtin.group:
+    name: "{{ item }}"
+    state: present
+  loop: "{{ xavier_extra_groups }}"
+
+- name: Primary user (password state untouched)
+  ansible.builtin.user:
+    name: "{{ xavier_user }}"
+    uid: "{{ xavier_uid }}"
+    shell: "{{ xavier_user_shell }}"
+    groups: "{{ xavier_user_groups }}"
+    append: true
+    create_home: true
+
+- name: ~/.ssh
+  ansible.builtin.file:
+    path: "/home/{{ xavier_user }}/.ssh"
+    state: directory
+    owner: "{{ xavier_user }}"
+    group: "{{ xavier_user }}"
+    mode: "0700"
+  when: xavier_authorized_keys | length > 0
+
+- name: Authorized_keys carries the supplied public keys
+  ansible.builtin.lineinfile:
+    path: "/home/{{ xavier_user }}/.ssh/authorized_keys"
+    line: "{{ item }}"
+    create: true
+    owner: "{{ xavier_user }}"
+    group: "{{ xavier_user }}"
+    mode: "0600"
+  loop: "{{ xavier_authorized_keys }}"
+  no_log: true
+
+- name: Sudoers drop-in
+  ansible.builtin.copy:
+    content: "{{ xavier_user }} ALL=(ALL:ALL) NOPASSWD: ALL\n"
+    dest: "/etc/sudoers.d/10-{{ xavier_user }}"
+    owner: root
+    group: root
+    mode: "0440"
+    validate: /usr/bin/visudo -cf %s
+  when: xavier_sudo_nopasswd
+
+# ---- zram, ssh ---------------------------------------------------------------------------------------------------------------------
+- name: Zram swap (zram-generator)
+  ansible.builtin.copy:
+    content: |
+      [zram0]
+      zram-size = {{ xavier_zram_size }}
+      compression-algorithm = zstd
+    dest: /etc/systemd/zram-generator.conf
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Drop-in for the sshd password policy (only when set to yes or no)
+  ansible.builtin.copy:
+    content: |
+      PermitRootLogin no
+      PasswordAuthentication {{ xavier_sshd_password_auth }}
+      KbdInteractiveAuthentication {{ xavier_sshd_password_auth }}
+    dest: /etc/ssh/sshd_config.d/10-xavier.conf
+    owner: root
+    group: root
+    mode: "0644"
+    validate: /usr/bin/sshd -t -f %s
+  when: xavier_sshd_password_auth in ['yes', 'no']
+  notify: Restart sshd
+
+- name: Effective sshd PasswordAuthentication (report only)
+  ansible.builtin.command: sshd -T
+  register: xavier_base_sshd
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Warn that sshd accepts password logins (accepted risk)
+  ansible.builtin.debug:
+    msg: >-
+      WARN: sshd accepts password logins (accepted risk, owner decision 2026-11-12;
+      set xavier_sshd_password_auth to "no" to harden)
+  when: "'passwordauthentication yes' in (xavier_base_sshd.stdout | lower)"
+
+- name: Report the sshd password policy when it is not "yes"
+  ansible.builtin.debug:
+    msg: "sshd policy: {{ xavier_base_sshd.stdout_lines | select('match', '(?i)^passwordauthentication') | list }}"
+  when: "'passwordauthentication yes' not in (xavier_base_sshd.stdout | lower)"
+
+# ---- hardening, journald, CVE watch, container CDI ---------------------------------------------------------------------------------
+- name: Parent directories for Xavier base drop-ins and helpers
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - /etc/sysctl.d
+    - /etc/systemd/journald.conf.d
+    - /etc/systemd/system/docker.service.d
+    - /etc/containers/containers.conf.d
+    - /usr/local/bin
+    - /usr/local/lib/xavier-containers
+
+- name: Deploy kernel hardening sysctl drop-in
+  ansible.builtin.copy:
+    src: "{{ xavier_os_dir }}/files/90-xavier-hardening.conf"
+    dest: /etc/sysctl.d/90-xavier-hardening.conf
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Deploy journald disk cap drop-in
+  ansible.builtin.copy:
+    src: "{{ xavier_os_dir }}/files/20-xavier-journald.conf"
+    dest: /etc/systemd/journald.conf.d/20-xavier-journald.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart journald
+
+- name: Deploy xavier-cve-watch script
+  ansible.builtin.copy:
+    src: "{{ xavier_os_dir }}/files/xavier-cve-watch"
+    dest: /usr/local/bin/xavier-cve-watch
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Deploy xavier-cve-watch systemd units
+  ansible.builtin.copy:
+    src: "{{ xavier_os_dir }}/files/{{ item }}"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - xavier-cve-watch.service
+    - xavier-cve-watch.timer
+  notify: Reload systemd manager
+
+- name: Deploy Podman CDI helper script
+  ansible.builtin.copy:
+    src: "{{ xavier_os_dir }}/scripts/containers/publish_podman_cdi.sh"
+    dest: /usr/local/lib/xavier-containers/publish_podman_cdi.sh
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Deploy Docker/Podman CDI configuration and units
+  ansible.builtin.copy:
+    src: "{{ xavier_os_dir }}/files/{{ item.src }}"
+    dest: "{{ item.dest }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - { src: xavier-podman-cdi.service, dest: /etc/systemd/system/xavier-podman-cdi.service }
+    - { src: 92-xavier-docker-cdi-nvml.conf, dest: /etc/systemd/system/docker.service.d/92-xavier-docker-cdi-nvml.conf }
+    - { src: 90-xavier-podman-cdi.conf, dest: /etc/containers/containers.conf.d/90-xavier-podman-cdi.conf }
+  notify: Reload systemd manager
+
+# ---- services ----------------------------------------------------------------------------------------------------------------------
+- name: Base services enabled
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: true
+  loop: "{{ xavier_services_enabled }}"
+  when: not xavier_in_container

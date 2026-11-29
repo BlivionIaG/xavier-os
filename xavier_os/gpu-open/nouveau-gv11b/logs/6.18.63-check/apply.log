@@ -1,0 +1,6 @@
+== apply 0001-drm-nouveau-device-Unlink-and-tear-down-on-ctor-fail.patch
+patching file drivers/gpu/drm/nouveau/nvkm/engine/device/base.c
+== apply 0002-drm-nouveau-device-Identify-GV11B-Tegra194-chipset-0.patch
+patching file drivers/gpu/drm/nouveau/nvkm/engine/device/base.c
+== apply 0003-drm-nouveau-platform-Match-nvidia-gv11b-Tegra194.patch
+patching file drivers/gpu/drm/nouveau/nouveau_platform.c

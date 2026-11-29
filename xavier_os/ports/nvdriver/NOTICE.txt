@@ -1,0 +1,46 @@
+QuixiAI/nvdriver Dual-Bus ARM64 Port (PCIe + Tegra194 GV11B) Notice and Attribution
+====================================================================================
+
+Upstream project: https://github.com/QuixiAI/nvdriver
+Pinned upstream commit: 4e77c1b9a13a581e73143428e0cca0369beca0b1
+Port adaptation scope:
+1. `patches/0001-arm64-pcie-xavier-support.patch`: ARM64 (AArch64) PCIe and
+   Linux 7.3.6 Kbuild compatibility support (`no_llseek` -> `nonseekable_open`,
+   `vm_flags_set`/`vm_flags_clear`, `PCI_IRQ_INTX`, `timer_container_of`/
+   `hrtimer_setup`, `MAX_PAGE_ORDER`, ARM64 `rom_fw_adapter` WB handling).
+2. `patches/0002-tegra194-gv11b-igpu-platform.patch`: Tegra194 internal GV11B
+   (`0x15b`, `sm_72`, `nvidia,gv11b`, unified `SYSMEM`) chip identity, MMU
+   `VoltaIntegrated` PTE support, `#![no_std]` firmware descriptor validators,
+   bus-agnostic `rmapi_node` registration/reader hooks, and opt-in Linux
+   `platform_driver` C shim (`tegra_gv11b=1`).
+3. `gv11b_bridge/`: MIT/Apache-compatible userspace compute bridge driving
+   `nv_rs_core` over Linux `/dev/nvgpu/igpu0/*` and `/dev/nvmap`.
+4. `kbuild_736_check.sh`: reproducible Linux 7.3.6 ARM64 `.ko` Kbuild,
+   `tools/check_kernel_module.py`, `modinfo`, and `/proc/kallsyms` ksymtab audit.
+
+Upstream License & Attribution (from QuixiAI/nvdriver NOTICE.txt):
+------------------------------------------------------------------
+This reconstruction includes data derived from the supplied NVIDIA580.178.04
+package and interface definitions from its matching open-kernel source tag.
+Source identities and hashes are retained with the ABI fixtures and reports.
+The supported-product metadata license is in licenses/supported-gpus.txt.
+NVIDIA class headers used by the external C oracle retain their original
+copyright notices in the evidence tree. They are not copied into this project.
+The kernel C shim declares GPL licensing. This repository does not contain
+NVIDIA's proprietary RM object, libcuda, or firmware binaries.
+
+Kernel Module License (GPL-2.0):
+--------------------------------
+The Linux kernel C shim (`kernel-open/nvidia/*`) is licensed under GPL-2.0
+(`SPDX-License-Identifier: GPL-2.0`). All port adaptations in
+`patches/0001-arm64-pcie-xavier-support.patch` and
+`patches/0002-tegra194-gv11b-igpu-platform.patch` preserve upstream GPL-2.0
+licensing and QuixiAI attribution.
+
+Boundary Notice:
+----------------
+Full Linux 7.3.6-xavier1-gpu `nvidia_rs.ko` Kbuild linking and `check_kernel_module.py`
+static verification pass against the 7.3.6 ARM64 kernel ABI (`sig_enforce=Y` module
+loading requires the offline kernel module-signing key `/keys/xavier-module-signing.pem`,
+and `nvgpu.ko` is not unbound here). This port contains no NVIDIA proprietary binaries
+or firmware blobs.

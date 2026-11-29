@@ -1,0 +1,15 @@
+{
+  "_comment": "Entry arch-mainline-L2 (menu 3): mainline 6.18.63-xavier1 with the display (tegra-drm/host1x), cma=256M, EMC pinned at 1331 MHz by xavier-emc-pin, MAC pinned by 10-eth0.link. Sources: report 15 section 14 (E2a PASS), post-e2-20261112.txt.",
+  "kernel.release": "6.18.63-xavier1",
+  "kernel.cmdline_expect": "root=PARTUUID=@{boot.app_partuuid} rw rootwait rootfstype=ext4 console=ttyTCU0,115200n8 net.ifnames=0 efi=noruntime cma=256M",
+  "kernel.cmdline_forbid": "modprobe.blacklist=tegra_drm,host1x video=efifb:off",
+  "dt.model": "NVIDIA Jetson AGX Xavier Developer Kit",
+  "boot.root_partuuid": "@{boot.app_partuuid}",
+  "boot.root_dev": "nvme0n1p1",
+  "net.addr_assign_type": "3",
+  "emc.rate_hz": "1331200000",
+  "emc.pin_mhz": 1331,
+  "cpu.online": "0-7",
+  "services.extra": "xavier-emc-pin.service",
+  "services.failed_allowed": "nvpmodel.service"
+}

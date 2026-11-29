@@ -1,0 +1,306 @@
+From 8bdfd7fa2ba6ac94dd3906d96c45af4204656f01 Mon Sep 17 00:00:00 2001
+From: OmarchyDesktop <omarchydesktop@xavier.local>
+Date: Wed, 11 Nov 2026 17:38:50 +0100
+Subject: [PATCH] List Arch Linux ARM first, at its current state, in the
+ Jetson's pacman.conf
+
+The Jetson needs Hyprland 0.57 or newer: 0.56 classifies a software renderer
+by DRM driver name, and tegra-drm is not one it knows, so a CPU-rendered
+session there tears and draws incomplete frames (hyprwm/Hyprland#16343, in
+0.57.0). Omarchy's stable channel carries 0.56.2, paired with a snapshot of
+Arch Linux ARM from before 0.57, and its repository is listed first, so the
+newer packages cannot be had.
+
+The Jetson gets templates of its own: Arch Linux ARM first, from Omarchy's
+current mirror on every channel, and Omarchy last, supplying what Arch Linux
+ARM lacks. Omarchy's aquamarine and hyprland (one release behind) no longer
+shadow Arch Linux ARM's. Mixing Omarchy's stable repository first with the
+current Arch Linux ARM is not an option: libaquamarine.so and libhyprgraphics.so
+differ between the two, and the transaction is refused.
+---
+ default/pacman/aarch64-jetson/mirrorlist-edge |  5 +++
+ default/pacman/aarch64-jetson/mirrorlist-rc   |  5 +++
+ .../pacman/aarch64-jetson/mirrorlist-stable   |  5 +++
+ .../pacman/aarch64-jetson/pacman-edge.conf    | 38 +++++++++++++++++++
+ default/pacman/aarch64-jetson/pacman-rc.conf  | 38 +++++++++++++++++++
+ .../pacman/aarch64-jetson/pacman-stable.conf  | 38 +++++++++++++++++++
+ install/helpers/pacman.sh                     | 11 +++---
+ test/shell.d/channel-switch-test.sh           |  4 +-
+ test/shell.d/pacman-templates-test.sh         | 10 +++--
+ test/shell.d/region-pacman-test.sh            |  2 +-
+ 10 files changed, 145 insertions(+), 11 deletions(-)
+ create mode 100644 default/pacman/aarch64-jetson/mirrorlist-edge
+ create mode 100644 default/pacman/aarch64-jetson/mirrorlist-rc
+ create mode 100644 default/pacman/aarch64-jetson/mirrorlist-stable
+ create mode 100644 default/pacman/aarch64-jetson/pacman-edge.conf
+ create mode 100644 default/pacman/aarch64-jetson/pacman-rc.conf
+ create mode 100644 default/pacman/aarch64-jetson/pacman-stable.conf
+
+diff --git a/default/pacman/aarch64-jetson/mirrorlist-edge b/default/pacman/aarch64-jetson/mirrorlist-edge
+new file mode 100644
+index 0000000..8251685
+--- /dev/null
++++ b/default/pacman/aarch64-jetson/mirrorlist-edge
+@@ -0,0 +1,5 @@
++# Omarchy's mirror of Arch Linux ARM as it is today, over HTTPS since the
++# repository databases are unsigned. It keeps Arch Linux ARM's $arch/$repo
++# layout. The Jetson takes this one on every channel, not the stable and rc
++# channels' older snapshots: the Jetson needs the Hyprland 0.57 stack in it.
++Server = https://arm-mirror.omarchy.org/$arch/$repo
+diff --git a/default/pacman/aarch64-jetson/mirrorlist-rc b/default/pacman/aarch64-jetson/mirrorlist-rc
+new file mode 100644
+index 0000000..8251685
+--- /dev/null
++++ b/default/pacman/aarch64-jetson/mirrorlist-rc
+@@ -0,0 +1,5 @@
++# Omarchy's mirror of Arch Linux ARM as it is today, over HTTPS since the
++# repository databases are unsigned. It keeps Arch Linux ARM's $arch/$repo
++# layout. The Jetson takes this one on every channel, not the stable and rc
++# channels' older snapshots: the Jetson needs the Hyprland 0.57 stack in it.
++Server = https://arm-mirror.omarchy.org/$arch/$repo
+diff --git a/default/pacman/aarch64-jetson/mirrorlist-stable b/default/pacman/aarch64-jetson/mirrorlist-stable
+new file mode 100644
+index 0000000..8251685
+--- /dev/null
++++ b/default/pacman/aarch64-jetson/mirrorlist-stable
+@@ -0,0 +1,5 @@
++# Omarchy's mirror of Arch Linux ARM as it is today, over HTTPS since the
++# repository databases are unsigned. It keeps Arch Linux ARM's $arch/$repo
++# layout. The Jetson takes this one on every channel, not the stable and rc
++# channels' older snapshots: the Jetson needs the Hyprland 0.57 stack in it.
++Server = https://arm-mirror.omarchy.org/$arch/$repo
+diff --git a/default/pacman/aarch64-jetson/pacman-edge.conf b/default/pacman/aarch64-jetson/pacman-edge.conf
+new file mode 100644
+index 0000000..679ff04
+--- /dev/null
++++ b/default/pacman/aarch64-jetson/pacman-edge.conf
+@@ -0,0 +1,38 @@
++# See the pacman.conf(5) manpage for option and repository directives
++# Arch Linux ARM provides the aarch64 repositories used below.
++
++[options]
++Color
++ILoveCandy
++VerbosePkgLists
++HoldPkg = pacman glibc
++Architecture = auto
++CheckSpace
++ParallelDownloads = 5
++DownloadUser = alpm
++
++# By default, pacman accepts packages signed by keys that its local keyring
++# trusts (see pacman-key and its man page), as well as unsigned packages.
++SigLevel = Required DatabaseOptional
++LocalFileSigLevel = Optional
++
++# pacman searches repositories in the order defined here. Arch Linux ARM comes
++# first on the Jetson, and Omarchy supplies what Arch Linux ARM lacks. The
++# Jetson needs Hyprland 0.57 or newer: 0.56 (Omarchy's stable repository, with
++# the Arch Linux ARM snapshot its stable channel pairs with it) classifies a
++# software renderer by DRM driver name, and tegra-drm's name is not one of
++# them. Omarchy's own aquamarine and hyprland come with that older snapshot,
++# so they must not shadow Arch Linux ARM's, which is why Omarchy is last. A
++# dependency that needs Omarchy's build of a name Arch Linux ARM also has
++# (quickshell's patched release) says so with a version.
++[core]
++Include = /etc/pacman.d/mirrorlist
++
++[extra]
++Include = /etc/pacman.d/mirrorlist
++
++[alarm]
++Include = /etc/pacman.d/mirrorlist
++
++[omarchy]
++Server = https://pkgs.omarchy.org/edge/$arch
+diff --git a/default/pacman/aarch64-jetson/pacman-rc.conf b/default/pacman/aarch64-jetson/pacman-rc.conf
+new file mode 100644
+index 0000000..3b4ead6
+--- /dev/null
++++ b/default/pacman/aarch64-jetson/pacman-rc.conf
+@@ -0,0 +1,38 @@
++# See the pacman.conf(5) manpage for option and repository directives
++# Arch Linux ARM provides the aarch64 repositories used below.
++
++[options]
++Color
++ILoveCandy
++VerbosePkgLists
++HoldPkg = pacman glibc
++Architecture = auto
++CheckSpace
++ParallelDownloads = 5
++DownloadUser = alpm
++
++# By default, pacman accepts packages signed by keys that its local keyring
++# trusts (see pacman-key and its man page), as well as unsigned packages.
++SigLevel = Required DatabaseOptional
++LocalFileSigLevel = Optional
++
++# pacman searches repositories in the order defined here. Arch Linux ARM comes
++# first on the Jetson, and Omarchy supplies what Arch Linux ARM lacks. The
++# Jetson needs Hyprland 0.57 or newer: 0.56 (Omarchy's stable repository, with
++# the Arch Linux ARM snapshot its stable channel pairs with it) classifies a
++# software renderer by DRM driver name, and tegra-drm's name is not one of
++# them. Omarchy's own aquamarine and hyprland come with that older snapshot,
++# so they must not shadow Arch Linux ARM's, which is why Omarchy is last. A
++# dependency that needs Omarchy's build of a name Arch Linux ARM also has
++# (quickshell's patched release) says so with a version.
++[core]
++Include = /etc/pacman.d/mirrorlist
++
++[extra]
++Include = /etc/pacman.d/mirrorlist
++
++[alarm]
++Include = /etc/pacman.d/mirrorlist
++
++[omarchy]
++Server = https://pkgs.omarchy.org/rc/$arch
+diff --git a/default/pacman/aarch64-jetson/pacman-stable.conf b/default/pacman/aarch64-jetson/pacman-stable.conf
+new file mode 100644
+index 0000000..9fe5cd2
+--- /dev/null
++++ b/default/pacman/aarch64-jetson/pacman-stable.conf
+@@ -0,0 +1,38 @@
++# See the pacman.conf(5) manpage for option and repository directives
++# Arch Linux ARM provides the aarch64 repositories used below.
++
++[options]
++Color
++ILoveCandy
++VerbosePkgLists
++HoldPkg = pacman glibc
++Architecture = auto
++CheckSpace
++ParallelDownloads = 5
++DownloadUser = alpm
++
++# By default, pacman accepts packages signed by keys that its local keyring
++# trusts (see pacman-key and its man page), as well as unsigned packages.
++SigLevel = Required DatabaseOptional
++LocalFileSigLevel = Optional
++
++# pacman searches repositories in the order defined here. Arch Linux ARM comes
++# first on the Jetson, and Omarchy supplies what Arch Linux ARM lacks. The
++# Jetson needs Hyprland 0.57 or newer: 0.56 (Omarchy's stable repository, with
++# the Arch Linux ARM snapshot its stable channel pairs with it) classifies a
++# software renderer by DRM driver name, and tegra-drm's name is not one of
++# them. Omarchy's own aquamarine and hyprland come with that older snapshot,
++# so they must not shadow Arch Linux ARM's, which is why Omarchy is last. A
++# dependency that needs Omarchy's build of a name Arch Linux ARM also has
++# (quickshell's patched release) says so with a version.
++[core]
++Include = /etc/pacman.d/mirrorlist
++
++[extra]
++Include = /etc/pacman.d/mirrorlist
++
++[alarm]
++Include = /etc/pacman.d/mirrorlist
++
++[omarchy]
++Server = https://pkgs.omarchy.org/stable/$arch
+diff --git a/install/helpers/pacman.sh b/install/helpers/pacman.sh
+index 1d3691c..acc0c2d 100644
+--- a/install/helpers/pacman.sh
++++ b/install/helpers/pacman.sh
+@@ -8,11 +8,12 @@
+ omarchy_pacman_templates() {
+   case ${1:-} in
+     x86) echo "$OMARCHY_PATH/default/pacman" ;;
+-    aarch64 | aarch64-apple) echo "$OMARCHY_PATH/default/pacman/$1" ;;
+-    # Snapdragon, the N1x, the GB10 and the Jetson use Arch Linux ARM and
+-    # Omarchy's aarch64 repository like any other ARM machine, so they share
+-    # its templates.
+-    aarch64-qualcomm | aarch64-n1x | aarch64-gb10 | aarch64-jetson) echo "$OMARCHY_PATH/default/pacman/aarch64" ;;
++    aarch64 | aarch64-apple | aarch64-jetson) echo "$OMARCHY_PATH/default/pacman/$1" ;;
++    # Snapdragon, the N1x and the GB10 use Arch Linux ARM and Omarchy's aarch64
++    # repository like any other ARM machine, so they share its templates. The
++    # Jetson lists Arch Linux ARM, at its current state, before Omarchy (see
++    # its templates).
++    aarch64-qualcomm | aarch64-n1x | aarch64-gb10) echo "$OMARCHY_PATH/default/pacman/aarch64" ;;
+     *)
+       echo "Error: Unknown platform '${1:-}'." >&2
+       return 1
+diff --git a/test/shell.d/channel-switch-test.sh b/test/shell.d/channel-switch-test.sh
+index 709b342..63a5cd1 100755
+--- a/test/shell.d/channel-switch-test.sh
++++ b/test/shell.d/channel-switch-test.sh
+@@ -67,9 +67,9 @@ done
+ 
+ # Every aarch64 platform switches to all four channels, copying its own
+ # templates.
+-for platform in aarch64 aarch64-apple; do
++for platform in aarch64 aarch64-apple aarch64-jetson; do
+   case $platform in
+-    aarch64-apple) templates=default/pacman/aarch64-apple channels="stable rc edge dev" ;;
++    aarch64-apple | aarch64-jetson) templates=default/pacman/$platform channels="stable rc edge dev" ;;
+     *) templates=default/pacman/aarch64 channels="stable rc edge dev" ;;
+   esac
+   for channel in $channels; do
+diff --git a/test/shell.d/pacman-templates-test.sh b/test/shell.d/pacman-templates-test.sh
+index c7cdcbf..d710ba2 100755
+--- a/test/shell.d/pacman-templates-test.sh
++++ b/test/shell.d/pacman-templates-test.sh
+@@ -15,7 +15,7 @@ trap 'rm -rf "$work"' EXIT
+ export OMARCHY_PATH="$ROOT"
+ source "$ROOT/install/helpers/pacman.sh"
+ 
+-platforms="x86 aarch64 aarch64-apple"
++platforms="x86 aarch64 aarch64-apple aarch64-jetson"
+ channels_for() {
+   echo "stable rc edge"
+ }
+@@ -25,7 +25,8 @@ channels_for() {
+ [[ $(omarchy_pacman_templates x86) == "$ROOT/default/pacman" ]] || fail "x86 keeps its templates where they were"
+ [[ $(omarchy_pacman_templates aarch64) == "$ROOT/default/pacman/aarch64" ]] || fail "plain aarch64 uses the aarch64 templates"
+ [[ $(omarchy_pacman_templates aarch64-apple) == "$ROOT/default/pacman/aarch64-apple" ]] || fail "Apple Silicon uses its own templates"
+-for platform in aarch64-qualcomm aarch64-n1x aarch64-gb10 aarch64-jetson; do
++[[ $(omarchy_pacman_templates aarch64-jetson) == "$ROOT/default/pacman/aarch64-jetson" ]] || fail "the Jetson uses its own templates"
++for platform in aarch64-qualcomm aarch64-n1x aarch64-gb10; do
+   [[ $(omarchy_pacman_templates "$platform") == "$ROOT/default/pacman/aarch64" ]] || fail "$platform shares the aarch64 templates"
+   [[ $(omarchy_pacman_default_channel "$platform") == stable ]] || fail "$platform defaults to stable"
+ done
+@@ -56,6 +57,7 @@ for platform in $platforms; do
+       x86) expected="omarchy core extra multilib " ;;
+       aarch64) expected="omarchy core extra alarm " ;;
+       aarch64-apple) expected="omarchy asahi-alarm core extra alarm " ;;
++      aarch64-jetson) expected="core extra alarm omarchy " ;;
+     esac
+     [[ $list == "$expected" ]] || fail "$platform $channel: repositories in order" "$list"
+     # $arch stays literal: pacman fills it in on the machine.
+@@ -68,7 +70,8 @@ for platform in $platforms; do
+       x86) host=mirror.omarchy.org layout='$repo/os/$arch' ;;
+       *) host=arm-mirror.omarchy.org layout='$arch/$repo' ;;
+     esac
+-    [[ $channel == "edge" ]] || host=${host/mirror/$channel-mirror}
++    # The Jetson takes Arch Linux ARM's current state on every channel.
++    [[ $channel == "edge" || $platform == aarch64-jetson ]] || host=${host/mirror/$channel-mirror}
+     mirror=$(sed -n 's/^Server = //p' "$templates/mirrorlist-$channel")
+     [[ $mirror == "https://$host/$layout" ]] || fail "$platform $channel: the $channel Arch mirror" "$mirror"
+   done
+@@ -162,6 +165,7 @@ for platform in $platforms; do
+     x86) templates=$SUDO_TEST_ROOT/default/pacman ;;
+     aarch64) templates=$SUDO_TEST_ROOT/default/pacman/aarch64 ;;
+     aarch64-apple) templates=$SUDO_TEST_ROOT/default/pacman/aarch64-apple ;;
++    aarch64-jetson) templates=$SUDO_TEST_ROOT/default/pacman/aarch64-jetson ;;
+   esac
+   # No channel named refreshes to the platform's default one.
+   for channel in $(channels_for "$platform") ""; do
+diff --git a/test/shell.d/region-pacman-test.sh b/test/shell.d/region-pacman-test.sh
+index 60df7d4..df406d0 100644
+--- a/test/shell.d/region-pacman-test.sh
++++ b/test/shell.d/region-pacman-test.sh
+@@ -104,7 +104,7 @@ pass "render rejects channels without pacman templates"
+ 
+ # The China profile's mirrors are x86 repositories, so an ARM platform keeps its
+ # own channel templates in that region.
+-for platform in aarch64 aarch64-apple; do
++for platform in aarch64 aarch64-apple aarch64-jetson; do
+   for channel in stable rc edge; do
+     templates="$ROOT/default/pacman/$platform"
+     if [[ -f $templates/pacman-$channel.conf ]]; then
+-- 
+2.55.0
+

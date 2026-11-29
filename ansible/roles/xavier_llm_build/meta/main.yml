@@ -1,0 +1,18 @@
+---
+galaxy_info:
+  role_name: xavier_llm_build
+  author: xavier contributors
+  description: Build llama.cpp natively on the Jetson AGX Xavier with sm_72 CUDA support.
+  license: MIT
+  min_ansible_version: "2.14"
+  platforms:
+    - name: Ubuntu
+      versions:
+        - focal
+  galaxy_tags:
+    - jetson
+    - nvidia
+    - llama-cpp
+    - sm_72
+    - volta
+dependencies: []

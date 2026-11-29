@@ -1,0 +1,397 @@
+# Maintainer: Xavier OS <xavier-os@invalid>
+#
+# omarchy-desktop: the full Omarchy 4.5.0 desktop (Hyprland, Quickshell, SDDM,
+# uwsm, the omarchy-* commands, themes, the settings payload) for the Jetson AGX
+# Xavier running a mainline kernel, where Hyprland renders on the CPU (Mesa
+# llvmpipe over tegra-drm KMS). See ../../../docs/research/omarchy-port/10-omarchy-full-desktop.md
+# and README.md here.
+#
+# Same construction as ../omarchy/omarchy-lite: the pinned upstream release plus
+# a patch series (0001-0004 are omarchy-lite's, shared by symlink; 0005-0012 are
+# this edition's), replacing upstream's `omarchy` + `omarchy-settings` pair,
+# because upstream's settings payload carries Limine, plymouth and mkinitcpio
+# assumptions that are unsafe on an L4TLauncher machine.
+#
+# Versioning: pkgver is OUR version, not upstream's.
+pkgname=omarchy-desktop
+pkgver=0.1.0
+pkgrel=5
+_upstream=4.5.0
+_commit=ac2690cd7be4f47e4a255f5e2e78d904d436b068
+pkgdesc='Omarchy desktop (Hyprland, Quickshell, SDDM) for Jetson AGX Xavier: CPU-rendering defaults, no Limine/plymouth/mkinitcpio payload'
+arch=('aarch64')
+url='https://github.com/omacom/omarchy'
+license=('MIT')
+# Takes the place of the pair, so everything that depends on, or hooks on,
+# `omarchy` or `omarchy-settings` stays satisfied.
+provides=("omarchy=$_upstream" "omarchy-settings=$_upstream" 'omarchy-security-functions')
+conflicts=('omarchy' 'omarchy-dev' 'omarchy-settings' 'omarchy-settings-dev' 'omarchy-lite')
+# Hard depends: what the commands, the session and the shell cannot start
+# without (upstream's `omarchy` list, plus what its payload needs on this
+# hardware). The rest of the default set comes from `omarchy-pkg-defaults
+# aarch64-jetson` (the image builder installs it), as on any Omarchy machine.
+#
+# hyprland>=0.57.0 and aquamarine>=0.16.0 state the floor this hardware needs:
+# 0.56.2 (Omarchy's stable repository) classifies a software renderer only by
+# DRM driver name, and tegra-drm is "tegra", so a CPU-rendered session there
+# draws incomplete frames; 0.57.0 classifies the GL renderer instead
+# (hyprwm/Hyprland#16343, merged 2026-09-27). They are met by Arch Linux ARM's
+# 0.57.x because the Jetson's pacman.conf (patch 0009, default/pacman/
+# aarch64-jetson) lists Arch Linux ARM, at its current state, before Omarchy.
+# quickshell>=0.3.2.r7 is the opposite case: the shell needs Omarchy's build
+# (master past 0.3.2, omacom/omarchy-pkgs#1208), which Arch Linux ARM's 0.3.2
+# does not satisfy, so pacman falls through to the Omarchy repository.
+# README.md, "Repository order", has the measurements.
+depends=(
+  'aquamarine>=0.16.0'
+  'bash'
+  'curl'
+  'fakeroot'
+  'foot'
+  'gnome-keyring'
+  'gum'
+  'git'
+  'hicolor-icon-theme'
+  'hyprland>=0.57.0'
+  'jq'
+  'mesa'
+  'networkmanager'
+  'omarchy-keyring'
+  'omarchy-speedtest'
+  'openssl'
+  'pacman-contrib'
+  'perl'
+  'pipewire'
+  'pipewire-pulse'
+  'python'
+  'quickshell>=0.3.2.r7'
+  'sddm'
+  'snapper'
+  'sudo'
+  'ttf-jetbrains-mono-nerd-basic'
+  'uwsm'
+  'wayvnc'
+  'wireplumber'
+  'xdg-desktop-portal-hyprland'
+  'xorg-xwayland'
+  'zram-generator'
+)
+makedepends=('imagemagick')
+optdepends=(
+  'omarchy-jetson-platform: boot entries, nvbootctrl verify and Tegra udev rules on a Jetson (required there)'
+  'omarchy-nvim: Omarchy'\''s Neovim distribution (Omarchy repository)'
+  'omarchy-themes-intros: theme-switch intro videos (94 MB; each plays through mpv on the CPU here)'
+  'ufw-docker: ufw rules that keep Docker-published ports behind the firewall (Omarchy repository)'
+  'gliff: Omarchy'\''s remote desktop (Hyprland on both ends, over ssh; CPU video tier on this machine)'
+)
+# User-editable files this package installs under /etc (kept on upgrade).
+backup=(
+  'etc/NetworkManager/conf.d/omarchy-connectivity.conf'
+  'etc/NetworkManager/conf.d/omarchy-wifi-powersave.conf'
+  'etc/fastfetch/config.jsonc'
+  'etc/gnupg/dirmngr.conf'
+  'etc/omarchy-edition'
+  'etc/sddm.conf.d/10-theme.conf'
+  'etc/sddm.conf.d/10-wayland.conf'
+  'etc/sysctl.d/90-omarchy-arp.conf'
+  'etc/sysctl.d/90-omarchy-file-watchers.conf'
+  'etc/sysctl.d/99-omarchy-sysctl.conf'
+  'etc/systemd/logind.conf.d/10-ignore-power-button.conf'
+  'etc/systemd/logind.conf.d/20-inhibit-delay.conf'
+  'etc/systemd/oomd.conf.d/10-omarchy.conf'
+  'etc/systemd/resolved.conf.d/10-disable-multicast.conf'
+  'etc/systemd/system.conf.d/10-faster-shutdown.conf'
+  'etc/systemd/system.conf.d/20-omarchy-nofile.conf'
+  'etc/systemd/system/docker.service.d/no-block-boot.conf'
+  'etc/systemd/system/plocate-updatedb.service.d/ac-only.conf'
+  'etc/systemd/system/user@.service.d/10-faster-shutdown.conf'
+  'etc/systemd/user.conf.d/20-omarchy-nofile.conf'
+)
+install=omarchy-desktop.install
+
+# `omarchy-ac2690c.tar.gz` is GitHub's generated archive of the pinned commit
+# (the same file omarchy-lite pins). 0001-0004 are omarchy-lite's patches,
+# symlinked from ../omarchy/omarchy-lite, so there is one copy of each.
+source=(
+  "omarchy-${_commit:0:7}.tar.gz::https://github.com/omacom/omarchy/archive/${_commit}.tar.gz"
+  '0001-aarch64-jetson-platform.patch'
+  '0002-omarchy-edition-and-server-packages.patch'
+  '0003-server-edition-update-and-theme-guards.patch'
+  '0004-omarchy-lite-package-name.patch'
+  '0005-hyprland-software-rendering-upstream.patch'
+  '0006-jetson-excluded-packages.patch'
+  '0007-jetson-software-rendering-defaults.patch'
+  '0008-omarchy-desktop-package-name.patch'
+  '0009-jetson-pacman-repository-order.patch'
+  '0010-jetson-no-nvidia-driver-step.patch'
+  '0011-jetson-session-client-gl-env.patch'
+  '0012-first-run-network-without-networkmanager.patch'
+  '80-omarchy-desktop.preset'
+  'omarchy-remote-vnc'
+  'omarchy-remote-vnc.service'
+  'sddm-autologin.conf.example'
+)
+sha256sums=('9e50de71792bff128070905a48258171e5a482c540f515e96ced30a50f88ddc6'
+            '32a12865c7fb0482171bdeb91353149dbbed8f6a8ae267b346d614efe025efad'
+            '416f8659c96ce88bfe85c02d46bf0bb16d5db90cf65b282fd541bf94895961d3'
+            '65b9df01384fd3dc05e6be38e2f96bbcdd434cf5351e0eaf4a06cff28fce211a'
+            '5e74b244a087aae453ad16a34cc9fbb62098003ad608430217199c608451d0c6'
+            '03578c6aa455e3ae9d194ed66d2e2d663e7eb8b4e01298983334bfe467a5ad7d'
+            'e347a3c4d80179379ca76e5b691d6729f3ae0e069d650f47ab2b03202832cd2a'
+            'dca546abb16a23d67c9dd9d668a8d0026728224c5a9df18be9647adc90351da5'
+            '74b2cc02fc82a6b314289c8c4895d8b4bf32621ef4c1de683ae9e51b1e7858ce'
+            '0d5f8bbb058ea54a44410223fffadca635fa3494b3b734d65f40c6a263a563eb'
+            'ac69ac5204aedeb1a11c0c517895fb51403394d49c4ce2912b7f163fb8519500'
+            'f00c2cfc98a3272ef6026cb67de987f8f410e35058b7da0fcd04f312346fbc63'
+            '4b0af1ceb08cb9303c349b52e02a0fad1066fcf6cd1774718fb81e1d8b878856'
+            'd7d6d10234a8556bd9cbdf4e118a2e502bf68f6ec74a667a58167b10bd2cecbc'
+            'e89867f3cdcb0aa1dd5651000976029d43375852ee197cc5b39be61ec3e56f8b'
+            '74b917498ffe133f601eb9758e5646af073828761f3020a5e3669c24be701316'
+            '7694bcb258988f466714e1158e17f7a21585b6538be1b2a8c4ae141132a615a3')
+
+# OMARCHY_SRC=/path/to/patched/checkout makepkg  builds from a local tree
+# instead (the patches are then NOT applied: the tree is taken as is).
+_srcdir() {
+  if [[ -n ${OMARCHY_SRC:-} ]]; then
+    echo "$srcdir/omarchy-local"
+  else
+    echo "$srcdir/omarchy-${_commit}"
+  fi
+}
+
+prepare() {
+  if [[ -n ${OMARCHY_SRC:-} ]]; then
+    rm -rf "$srcdir/omarchy-local"
+    mkdir -p "$srcdir/omarchy-local"
+    cp -a "${OMARCHY_SRC}/." "$srcdir/omarchy-local/"
+    return
+  fi
+  cd "$(_srcdir)"
+  local patch
+  for patch in "$srcdir"/[0-9][0-9][0-9][0-9]-*.patch; do
+    echo "Applying ${patch##*/}"
+    patch -Np1 -i "$patch"
+  done
+}
+
+package() {
+  cd "$(_srcdir)"
+
+  # --- omarchy (the commands, the setup scripts, the shell) -----------------
+  # Every command, including the temporary passwordless-sudo grant helpers:
+  # this package also owns the hook that revokes the grants before it changes
+  # and the boot cleanup rule (below), so a grant cannot outlive them.
+  install -d "$pkgdir/usr/bin" "$pkgdir/usr/share/omarchy/bin"
+  local bin base
+  for bin in bin/*; do
+    [[ -f $bin ]] || continue
+    base=${bin##*/}
+    install -Dm755 "$bin" "$pkgdir/usr/bin/$base"
+    ln -s "/usr/bin/$base" "$pkgdir/usr/share/omarchy/bin/$base"
+  done
+
+  # libalpm hooks. The update guard and the Hyprland reload hooks name the
+  # packages they belong to; they belong to this one.
+  local hook
+  for hook in 00-omarchy-update-guard 05-omarchy-passwordless-revoke 10-omarchy-hyprland-reload-pause 90-omarchy-hyprland-reload-resume; do
+    sed -e 's/^Target = omarchy-settings$/Target = omarchy-desktop/' \
+        -e '/^Target = omarchy-settings-dev$/d' \
+        -e 's/^Depends = omarchy$/Depends = omarchy-desktop/' \
+      "default/libalpm/hooks/$hook.hook" >"$srcdir/$hook.hook"
+    install -Dm644 "$srcdir/$hook.hook" "$pkgdir/usr/share/libalpm/hooks/$hook.hook"
+  done
+
+  # Setup scripts and package lists, themes, the migration runner's tree and
+  # the Quickshell shell. Theme intro videos ship separately upstream.
+  cp -a install themes migrations shell "$pkgdir/usr/share/omarchy/"
+  rm -rf "$pkgdir"/usr/share/omarchy/themes/*/backgrounds/intros
+  install -d "$pkgdir/etc/skel/.local/state/omarchy/migrations"
+  local migration
+  for migration in migrations/*.sh; do
+    touch "$pkgdir/etc/skel/.local/state/omarchy/migrations/${migration##*/}"
+  done
+  install -Dm644 version "$pkgdir/usr/share/omarchy/version"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+
+  # --- omarchy-settings (user defaults, /etc, branding) ----------------------
+  # config/ is both /etc/skel/.config and /usr/share/omarchy/config, which
+  # omarchy-refresh-* copy from for existing users.
+  install -d "$pkgdir/etc/skel/.config" "$pkgdir/usr/share/omarchy/config"
+  cp -a config/. "$pkgdir/etc/skel/.config/"
+  cp -a config/. "$pkgdir/usr/share/omarchy/config/"
+
+  # Package-owned defaults with real system/XDG locations.
+  install -Dm644 default/uwsm/env.d/10-omarchy "$pkgdir/usr/share/uwsm/env.d/10-omarchy"
+  install -Dm644 default/environment.d/10-omarchy-fcitx.conf "$pkgdir/usr/lib/environment.d/10-omarchy-fcitx.conf"
+  install -Dm644 default/fontconfig/conf.avail/50-omarchy.conf "$pkgdir/usr/share/fontconfig/conf.avail/50-omarchy.conf"
+  install -d "$pkgdir/etc/fonts/conf.d"
+  ln -sfn /usr/share/fontconfig/conf.avail/50-omarchy.conf "$pkgdir/etc/fonts/conf.d/50-omarchy.conf"
+  install -Dm644 default/xdg-terminal-exec/hyprland-xdg-terminals.list "$pkgdir/usr/share/xdg-terminal-exec/hyprland-xdg-terminals.list"
+  install -Dm644 default/applications/mimeapps.list "$pkgdir/usr/share/applications/mimeapps.list"
+
+  # User units, each an inert unit where its hardware or toggle is absent.
+  local unit
+  for unit in bt-agent omarchy-sleep-lock omarchy-recover-internal-monitor omarchy-migrate-notify \
+              omarchy-tailscale-receive omarchy-fcitx5 omarchy-crash-watch omarchy-brightness-keyboard-auto \
+              omarchy-usb-authorization omarchy-thunderbolt-authorization; do
+    [[ -f default/systemd/user/$unit.service ]] || continue
+    install -Dm644 "default/systemd/user/$unit.service" "$pkgdir/usr/lib/systemd/user/$unit.service"
+  done
+  ln -sfn omarchy-migrate-notify.service "$pkgdir/usr/lib/systemd/user/omarchy-update-user-notify.service"
+  if [[ -f default/systemd/user/wireplumber.service.d/10-omarchy-camera-access.conf ]]; then
+    install -Dm644 default/systemd/user/wireplumber.service.d/10-omarchy-camera-access.conf \
+      "$pkgdir/usr/lib/systemd/user/wireplumber.service.d/10-omarchy-camera-access.conf"
+  fi
+  # systemd-oomd needs PSI in the kernel; the unit is inert without it.
+  install -Dm644 default/systemd/user/app.slice.d/10-oomd.conf "$pkgdir/usr/lib/systemd/user/app.slice.d/10-oomd.conf"
+  install -Dm644 default/systemd/zram-generator.conf.d/90-omarchy.conf \
+    "$pkgdir/usr/lib/systemd/zram-generator.conf.d/90-omarchy.conf"
+  install -Dm644 default/systemd/system/plocate-updatedb.service.d/10-omarchy.conf \
+    "$pkgdir/usr/lib/systemd/system/plocate-updatedb.service.d/10-omarchy.conf"
+  install -Dm644 default/systemd/timesyncd.conf.d/10-omarchy.conf \
+    "$pkgdir/usr/lib/systemd/timesyncd.conf.d/10-omarchy.conf"
+  install -Dm755 default/systemd/system-sleep/unmount-fuse "$pkgdir/usr/lib/systemd/system-sleep/unmount-fuse"
+
+  # applications/: .desktop files for new users, the reference copy, and
+  # package-owned icons in the hicolor theme.
+  install -d "$pkgdir/usr/share/omarchy/applications" "$pkgdir/etc/skel/.local/share/applications"
+  cp -a applications/. "$pkgdir/usr/share/omarchy/applications/"
+  rm -rf "$pkgdir/usr/share/omarchy/applications/icons"
+  cp applications/*.desktop "$pkgdir/etc/skel/.local/share/applications/"
+  if compgen -G 'applications/hidden/*.desktop' >/dev/null; then
+    cp applications/hidden/*.desktop "$pkgdir/etc/skel/.local/share/applications/"
+  fi
+  local icon icon_name icon_id
+  if [[ -d applications/icons ]]; then
+    install -d "$pkgdir/usr/share/icons/hicolor/256x256/apps" "$pkgdir/usr/share/icons/hicolor/48x48/apps"
+    for icon in applications/icons/*; do
+      [[ -f $icon ]] || continue
+      icon_name=${icon##*/}
+      icon_id=$(printf '%s\n' "${icon_name%.*}" | tr '[:upper:]' '[:lower:]' | sed 's/[^[:alnum:]]\+/-/g; s/^-//; s/-$//')
+      case $icon_name in
+        *.svg) install -Dm644 "$icon" "$pkgdir/usr/share/icons/hicolor/scalable/apps/$icon_id.svg" ;;
+        *)
+          magick "$icon" -thumbnail 256x256 -background transparent -gravity center -extent 256x256 \
+            "PNG32:$pkgdir/usr/share/icons/hicolor/256x256/apps/$icon_id.png"
+          magick "$icon" -thumbnail 48x48 -background transparent -gravity center -extent 48x48 \
+            "PNG32:$pkgdir/usr/share/icons/hicolor/48x48/apps/$icon_id.png"
+          ;;
+      esac
+    done
+  fi
+
+  # default/ as a whole is data under /usr/share/omarchy/default. The Snapper
+  # template also goes where `snapper create-config` looks.
+  install -d "$pkgdir/usr/share/omarchy/default"
+  cp -a default/. "$pkgdir/usr/share/omarchy/default/"
+  install -Dm644 default/snapper/root "$pkgdir/etc/snapper/config-templates/omarchy"
+
+  # /etc: a curated subset of upstream's etc/. Left out: Limine, mkinitcpio
+  # and plymouth drop-ins (this machine's boot chain is L4TLauncher and
+  # extlinux), the USB autosuspend modprobe file, the zswap and I/O scheduler
+  # rules, cups-browsed's sysusers/systemd drop-ins are kept below with cups.
+  local f
+  install -d -m750 "$pkgdir/etc/sudoers.d"
+  for f in \
+    etc/NetworkManager/conf.d/omarchy-connectivity.conf \
+    etc/NetworkManager/conf.d/omarchy-wifi-powersave.conf \
+    etc/fastfetch/config.jsonc \
+    etc/gnupg/dirmngr.conf \
+    etc/mise/conf.d/omarchy-agent-accounts.toml \
+    etc/mise/conf.d/omarchy-tools.toml \
+    etc/mise/conf.d/omarchy.toml \
+    etc/mpv/mpv.conf \
+    etc/profile.d/omarchy.sh \
+    etc/sddm.conf.d/10-theme.conf \
+    etc/sddm.conf.d/10-wayland.conf \
+    etc/sysctl.d/90-omarchy-arp.conf \
+    etc/sysctl.d/90-omarchy-file-watchers.conf \
+    etc/sysctl.d/99-omarchy-sysctl.conf \
+    etc/sysusers.d/omarchy-cups-browsed.conf \
+    etc/systemd/logind.conf.d/10-ignore-power-button.conf \
+    etc/systemd/logind.conf.d/20-inhibit-delay.conf \
+    etc/systemd/oomd.conf.d/10-omarchy.conf \
+    etc/systemd/resolved.conf.d/10-disable-multicast.conf \
+    etc/systemd/system.conf.d/10-faster-shutdown.conf \
+    etc/systemd/system.conf.d/20-mount-events.conf \
+    etc/systemd/system.conf.d/20-omarchy-nofile.conf \
+    etc/systemd/system/cups-browsed.service.d/10-omarchy.conf \
+    etc/systemd/system/docker.service.d/no-block-boot.conf \
+    etc/systemd/system/plocate-updatedb.service.d/ac-only.conf \
+    etc/systemd/system/proc-sys-fs-binfmt_misc.mount.d/10-omarchy-conditions.conf \
+    etc/systemd/system/systemd-binfmt.service.d/10-eager-mount.conf \
+    etc/systemd/system/user@.service.d/10-faster-shutdown.conf \
+    etc/systemd/user.conf.d/20-omarchy-nofile.conf \
+    etc/systemd/user/wayland-wm@hyprland.desktop.service.d/10-keep-shell.conf \
+    etc/tmpfiles.d/omarchy-nopasswd-sudo.conf \
+    etc/xdg/kitty/kitty.conf \
+    etc/xkb/rules/evdev \
+    etc/xkb/symbols/omarchy; do
+    install -Dm644 "$f" "$pkgdir/$f"
+  done
+  install -m440 etc/sudoers.d/omarchy-dns etc/sudoers.d/omarchy-locale-generate \
+    etc/sudoers.d/omarchy-passwd-tries etc/sudoers.d/omarchy-sudo-timeout \
+    etc/sudoers.d/omarchy-theme-browser etc/sudoers.d/omarchy-tzupdate -t "$pkgdir/etc/sudoers.d"
+  printf 'desktop\n' >"$pkgdir/etc/omarchy-edition"
+  chmod 644 "$pkgdir/etc/omarchy-edition"
+
+  # Docker's daemon.json and the resolved stub listener that goes with it ship
+  # as reference only: /etc/docker/daemon.json also carries the NVIDIA container
+  # runtime, which another package owns.
+  install -Dm644 etc/docker/daemon.json "$pkgdir/usr/share/omarchy/docker/daemon.json"
+  install -Dm644 etc/systemd/resolved.conf.d/20-docker-dns.conf "$pkgdir/usr/share/omarchy/docker/20-docker-dns.conf"
+
+  # Files that belong to other packages (pam, filesystem, cups, bash) ship
+  # under etc-overrides and are copied in by the scriptlet.
+  install -d "$pkgdir/usr/share/omarchy/etc-overrides"
+  install -Dm644 default/bashrc "$pkgdir/usr/share/omarchy/etc-overrides/dot.bashrc"
+  install -Dm644 etc/security/faillock.conf "$pkgdir/usr/share/omarchy/etc-overrides/security-faillock.conf"
+  install -Dm644 etc/nsswitch.conf "$pkgdir/usr/share/omarchy/etc-overrides/nsswitch.conf"
+  install -Dm644 etc/cups/cups-browsed.conf "$pkgdir/usr/share/omarchy/etc-overrides/cups-cups-browsed.conf"
+  [[ ! -f etc/cups/cups-files.conf ]] || install -Dm644 etc/cups/cups-files.conf "$pkgdir/usr/share/omarchy/etc-overrides/cups-cups-files.conf"
+  cat >"$pkgdir/usr/share/omarchy/etc-overrides/os-release" <<OSR
+NAME="Omarchy"
+PRETTY_NAME="Omarchy"
+ID=omarchy
+ID_LIKE=arch
+BUILD_ID="$_upstream"
+VERSION_ID="$_upstream"
+ANSI_COLOR="38;2;158;206;106"
+HOME_URL="https://omarchy.org/"
+DOCUMENTATION_URL="https://learn.omacom.io/2/the-omarchy-manual"
+SUPPORT_URL="https://discord.gg/tXFUdasqhY"
+BUG_REPORT_URL="https://github.com/omacom/omarchy/issues"
+LOGO=omarchy
+OSR
+
+  # SDDM: theme and the Hyprland greeter config; the session file goes under
+  # /usr/share (upstream's /usr/local/share is not a package path).
+  install -d -m755 "$pkgdir/usr/share/sddm/themes"
+  cp -a default/sddm/omarchy "$pkgdir/usr/share/sddm/themes/"
+  find "$pkgdir/usr/share/sddm/themes/omarchy" -type d -exec chmod 0755 {} +
+  find "$pkgdir/usr/share/sddm/themes/omarchy" -type f -exec chmod 0644 {} +
+  install -Dm644 default/sddm/hyprland.lua "$pkgdir/usr/share/sddm/hyprland.lua"
+  install -Dm644 default/wayland-sessions/omarchy.desktop "$pkgdir/usr/share/wayland-sessions/omarchy.desktop"
+  install -Dm644 "$srcdir/sddm-autologin.conf.example" "$pkgdir/usr/share/omarchy/jetson/sddm-autologin.conf.example"
+
+  # System font, branding, and the per-user seeds.
+  install -Dm644 default/fonts/omarchy/omarchy.ttf "$pkgdir/usr/share/fonts/omarchy/omarchy.ttf"
+  install -Dm644 logo.txt "$pkgdir/usr/share/omarchy/logo.txt"
+  install -Dm644 logo.svg "$pkgdir/usr/share/omarchy/logo.svg"
+  install -Dm644 icon.txt "$pkgdir/usr/share/omarchy/icon.txt"
+  install -Dm644 icon.png "$pkgdir/usr/share/omarchy/icon.png"
+  install -Dm644 icon.png "$pkgdir/usr/share/pixmaps/omarchy.png"
+  install -Dm644 icon.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/omarchy.png"
+  install -Dm644 logo.txt "$pkgdir/etc/skel/.config/omarchy/branding/screensaver.txt"
+  install -Dm644 icon.txt "$pkgdir/etc/skel/.config/omarchy/branding/about.txt"
+  install -Dm644 default/hypr/toggles/flags.lua "$pkgdir/etc/skel/.local/state/omarchy/toggles/hypr/flags.lua"
+  install -Dm644 default/nautilus-python/extensions/localsend.py "$pkgdir/etc/skel/.local/share/nautilus-python/extensions/localsend.py"
+  install -Dm644 default/nautilus-python/extensions/transcode.py "$pkgdir/etc/skel/.local/share/nautilus-python/extensions/transcode.py"
+  install -Dm644 default/tensaku/state.toml "$pkgdir/etc/skel/.local/state/tensaku/state.toml"
+
+  # --- this edition's additions: the VNC fallback and the service presets ---
+  install -Dm755 "$srcdir/omarchy-remote-vnc" "$pkgdir/usr/bin/omarchy-remote-vnc"
+  ln -s /usr/bin/omarchy-remote-vnc "$pkgdir/usr/share/omarchy/bin/omarchy-remote-vnc"
+  install -Dm644 "$srcdir/omarchy-remote-vnc.service" "$pkgdir/usr/lib/systemd/user/omarchy-remote-vnc.service"
+  install -Dm644 "$srcdir/80-omarchy-desktop.preset" "$pkgdir/usr/lib/systemd/system-preset/80-omarchy-desktop.preset"
+}

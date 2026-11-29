@@ -1,0 +1,17 @@
+---
+# build_llama_cpp.yml — build llama.cpp from source on the Jetson,
+# install to /usr/local/bin/. Replaces the stale binaries shipped in
+# the dustynv container (which predates gemma4 support).
+#
+# Idempotent: skips if /usr/local/bin/llama-cli already exists.
+# To force a rebuild: rm /usr/local/bin/llama-cli
+#
+# Re-run time: ~20-30 min for the build step; <1 min otherwise.
+
+- name: Jetson AGX Xavier — build llama.cpp from source
+  hosts: xavier
+  become: true
+  gather_facts: true
+  roles:
+    - role: xavier_llm_build
+      tags: [llama_cpp, llm, build]

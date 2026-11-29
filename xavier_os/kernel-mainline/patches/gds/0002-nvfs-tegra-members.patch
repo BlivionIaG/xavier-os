@@ -1,0 +1,70 @@
+--- a/src/nvfs-core.c
++++ b/src/nvfs-core.c
+@@ -315,10 +315,10 @@
+ 
+ 	for (i = 0; i < (*dma_mapping)->entries - 1; i++) {
+ 		nvfs_dbg("%d DMA Addr: 0x%016llx PHY Addr: 0x%016llx\n", i,
+-			(*dma_mapping)->dma_addresses[i],
+-			page_table->pages[i]->physical_address);
+-		if((*dma_mapping)->dma_addresses[i] + GPU_PAGE_SIZE !=
+-			(*dma_mapping)->dma_addresses[i + 1])
++			(*dma_mapping)->hw_address[i],
++			page_to_phys(page_table->pages[i]));
++		if((*dma_mapping)->hw_address[i] + GPU_PAGE_SIZE !=
++			(*dma_mapping)->hw_address[i + 1])
+ 			ndmachunks += 1;
+ 	}
+ 
+@@ -521,7 +521,7 @@
+ 		WARN_ON_ONCE(1);
+ 		goto exit;
+ 	}
+-        dma_base_addr = dma_mapping->dma_addresses[gpu_page_index];
++        dma_base_addr = dma_mapping->hw_address[gpu_page_index];
+ 	if (WARN_ON_ONCE(dma_base_addr == 0))
+ 		goto exit;
+ 	// 4K page-level offset
+@@ -586,13 +586,13 @@
+ 					goto exit;
+ 				}
+ 
+-				if (start_addr != dma_mapping->dma_addresses[gpu_iter_index]) {
++				if (start_addr != dma_mapping->hw_address[gpu_iter_index]) {
+ 					nvfs_err("DMA Address range are not contiguous for the give sg->length. sg->length %ld "
+ 						"gpu_iter_index %ld dma_length %ld start_addr %ld next_addr %ld "
+ 						"n_dma_chunks %d\n",
+ 						(unsigned long)sg_length, (unsigned long)gpu_iter_index,
+ 						(unsigned long)dma_length, (unsigned long)start_addr,
+-						(unsigned long)dma_mapping->dma_addresses[gpu_iter_index],
++						(unsigned long)dma_mapping->hw_address[gpu_iter_index],
+ 						n_dma_chunks);
+ 					goto exit;
+ 				}
+@@ -1263,13 +1263,13 @@
+ 
+ 	for (i = 0; i < gpu_info->page_table->entries - 1; i++) {
+             nvfs_dbg("GPU Physical page[%d]=0x%016llx\n",
+-                i, gpu_info->page_table->pages[i]->physical_address);
++                i, page_to_phys(gpu_info->page_table->pages[i]));
+ 
+             //create a new segment when the physical addresses are non contiguous
+             // or force a new segment at physical address boundary of (4G - 64k) 
+             // to handle possible SMMU mappings being non-contiguous
+-            if ((gpu_info->page_table->pages[i]->physical_address + GPU_PAGE_SIZE) !=
+-                            gpu_info->page_table->pages[i + 1]->physical_address)
++            if ((page_to_phys(gpu_info->page_table->pages[i]) + GPU_PAGE_SIZE) !=
++                            page_to_phys(gpu_info->page_table->pages[i + 1]))
+                     n_phys_chunks += 1;
+             else if (i > 0 && (i % NVFS_P2P_MAX_CONTIG_GPU_PAGES == 0))
+                     n_phys_chunks += 1;
+--- a/src/nvfs-mmap.c
++++ b/src/nvfs-mmap.c
+@@ -1194,7 +1194,7 @@
+ 			&gpu_page_index, &pgoff)) {
+ 		return 0;
+ 	}
+-	phys_base_addr = gpu_info->page_table->pages[gpu_page_index]->physical_address;
++	phys_base_addr = page_to_phys(gpu_info->page_table->pages[gpu_page_index]);
+ 	phys_start_addr = phys_base_addr + pgoff;
+ 
+ 	return phys_start_addr;

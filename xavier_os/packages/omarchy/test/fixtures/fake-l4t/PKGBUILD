@@ -1,0 +1,30 @@
+# Test doubles for l4t-init and l4t-tools of xavier_os/packages/l4t (NVIDIA's L4T
+# userland repacked, private repo; not installable in the validation container).
+# They ship only what omarchy-jetson-platform relies on: the nv-update-verifier
+# unit with its multi-user.target.wants symlink, /etc/nv_boot_control.conf, and a
+# stub nvbootctrl that only logs. Never installed anywhere real.
+pkgbase=fake-l4t
+pkgname=(l4t-init l4t-tools)
+pkgver=35.6.5
+pkgrel=1
+arch=('aarch64')
+license=('custom')
+source=(nv-update-verifier.service nv_boot_control.conf)
+sha256sums=('SKIP' 'SKIP')
+
+package_l4t-init() {
+  pkgdesc='Test double of l4t-init (nv-update-verifier unit only)'
+  depends=(l4t-tools)
+  install -Dm644 "$srcdir/nv-update-verifier.service" "$pkgdir/usr/lib/systemd/system/nv-update-verifier.service"
+  install -d "$pkgdir/usr/lib/systemd/system/multi-user.target.wants"
+  ln -s ../nv-update-verifier.service "$pkgdir/usr/lib/systemd/system/multi-user.target.wants/nv-update-verifier.service"
+}
+
+package_l4t-tools() {
+  pkgdesc='Test double of l4t-tools (stub nvbootctrl + nv_boot_control.conf)'
+  backup=(etc/nv_boot_control.conf)
+  install -Dm644 "$srcdir/nv_boot_control.conf" "$pkgdir/etc/nv_boot_control.conf"
+  install -d "$pkgdir/usr/bin"
+  printf '#!/bin/sh\necho "nvbootctrl $*" >>/tmp/nvbootctrl.log\n' >"$pkgdir/usr/bin/nvbootctrl"
+  chmod 755 "$pkgdir/usr/bin/nvbootctrl"
+}

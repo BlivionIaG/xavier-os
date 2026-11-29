@@ -1,0 +1,45 @@
+From: Xavier OS <noreply@invalid>
+Subject: [PATCH] nv-p2p: the page table describes host pages, so report the host page size
+
+Symptom (L5 boot of 6.18.63-xavier4k-gpu = the 64 KiB kernel, docs/research/omarchy-port/39-gds-port.md):
+
+  nvidia-fs:nvfs_pin_gpu_pages:1304 nvidia_p2p_get_pages_persistent assumption of 64KB pages failed size_id=0
+
+nvfs 2.31.5 requires page_table->page_size == NVIDIA_P2P_PAGE_SIZE_64KB, and this Tegra nv-p2p
+hardcodes NVIDIA_P2P_PAGE_SIZE_4KB although it fills the table with get_user_pages_unlocked()
+pages, i.e. with pages of the host page size. On a 64 KiB kernel every consumer therefore computes
+four times as many entries as the table has - a reader that trusts the label reads past the array.
+
+Report what the table actually contains: 4 KiB on a 4 KiB kernel (unchanged behaviour) and 64 KiB on
+a 64 KiB kernel. 16 KiB host pages have no NVIDIA_P2P_PAGE_SIZE_* value; that build fails at compile
+time instead of describing pages it cannot name.
+
+---
+ drivers/nv-p2p/nvidia-p2p.c | 17 ++++++++++++++++-
+ 1 file changed, 16 insertions(+), 1 deletion(-)
+
+--- a/drivers/nv-p2p/nvidia-p2p.c
++++ b/drivers/nv-p2p/nvidia-p2p.c
+@@ -159,7 +159,22 @@
+ 	(*page_table)->version = NVIDIA_P2P_PAGE_TABLE_VERSION;
+ 	(*page_table)->pages = pages;
+ 	(*page_table)->entries = user_pages;
++	/*
++	 * The table describes the pages get_user_pages_unlocked() returned, so its
++	 * page size is the host page size - not a constant. Reporting 4 KiB on a
++	 * 64 KiB kernel leaves every consumer computing four times as many entries
++	 * as exist (nvfs: "assumption of 64KB pages failed size_id=0"; a consumer
++	 * that trusts the 4 KiB label reads past the array). On a 4 KiB kernel the
++	 * value is unchanged. 16 KiB pages have no NVIDIA_P2P_PAGE_SIZE_* value, so
++	 * such a build is refused at compile time instead of lying.
++	 */
++#if PAGE_SIZE == 4096
+ 	(*page_table)->page_size = NVIDIA_P2P_PAGE_SIZE_4KB;
++#elif PAGE_SIZE == 65536
++	(*page_table)->page_size = NVIDIA_P2P_PAGE_SIZE_64KB;
++#else
++#error "nv-p2p: only 4 KiB and 64 KiB host pages can be described"
++#endif
+ 	(*page_table)->size = size;
+ 
+ 	(*page_table)->mn.ops = &nvidia_p2p_mmu_ops;

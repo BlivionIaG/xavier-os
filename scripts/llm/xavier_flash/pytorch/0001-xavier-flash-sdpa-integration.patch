@@ -1,0 +1,228 @@
+Xavier sm_72 experimental attention: opt-in (USE_XAVIER_FLASH) hooks in PyTorch's memory-efficient attention ops.
+Applies to PyTorch commit 5c4886908584029761b579af026dcfb627c84070 only (see pytorch_integration.inputs).
+Adds no behaviour unless built with -DUSE_XAVIER_FLASH=ON and the xavier_flash/ sources staged by
+apply_pytorch_integration.sh; even then every call the kernels do not exactly support continues to the stock CUTLASS path.
+
+diff --git a/aten/src/ATen/CMakeLists.txt b/aten/src/ATen/CMakeLists.txt
+index 1e17f1a..c5ed171 100644
+--- a/aten/src/ATen/CMakeLists.txt
++++ b/aten/src/ATen/CMakeLists.txt
+@@ -379,6 +379,23 @@ if(USE_MEM_EFF_ATTENTION)
+   list(APPEND ATen_ATTENTION_KERNEL_SRCS ${mem_eff_attention_cuda_kernels_cu})
+ endif()
+ 
++# Xavier sm_72 experimental attention kernels (scripts/llm/xavier_flash). Opt-in: -DUSE_XAVIER_FLASH=ON (or env USE_XAVIER_FLASH=1).
++# The sources are staged into native/transformers/cuda/xavier_flash/ by scripts/llm/xavier_flash/pytorch/apply_pytorch_integration.sh.
++# They use WMMA (sm_70+) and are validated only for sm_72, so any other arch list is refused instead of silently built.
++if(USE_XAVIER_FLASH)
++  if(NOT USE_CUDA OR USE_ROCM OR NOT USE_MEM_EFF_ATTENTION)
++    message(FATAL_ERROR "USE_XAVIER_FLASH requires a CUDA build with USE_MEM_EFF_ATTENTION")
++  endif()
++  if(NOT "${TORCH_CUDA_ARCH_LIST}" STREQUAL "7.2" AND NOT "$ENV{TORCH_CUDA_ARCH_LIST}" STREQUAL "7.2")
++    message(FATAL_ERROR "USE_XAVIER_FLASH requires TORCH_CUDA_ARCH_LIST=7.2 exactly")
++  endif()
++  file(GLOB xavier_flash_cuda_cu CONFIGURE_DEPENDS "native/transformers/cuda/xavier_flash/*.cu")
++  if(NOT xavier_flash_cuda_cu)
++    message(FATAL_ERROR "USE_XAVIER_FLASH: sources missing in native/transformers/cuda/xavier_flash (run apply_pytorch_integration.sh)")
++  endif()
++  list(APPEND native_transformers_cuda_cu ${xavier_flash_cuda_cu})
++endif()
++
+ # MSLK
+ IF(USE_MSLK)
+   set(MSLK_THIRD_PARTY ${PROJECT_SOURCE_DIR}/third_party/mslk/external/)
+diff --git a/aten/src/ATen/native/transformers/cuda/attention.cu b/aten/src/ATen/native/transformers/cuda/attention.cu
+index 96e3d90..e0eafeb 100644
+--- a/aten/src/ATen/native/transformers/cuda/attention.cu
++++ b/aten/src/ATen/native/transformers/cuda/attention.cu
+@@ -88,6 +88,9 @@
+ #include <ATen/native/transformers/cuda/mem_eff_attention/kernel_forward.h>
+ #include <ATen/native/transformers/cuda/mem_eff_attention/kernels/cutlassF.h>
+ #include <ATen/native/transformers/cuda/mem_eff_attention/pytorch_utils.h>
++#ifdef USE_XAVIER_FLASH
++#include <ATen/native/transformers/cuda/xavier_flash/xavier_flash_torch.h>
++#endif
+ #else
+ // MemoryEfficient Attention Specific Imports for ROCM
+ #include <ATen/native/transformers/hip/gemm_kernel_utils.h>
+@@ -1813,6 +1816,24 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, c10::SymInt, c10::SymInt> _efficient_
+     computeCapability = 120;
+   }
+ 
++#ifdef USE_XAVIER_FLASH
++  // Xavier sm_72 experimental kernels (scripts/llm/xavier_flash). Taken only for the exact shapes/dtypes/mask
++  // semantics validated by xavier_flash::try_forward; every other call continues to the stock CUTLASS dispatch below.
++  // The generator reservation (philox_state) and seed_t / offset_t were prepared above for every path; try_forward only
++  // consumes them (it fills seed_t / offset_t on the stream when philox_state was captured).
++  if (xavier_flash::try_forward(
++          query, key, value, bias, seqstart_q, seqstart_k, dropout_p, philox_state, seed_t, offset_t,
++          custom_mask_type, compute_logsumexp, scale, seqlen_k, window_size, res, logsumexp)) {
++    return std::make_tuple(
++        std::move(res),
++        std::move(logsumexp),
++        std::move(seed_t),
++        std::move(offset_t),
++        max_seqlen_q,
++        max_seqlen_k_.has_value() ? max_seqlen_k_.value() : max_seqlen_k);
++  }
++#endif
++
+   bool kernel_launched = false;
+   const auto maxShmem = p->sharedMemPerBlockOptin;
+ 
+diff --git a/aten/src/ATen/native/transformers/cuda/attention_backward.cu b/aten/src/ATen/native/transformers/cuda/attention_backward.cu
+index 3b8c29c..a1e61a4 100644
+--- a/aten/src/ATen/native/transformers/cuda/attention_backward.cu
++++ b/aten/src/ATen/native/transformers/cuda/attention_backward.cu
+@@ -1,6 +1,7 @@
+ #include <string_view>
+ #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+ #include <cstdint>
++#include <limits>
+ #include <type_traits>
+ 
+ #include <ATen/core/Tensor.h>
+@@ -51,6 +52,9 @@
+ #include <ATen/native/transformers/cuda/mem_eff_attention/kernels/cutlassB.h>
+ #include <ATen/native/transformers/cuda/mem_eff_attention/gemm_kernel_utils.h>
+ #include <ATen/native/transformers/cuda/mem_eff_attention/pytorch_utils.h>
++#ifdef USE_XAVIER_FLASH
++#include <ATen/native/transformers/cuda/xavier_flash/xavier_flash_torch.h>
++#endif
+ #else
+ #include <ATen/native/transformers/hip/gemm_kernel_utils.h>
+ // MemoryEfficient Attention Specific Imports for ROCM
+@@ -438,6 +442,21 @@ _efficient_attention_backward(
+   TORCH_CHECK(query.size(3) == key.size(3));
+   TORCH_CHECK(value.size(3) == grad_out_.size(3));
+ 
++#ifdef USE_XAVIER_FLASH
++  // Xavier sm_72 experimental kernels (scripts/llm/xavier_flash). Taken only when the forward pass would have been
++  // taken for the same arguments (same predicate); everything else continues to the stock CUTLASS dispatch below.
++  {
++    at::Tensor xavier_grad_q, xavier_grad_k, xavier_grad_v;
++    if (xavier_flash::try_backward(
++            grad_out_, query, key, value, bias, out, cu_seqlens_q, cu_seqlens_k, logsumexp, dropout_p,
++            philox_seed, philox_offset, custom_mask_type, bias_requires_grad, scale, num_splits_key, window_size,
++            shared_storage_dqdkdv, xavier_grad_q, xavier_grad_k, xavier_grad_v)) {
++      return std::make_tuple(
++          std::move(xavier_grad_q), std::move(xavier_grad_k), std::move(xavier_grad_v), at::Tensor{});
++    }
++  }
++#endif
++
+   // handle potentially non-contiguous grad_out through a copy
+   auto grad_out = grad_out_.contiguous();
+   CHECK_NOSPARSE_CONTIGUOUS_CUDA(grad_out);
+@@ -537,15 +556,27 @@ _efficient_attention_backward(
+   // See Note [Seed and Offset Device]
+   at::PhiloxCudaState rng_engine_inputs;
+   if (use_dropout) {
+     if (at::cuda::currentStreamCaptureStatus() ==
+         at::cuda::CaptureStatus::None) {
++#ifdef USE_XAVIER_FLASH
++      // A captured forward can leave CUDA seed tensors for an eager stock backward.
++      const auto host_seed = philox_seed.is_cuda() ? philox_seed.cpu() : philox_seed;
++      const auto host_offset = philox_offset.is_cuda() ? philox_offset.cpu() : philox_offset;
++#else
++      const auto& host_seed = philox_seed;
++      const auto& host_offset = philox_offset;
++#endif
+       rng_engine_inputs = at::PhiloxCudaState(
+-          *philox_seed.data_ptr<int64_t>(),
+-          *philox_offset.data_ptr<int64_t>());
++          *host_seed.data_ptr<int64_t>(),
++          *host_offset.data_ptr<int64_t>());
+     } else { // dropout + capture
++#ifdef USE_XAVIER_FLASH
++      TORCH_CHECK(philox_seed.is_cuda() && philox_offset.is_cuda(),
++                  "captured stock dropout backward requires CUDA Philox state tensors");
++#endif
+       rng_engine_inputs = at::PhiloxCudaState(
+           philox_seed.data_ptr<int64_t>(),
+           philox_offset.data_ptr<int64_t>(),
+           0);
+     }
+   }
+@@ -771,13 +802,31 @@ _efficient_attention_backward(
+     TORCH_INTERNAL_ASSERT(delta.size(1) == nH);
+     TORCH_INTERNAL_ASSERT(delta.size(2) == M);
+ 
++#ifdef USE_XAVIER_FLASH
++    // CUTLASS derives output's sequence stride as nH * head_dim_value. Xavier forward returns a
++    // BHSD-backed view, so normalize only incompatible layouts when falling back to stock backward.
++    const auto stock_out = out.stride(1) == out.size(2) * out.size(3) && out.stride(3) == 1
++        ? out : out.contiguous();
++    // Fully masked bottom-right rows have LSE=-inf from Xavier. CUTLASS computes exp(-inf - LSE),
++    // so use +inf for those rows in its private input without changing the forward result.
++    at::Tensor stock_lse = logsumexp;
++    if (!cu_seqlens_q.has_value() && !cu_seqlens_k.has_value() &&
++        custom_mask_type == static_cast<int64_t>(sdp::CustomMaskType::CausalFromBottomRight) && M > N) {
++      stock_lse = logsumexp.clone();
++      stock_lse.slice(2, 0, M - N).fill_(std::numeric_limits<float>::infinity());
++    }
++#else
++    const auto& stock_out = out;
++    const auto& stock_lse = logsumexp;
++#endif
++
+     // TODO: Initialize unconditional Params fields with C++20 designated initializers.
+     typename Kernel::Params p;
+     p.query_ptr = (const scalar_t*)query.const_data_ptr();
+     p.key_ptr = (const scalar_t*)key.const_data_ptr();
+     p.value_ptr = (const scalar_t*)value.const_data_ptr();
+-    p.logsumexp_ptr = (typename Kernel::lse_scalar_t const *)logsumexp.const_data_ptr();
+-    p.output_ptr = (const scalar_t*)out.const_data_ptr();
++    p.logsumexp_ptr = (typename Kernel::lse_scalar_t const *)stock_lse.const_data_ptr();
++    p.output_ptr = (const scalar_t*)stock_out.const_data_ptr();
+     p.grad_output_ptr = (const scalar_t*)grad_out.const_data_ptr();
+     p.grad_query_ptr = (scalar_t*)grad_q.data_ptr();
+     p.grad_key_ptr =
+@@ -802,14 +851,14 @@ _efficient_attention_backward(
+       p.window_size = *window_size;
+     }
+ 
+-    ASSIGN_CHECK_OVERFLOW(p.lse_strideB, logsumexp.stride(0));
+-    ASSIGN_CHECK_OVERFLOW(p.lse_strideH, logsumexp.stride(1));
++    ASSIGN_CHECK_OVERFLOW(p.lse_strideB, stock_lse.stride(0));
++    ASSIGN_CHECK_OVERFLOW(p.lse_strideH, stock_lse.stride(1));
+     ASSIGN_CHECK_OVERFLOW(p.gO_strideB, grad_out.stride(0));
+     ASSIGN_CHECK_OVERFLOW(p.gO_strideM, grad_out.stride(1));
+     ASSIGN_CHECK_OVERFLOW(p.gO_strideH, grad_out.stride(2));
+ 
+-    ASSIGN_CHECK_OVERFLOW(p.o_strideB, out.stride(0));
+-    ASSIGN_CHECK_OVERFLOW(p.o_strideH, out.stride(2));
++    ASSIGN_CHECK_OVERFLOW(p.o_strideB, stock_out.stride(0));
++    ASSIGN_CHECK_OVERFLOW(p.o_strideH, stock_out.stride(2));
+ 
+     ASSIGN_CHECK_OVERFLOW(p.gQ_strideB, grad_q.stride(0));
+     ASSIGN_CHECK_OVERFLOW(p.gK_strideB, grad_k_expanded.stride(0));
+@@ -969,6 +1018,14 @@ _efficient_attention_backward(
+                  }));
+   TORCH_CHECK(kernel_launched, "cutlassB: no kernel found to launch!");
+   AT_CUDA_CHECK(cudaGetLastError());
++#ifdef USE_XAVIER_FLASH
++  // Entirely masked query rows may be skipped by CUTLASS, leaving their empty-allocated dQ unwritten.
++  if (!cu_seqlens_q.has_value() && !cu_seqlens_k.has_value() &&
++      custom_mask_type == static_cast<int64_t>(sdp::CustomMaskType::CausalFromBottomRight) && M > N) {
++    grad_q.slice(1, 0, M - N).zero_();
++  }
++#endif
++
+   if (nH != nHkv) {
+     at::sum_out(
+         grad_k,
+diff --git a/caffe2/CMakeLists.txt b/caffe2/CMakeLists.txt
+index bf0e3f0..e9c4b4e 100644
+--- a/caffe2/CMakeLists.txt
++++ b/caffe2/CMakeLists.txt
+@@ -1139,6 +1139,9 @@ elseif(USE_CUDA)
+   if(USE_MEM_EFF_ATTENTION)
+     target_compile_definitions(torch_cuda PRIVATE USE_MEM_EFF_ATTENTION)
+   endif()
++  if(USE_XAVIER_FLASH)
++    set_property(SOURCE "${PROJECT_SOURCE_DIR}/aten/src/ATen/native/transformers/cuda/attention.cu" "${PROJECT_SOURCE_DIR}/aten/src/ATen/native/transformers/cuda/attention_backward.cu" TARGET_DIRECTORY torch_cuda APPEND PROPERTY COMPILE_DEFINITIONS USE_XAVIER_FLASH)
++  endif()
+   if(BUILD_LAZY_CUDA_LINALG)
+     add_library(torch_cuda_linalg ${ATen_CUDA_LINALG_SRCS})
+     target_compile_definitions(torch_cuda_linalg PRIVATE USE_CUDA BUILD_LAZY_CUDA_LINALG)

@@ -1,0 +1,34 @@
+# journal.allow - known harmless kernel/journal messages, used by SVC-03 (dmesg err), SVC-04 (journal err) and SVC-05 (journal warning).
+# Columns (TAB): profiles  max-count  ERE  reason.   max-count = how many lines per boot may match this rule (more are reported).
+# profiles: comma list of primary mainline-l1 mainline-l2 mainline-l3 rescue or the aliases all stock ml ml2 nvme (see catalogue.tsv).
+# ERE: awk extended regex, no {n} intervals (mawk), matched against the whole log line. Every entry cites the report that classified it.
+# To accept a new message: add a row WITH its reason and the first report/snapshot that saw it; never widen an existing regex.
+all	1	tegra-mc .*eqosw: write @0x[0-9a-f]+: EMEM address decode error	UEFI leaves the EQOS DMA engine running; one early fault per boot, harmless (report 14 7.5, post-e2 snapshot)
+all	1	mmc0: running CQE recovery	eMMC command-queue recovery once at probe (report 14 7.5)
+all	1	zram_generator.*algorithm "zstd" not recognised	zram falls back to its default algorithm; kernel gap tracked in KERN-09 (report 14 7.7 item 4)
+all	2	Direct firmware load for regulatory.db failed	wireless-regdb not installed, no WiFi use (report 14 7.5)
+ml	1	check access for rdinit=/init failed: -2, ignoring	normal line of a kernel booted without initramfs (report 14 7.3)
+all	2	bpf-restrict-fs: .*(Failed to link|BPF LSM)	BPF LSM not in lsm= ; cosmetic (report 14 7.5, post-phase-c snapshot)
+all	8	nv-update-verifier.service:3: Invalid URL, ignoring	known cosmetic Documentation= bug of the l4t package unit, printed per daemon-reload (report 07 section 3)
+mainline-l1	1	platform 31c0000.i2c: deferred probe pending	host1x/display blacklisted on L1; disappears with L2 (report 14 7.5)
+mainline-l1,mainline-l2	2	systemd-modules-load.*Failed to find module '(nvgpu|nvmap)'	no GPU driver on L1/L2 by design; absent on L3+ (report 14 7.3)
+all	4	systemd-networkd.*Found matching .network file, based on potentially unpredictable interface name	net.ifnames=0 keeps eth0; networkd only warns (post-e2 snapshot)
+all	4	systemd-resolved.*Using degraded feature set UDP instead of UDP\+EDNS0 for DNS server	the LAN router's DNS lacks EDNS0 (post-e2 snapshot)
+all	2	dbus-broker-launch.*org.freedesktop.home1.*could not be found	systemd-homed is not installed (post-e2 snapshot)
+stock	2	systemd-journald.service: unit configures an IP firewall, but the local system does not support BPF/cgroup firewalling	5.10 without cgroup BPF (AGENTS.md 0.0.1 known quirks, post-phase-c snapshot)
+stock	1	Reported kernel version 5.10.216-tegra is older than systemd's required baseline	systemd 262 on the stock 5.10 kernel (AGENTS.md 0.0.1 known quirks)
+ml	2	(hwmon: temp1_input not attached to any thermal zone|tegra186-emc .*sync_state\(\) pending)	DT/driver notes of mainline (report 14 7.5)
+mainline-l2,mainline-l4	1	dbus-broker-launch\[[0-9]+\]: Ignoring duplicate name 'org\.fcitx\.Fcitx5' in service file	two D-Bus service files under /usr/share/dbus-1/services claim org.fcitx.Fcitx5; dbus-broker keeps the first and logs this once per boot, no functional effect seen (first L4 validation run, 2026-11-12)
+mainline-l2,mainline-l4	1	sddm-helper\[[0-9]+\]: gkr-pam: couldn't unlock the login keyring	SDDM autologin gives pam_gnome_keyring no password to unlock the login keyring with, by design of the autologin session (first L4 validation run, 2026-11-12)
+stock	2	ufs_tegra 2450000\.ufshci: ufshcd_get_vreg: vcc get failed, err=-517	no UFS device on the AGX Xavier devkit: the controller probe is deferred twice (first board run, 2026-11-12)
+stock	40	tegradc 15200000\.display: (dc_poll_register 0x41: timeout|dc timeout waiting for DC to stop|timeout waiting for (win assignments|postcomp init state) to promote|tegra_nvdisp_head_enable, failed head enable)	known stock-kernel issue on this board: nvdisplay cannot enable head0 (HDMI) without a display session; the headless server entry never uses it (report 04 section 2)
+stock	2	tegradc 15200000\.display: (dc_hdmi_hotplug_init: couldn't get regulator vdd_hdmi_5v0|dc_probe: failed hotplug init), -517	EPROBE_DEFER: the first probe of display head0 runs before the vdd_hdmi_5v0 regulator exists, is retried by the driver core and then logs "probed" and "fb registered"; timing dependent (seen on the 2026-11-12 18:04 boot, absent on 17:48; DesktopFinish pre-L4 run)
+stock	40	WARNING: Unprivileged eBPF is enabled, data leaks possible via Spectre v2 BHB attacks	kernel.unprivileged_bpf_disabled=0 on the stock kernel (reported by SEC-03); the line repeats after boot (2 at boot, 3-4 of each of the two texts after the first validation runs; trigger not identified), so the budget is generous (first board run, 2026-11-12)
+stock	1	systemd-modules-load\[[0-9]+\]: Failed to find module 'crypto_user'	a modules-load.d entry of the Omarchy packages names crypto_user, which the stock 5.10 kernel lacks (first board run; listed as a finding in report 19)
+stock	8	IRQ[0-9]+: set affinity failed\(-22\)	stock Tegra194 IRQs cannot be moved to the cores that MODE_15W_DESKTOP keeps offline (first board run, 2026-11-12)
+stock	2	\(udev-worker\).*set-wireless-regdom.* failed with exit code 1	wireless-regdb hook without any WiFi hardware (first board run)
+stock	1	zram_generator::generator: modprobe "crypto-zstd" failed	same zstd gap as KERN-09 on the stock kernel
+stock	2	systemd-sysctl.*Couldn't write '(fq|bbr)' to 'net/(core/default_qdisc|ipv4/tcp_congestion_control)'	Omarchy's 90-omarchy sysctl asks for fq/BBR; the stock 5.10 kernel has neither (first board run; listed as a finding in report 19)
+stock	3	kernel: (edid invalid|Reserved SVD code 11[0-9])	LG TV EDID oddities reported by the stock tegradc/HDMI code (first board run)
+stock	4	unknown: (Switching from initrd to actual rootfs|Rootfs mounted over|Root device found|Found dev node)	messages of the L4T initrd logged under identifier 'unknown' (first board run)
+all	4	hid-generic .*device has no listeners, quitting	the third HID interface of a Logitech Unifying/Bolt receiver has no input driver; benign (board validation 2026-11-13)

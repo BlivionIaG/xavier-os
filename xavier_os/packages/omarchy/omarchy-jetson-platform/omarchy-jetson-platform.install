@@ -1,0 +1,20 @@
+# Scriptlet for omarchy-jetson-platform. Deliberately does nothing to /boot, the
+# boot chain, UEFI variables or the running system's services: writing boot
+# entries is an explicit step (omarchy-jetson-boot update), done by the image
+# builder or by the administrator, or by the 95-omarchy-jetson-boot hook when a
+# kernel package changes.
+
+post_install() {
+  cat <<'MSG'
+omarchy-jetson-platform: installed. Nothing in /boot was changed.
+  1. Review /etc/omarchy-jetson/boot.conf and /etc/omarchy-jetson/cmdline.
+  2. Preview:   omarchy-jetson-boot update --dry-run
+  3. Write the entries:  sudo omarchy-jetson-boot update   (extlinux.conf is backed up first)
+  4. Check:     omarchy-jetson-boot verify
+(nv-update-verifier.service and nvbootctrl come from the L4T packages l4t-init / l4t-tools.)
+MSG
+}
+
+post_upgrade() {
+  :
+}

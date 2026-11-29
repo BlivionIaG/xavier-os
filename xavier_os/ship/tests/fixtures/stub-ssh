@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# stub-ssh - a fake `ssh` for tests/run_tests.sh. It never opens a connection.
+# Contract: accepts only the host "fake-board" (any other host: exit 255, like an unreachable machine); logs every call to $STUB_LOG;
+#   when the remote command is `sh -s` (the board probe) it answers with the key=value fixture $STUB_PROBE (after the optional sed script $STUB_PROBE_SED);
+#   every other remote command is only logged (stdin is consumed and counted) and succeeds, unless $STUB_FAIL_MATCH is a regex that the command matches (exit 1).
+# Environment: STUB_LOG (required), STUB_PROBE (fixture file), STUB_PROBE_SED (optional sed expression), STUB_UNREACHABLE=1 (always exit 255).
+set -u
+: "${STUB_LOG:?}"
+host='' cmd='' args=("$@")
+i=0
+while ((i < ${#args[@]})); do
+  a=${args[$i]}
+  case $a in
+    -o | -i | -p | -l | -F | -J) i=$((i + 2)); continue ;;
+    -*) i=$((i + 1)); continue ;;
+  esac
+  host=$a
+  cmd=${args[*]:$((i + 1))}
+  break
+done
+in=$(mktemp "${TMPDIR:-/tmp}/stub-ssh-in.XXXXXX")
+cat >"$in"
+stdin_bytes=$(wc -c <"$in" | tr -d ' ')
+stdin_sha=$(shasum -a 256 <"$in" | cut -d' ' -f1)
+rm -f "$in"
+printf 'ssh host=%s cmd=%s stdin_bytes=%s stdin_sha=%s opts=%s\n' "$host" "$cmd" "$stdin_bytes" "$stdin_sha" "$*" >>"$STUB_LOG"
+if [[ $host != fake-board ]]; then echo "stub-ssh: could not resolve hostname $host" >&2; exit 255; fi
+if [[ ${STUB_UNREACHABLE:-0} == 1 ]]; then echo "stub-ssh: connect to host fake-board port 22: Connection timed out" >&2; exit 255; fi
+if [[ $cmd == 'sh -s' ]]; then
+  if [[ -n ${STUB_PROBE_SED:-} ]]; then sed -e "$STUB_PROBE_SED" "$STUB_PROBE"; else cat "$STUB_PROBE"; fi
+  exit 0
+fi
+if [[ -n ${STUB_FAIL_MATCH:-} && $cmd =~ $STUB_FAIL_MATCH ]]; then echo "stub-ssh: forced failure" >&2; exit 1; fi
+exit 0

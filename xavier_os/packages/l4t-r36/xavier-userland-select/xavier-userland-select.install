@@ -1,0 +1,16 @@
+# xavier-userland-select: the unit is enabled by its sysinit.target.wants symlink inside the package; there is no scriptlet work
+# on install. On removal the runtime-created ld.so.conf.d symlink and the cache entry it caused are cleaned up.
+post_install() {
+  echo ":: xavier-userland-select: an R36 boot (uname -r matching '*-gpu', see /etc/xavier/userland.conf) puts /usr/lib/aarch64-linux-gnu/nvidia"
+  echo "   in front of the R35 libs; every other boot is unchanged. Needs l4t-r36-core for the R36 side. Report 21."
+  echo ":: xavier-gpu-cap.service (started by udev when /sys/class/devfreq/17000000.gpu appears) holds the OOT nvgpu clock range to the"
+  echo "   MODE_15W_DESKTOP limits (/etc/xavier/gpu-cap.conf); only on '*-gpu' kernels. Report 24."
+}
+
+pre_remove() {
+  if [ -L /etc/ld.so.conf.d/00-xavier-userland.conf ]; then
+    rm -f /etc/ld.so.conf.d/00-xavier-userland.conf
+    ldconfig || true
+  fi
+  rm -f /run/xavier/userland
+}

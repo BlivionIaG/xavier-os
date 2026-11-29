@@ -1,0 +1,19 @@
+[package]
+name = "gv11b_bridge"
+version = "0.1.0"
+edition = "2021"
+description = "Direct GV11B (Tegra194) hardware compute, copy engine, cubin, and rmapi bridge driving nv_rs_core over Linux /dev/nvgpu/igpu0/* + /dev/nvmap"
+
+[[bin]]
+name = "nvdriver-gv11b-runner"
+path = "src/main.rs"
+
+[dependencies]
+nv-rs-abi = { git = "https://github.com/QuixiAI/nvdriver.git", rev = "4e77c1b9a13a581e73143428e0cca0369beca0b1" }
+nv-rs-core = { git = "https://github.com/QuixiAI/nvdriver.git", rev = "4e77c1b9a13a581e73143428e0cca0369beca0b1" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

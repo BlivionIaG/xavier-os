@@ -1,0 +1,3 @@
+# The nvgpu devfreq device (/sys/class/devfreq/17000000.gpu) is created by the driver, not by the platform bus, so start the cap unit
+# when it appears (module load on boot, a later modprobe, or a reload). Idempotent; see the header of /usr/bin/xavier-gpu-cap and /etc/xavier/gpu-cap.conf.
+SUBSYSTEM=="devfreq", KERNEL=="17000000.gpu", ACTION=="add", TAG+="systemd", ENV{SYSTEMD_WANTS}+="xavier-gpu-cap.service"

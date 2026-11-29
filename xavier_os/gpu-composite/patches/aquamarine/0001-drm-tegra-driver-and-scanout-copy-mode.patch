@@ -1,0 +1,425 @@
+diff -r a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt	2026-11-13 14:15:07.856478616 +0100
++++ b/CMakeLists.txt	2026-11-13 14:30:37.095245000 +0100
+@@ -167,6 +167,15 @@
+   COMMAND commitThread "commitThread")
+ add_dependencies(tests commitThread)
+ 
++add_executable(scanoutCopy "tests/ScanoutCopy.cpp")
++target_include_directories(scanoutCopy PRIVATE "./src/include")
++target_link_libraries(scanoutCopy PRIVATE PkgConfig::deps aquamarine)
++add_test(
++  NAME "scanoutCopy"
++  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}/tests
++  COMMAND scanoutCopy "scanoutCopy")
++add_dependencies(tests scanoutCopy)
++
+ # Installation
+ install(TARGETS aquamarine)
+ install(DIRECTORY "include/aquamarine" DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+diff -r a/include/aquamarine/backend/Backend.hpp b/include/aquamarine/backend/Backend.hpp
+--- a/include/aquamarine/backend/Backend.hpp	2026-11-13 14:15:07.858271560 +0100
++++ b/include/aquamarine/backend/Backend.hpp	2026-11-13 14:30:37.095638000 +0100
+@@ -37,6 +37,7 @@
+         AQ_BACKEND_GPU_DRIVER_NVIDIA,  // proprietary nvidia-drm
+         AQ_BACKEND_GPU_DRIVER_NOUVEAU, // open source nouveau
+         AQ_BACKEND_GPU_DRIVER_EVDI,    // displayLink virtual driver
++        AQ_BACKEND_GPU_DRIVER_TEGRA,   // tegra-drm (Jetson); appended last to keep the ABI of existing values
+     };
+ 
+     enum eBackendRequestMode : uint32_t {
+diff -r a/include/aquamarine/backend/DRM.hpp b/include/aquamarine/backend/DRM.hpp
+--- a/include/aquamarine/backend/DRM.hpp	2026-11-13 14:15:07.858602737 +0100
++++ b/include/aquamarine/backend/DRM.hpp	2026-11-13 14:30:37.096092000 +0100
+@@ -505,6 +505,7 @@
+         bool     updateSecondaryRendererState(DRMFBList* retired = nullptr);
+         bool     grabFormats();
+         bool     shouldBlit();
++        bool     scanoutCopy();
+         void     scanConnectors();
+         void     scanLeases();
+         void     restoreAfterVT();
+diff -r a/src/backend/drm/DRM.cpp b/src/backend/drm/DRM.cpp
+--- a/src/backend/drm/DRM.cpp	2026-11-13 14:15:07.861530974 +0100
++++ b/src/backend/drm/DRM.cpp	2026-11-13 14:52:13.434895000 +0100
+@@ -36,6 +36,8 @@
+ #include "Props.hpp"
+ #include "FormatUtils.hpp"
+ #include "Shared.hpp"
++#include "ScanoutCopy.hpp"
++#include <poll.h>
+ #include "hwdata.hpp"
+ #include "Renderer.hpp"
+ #include "OutputTiming.hpp"
+@@ -856,9 +858,15 @@
+ }
+ 
+ bool Aquamarine::CDRMBackend::shouldBlit() {
+-    return primary && rendererRequired;
++    return (primary || scanoutCopy()) && rendererRequired;
+ }
+ 
++bool Aquamarine::CDRMBackend::scanoutCopy() {
++    // The primary backend of a Tegra GPU renders into render-only buffers and copies them to KMS
++    // dumb buffers (AQ_SCANOUT_COPY). Everything else keeps the upstream scanout path.
++    return !primary && rendererRequired && driver == AQ_BACKEND_GPU_DRIVER_TEGRA && scanoutCopyFromEnv() != eScanoutCopy::OFF;
++}
++
+ bool Aquamarine::CDRMBackend::initMgpu() {
+     if (!rendererRequired)
+         return true;
+@@ -879,6 +887,13 @@
+ 
+     rendererState.renderer = CDRMRenderer::attempt(backend.lock(), gpu->renderNodeFd >= 0 ? gpu->renderNodeFd : gpu->fd);
+ 
++    if (!rendererState.renderer && newAllocator) {
++        // the EGL device list may not name this DRM device (vendor stacks name their own node), but the
++        // allocator's GBM device is known good: let EGL derive the display from it
++        backend->log(AQ_LOG_DEBUG, "drm: initMgpu: no EGL device matches the drm fd, trying the GBM platform");
++        rendererState.renderer = CDRMRenderer::attempt(backend.lock(), newAllocator);
++    }
++
+     if (!rendererState.renderer) {
+         backend->log(AQ_LOG_ERROR, "drm: initMgpu: no renderer");
+         return false;
+@@ -1110,6 +1125,8 @@
+             return AQ_BACKEND_GPU_DRIVER_NOUVEAU;
+         if (name == "evdi")
+             return AQ_BACKEND_GPU_DRIVER_EVDI;
++        if (name == "tegra")
++            return AQ_BACKEND_GPU_DRIVER_TEGRA;
+ 
+         return AQ_BACKEND_GPU_DRIVER_UNKNOWN;
+     };
+@@ -1544,6 +1561,8 @@
+         else {
+             auto r = CDRMRenderer::attempt(backend.lock(), gpu->renderNodeFd >= 0 ? gpu->renderNodeFd : gpu->fd);
+             if (!r)
++                r = CDRMRenderer::attempt(backend.lock(), a);
++            if (!r)
+                 backend->log(AQ_LOG_ERROR, "drm: onReady: no renderer for gl formats");
+             else {
+                 TRACE(backend->log(AQ_LOG_TRACE, std::format("drm: onReady: gathered {} gl formats", r->formats.size())));
+@@ -2628,7 +2647,7 @@
+     }
+ 
+     // we can't go further without a blit
+-    if (backend->primary && onlyTest)
++    if ((backend->primary || backend->scanoutCopy()) && onlyTest)
+         return true;
+ 
+     SDRMConnectorCommitData data;
+@@ -2690,28 +2709,63 @@
+ 
+             TRACE(backend->backend->log(AQ_LOG_TRACE, "drm: Backend requires blit, blitting"));
+ 
+-            auto NEWAQBUF = nextMgpuBuffer(backend->rendererState.allocator);
++            const bool COPY = backend->scanoutCopy();
++            if (COPY && !backend->dumbAllocator) {
++                backend->backend->log(AQ_LOG_ERROR, "drm: scanout copy requires the dumb allocator, which is missing");
++                return false;
++            }
++
++            auto NEWAQBUF = nextMgpuBuffer(COPY ? SP<IAllocator>(backend->dumbAllocator) : SP<IAllocator>(backend->rendererState.allocator));
+             if (!NEWAQBUF)
+                 return false;
+ 
+             SP<Aquamarine::CDRMRenderer> primaryRenderer;
+             if (backend->primary)
+                 primaryRenderer = backend->primary->rendererState.renderer;
+-            auto blitResult = backend->rendererState.renderer->blit(
++            const auto COPY_T0     = std::chrono::steady_clock::now();
++            auto       blitResult = backend->rendererState.renderer->blit(
+                 STATE.buffer, NEWAQBUF, primaryRenderer, (COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_EXPLICIT_IN_FENCE) ? STATE.explicitInFence : -1);
+             if (!blitResult.success) {
+                 backend->backend->log(AQ_LOG_ERROR, "drm: Backend requires blit, but blit failed");
+                 return false;
+             }
+ 
+-            // replace the explicit in fence if the blitting backend returned one, otherwise discard old. Passed fence from the client is wrong.
+-            // if the commit doesn't have an explicit fence, don't use the one we created, just fallback to implicit
+-            static auto NO_EXPLICIT = envEnabled("AQ_MGPU_NO_EXPLICIT");
+-            if (blitResult.syncFD.has_value() && !NO_EXPLICIT && (COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_EXPLICIT_IN_FENCE))
+-                data.outputState.explicitInFence = blitResult.syncFD.value();
+-            else
++            if (COPY) {
++                // KMS scans out a plain dumb buffer and gets no GPU fence from us: the CPU waits for the
++                // blit (a fence fd only exists when the copy ran on the GPU) before the flip is queued.
++                if (blitResult.syncFD.has_value()) {
++                    pollfd P = {.fd = blitResult.syncFD.value(), .events = POLLIN, .revents = 0};
++                    if (poll(&P, 1, 250) <= 0)
++                        backend->backend->log(AQ_LOG_WARNING, "drm: scanout copy: GPU copy fence did not signal within 250ms");
++                    close(blitResult.syncFD.value());
++                }
+                 data.outputState.explicitInFence = -1;
+ 
++                // AQ_COPY_STATS=1: one DEBUG line per 120 copies (blit + fence wait), for the validation runs
++                static const bool STATS = envEnabled("AQ_COPY_STATS");
++                if (STATS) {
++                    static uint64_t n = 0;
++                    static double   sumMs = 0, maxMs = 0;
++                    const double    MS = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - COPY_T0).count();
++                    n++;
++                    sumMs += MS;
++                    maxMs = std::max(maxMs, MS);
++                    if (n % 120 == 0) {
++                        backend->backend->log(AQ_LOG_DEBUG, std::format("drm: scanout copy stats: {} copies, last 120 avg {:.2f} ms max {:.2f} ms", n, sumMs / 120, maxMs));
++                        sumMs = 0;
++                        maxMs = 0;
++                    }
++                }
++            } else {
++                // replace the explicit in fence if the blitting backend returned one, otherwise discard old. Passed fence from the client is wrong.
++                // if the commit doesn't have an explicit fence, don't use the one we created, just fallback to implicit
++                static auto NO_EXPLICIT = envEnabled("AQ_MGPU_NO_EXPLICIT");
++                if (blitResult.syncFD.has_value() && !NO_EXPLICIT && (COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_EXPLICIT_IN_FENCE))
++                    data.outputState.explicitInFence = blitResult.syncFD.value();
++                else
++                    data.outputState.explicitInFence = -1;
++            }
++
+             drmFB = CDRMFB::create(NEWAQBUF, backend, nullptr); // will return attachment if present
+         } else {
+             const bool EVDI = backend->driver == AQ_BACKEND_GPU_DRIVER_EVDI;
+@@ -2818,7 +2872,7 @@
+     // making larger modes unreachable.
+     // If the consumer already reconfigured the swapchain to the new size, attach a fresh buffer from it.
+     bool acquiredModesetBuffer = false;
+-    if (data.modeset && data.mainFB && swapchain && data.mainFB->buffer->size != MODE->pixelSize && swapchain->currentOptions().size == MODE->pixelSize) {
++    if (data.modeset && data.mainFB && swapchain && !backend->scanoutCopy() && data.mainFB->buffer->size != MODE->pixelSize && swapchain->currentOptions().size == MODE->pixelSize) {
+         if (auto newBuf = swapchain->next(nullptr); newBuf) {
+             if (auto newFB = CDRMFB::create(newBuf, backend, nullptr); newFB && !newFB->dead) {
+                 data.mainFB           = newFB;
+@@ -2920,7 +2974,7 @@
+ 
+         SP<CDRMFB> fb;
+ 
+-        if (backend->primary) {
++        if (backend->primary || backend->scanoutCopy()) {
+             if (!backend->rendererRequired) {
+                 TRACE(backend->backend->log(AQ_LOG_TRACE, "drm: backend has no renderer, no cursor plane"));
+                 setCursorVisible(false);
+@@ -2941,7 +2995,7 @@
+ 
+             if (!mgpu.cursorSwapchain) {
+                 TRACE(backend->backend->log(AQ_LOG_TRACE, "drm: No cursorSwapchain for blit, creating"));
+-                mgpu.cursorSwapchain = CSwapchain::create(backend->rendererState.allocator, backend.lock());
++                mgpu.cursorSwapchain = CSwapchain::create(backend->scanoutCopy() && backend->dumbAllocator ? SP<IAllocator>(backend->dumbAllocator) : SP<IAllocator>(backend->rendererState.allocator), backend.lock());
+             }
+ 
+             const auto FORMAT = bufferType == eBufferType::BUFFER_TYPE_SHM ? buffer->shm().format : buffer->dmabuf().format;
+@@ -3109,7 +3163,7 @@
+         return 0;
+ 
+     // queued commits only do direct imports, the evdi CPU copy goes through commitState
+-    if (backend->cpuCopyFallback)
++    if (backend->cpuCopyFallback || backend->scanoutCopy())
+         return 0;
+ 
+     uint32_t capabilities = AQ_OUTPUT_COMMIT_CAPABILITY_QUEUED | AQ_OUTPUT_COMMIT_CAPABILITY_TIMED;
+diff -r a/src/backend/drm/Renderer.cpp b/src/backend/drm/Renderer.cpp
+--- a/src/backend/drm/Renderer.cpp	2026-11-13 14:15:07.862405561 +0100
++++ b/src/backend/drm/Renderer.cpp	2026-11-13 14:30:37.096728000 +0100
+@@ -10,6 +10,7 @@
+ #include "FormatUtils.hpp"
+ #include <aquamarine/allocator/GBM.hpp>
+ #include <hyprutils/os/FileDescriptor.hpp>
++#include "ScanoutCopy.hpp"
+ 
+ using namespace Aquamarine;
+ using namespace Hyprutils::Memory;
+@@ -1010,7 +1011,10 @@
+     const auto& toDma = to->dmabuf();
+ 
+     const auto  cpuOnly        = to->attachments.get<CDRMRendererBufferCPUOnlyAttachment>();
+-    bool        destImportable = !(cpuOnly && cpuOnly->renderer == self) && verifyDestinationDMABUF(toDma);
++    // AQ_SCANOUT_COPY=cpu|gpu pins how a KMS dumb destination is written (diagnostics); auto keeps the
++    // upstream order: GPU render into the dumb buffer if EGL takes it, CPU readback otherwise.
++    const auto  COPY_MODE      = (to->caps() & BUFFER_CAPABILITY_DATAPTR) ? scanoutCopyFromEnv() : eScanoutCopy::OFF;
++    bool        destImportable = COPY_MODE != eScanoutCopy::CPU && !(cpuOnly && cpuOnly->renderer == self) && verifyDestinationDMABUF(toDma);
+ 
+     if (destImportable) {
+         auto attachment = to->attachments.get<CDRMRendererBufferOutputAttachment>();
+@@ -1054,6 +1058,11 @@
+     }
+ 
+     if (!destImportable) {
++        if (COPY_MODE == eScanoutCopy::GPU) {
++            backend->log(AQ_LOG_ERROR, "EGL (blit): AQ_SCANOUT_COPY=gpu, but the dumb destination cannot be rendered to by the GPU");
++            return {};
++        }
++
+         if (!(to->caps() & BUFFER_CAPABILITY_DATAPTR)) {
+             backend->log(AQ_LOG_ERROR, "EGL (blit): destination cannot be imported and has no CPU mapping");
+             return {};
+diff -r a/src/include/ScanoutCopy.hpp b/src/include/ScanoutCopy.hpp
+--- a/src/include/ScanoutCopy.hpp	1970-01-01 01:00:00.000000000 +0100
++++ b/src/include/ScanoutCopy.hpp	2026-11-13 14:30:37.093973000 +0100
+@@ -0,0 +1,38 @@
++#pragma once
++
++#include <cstdint>
++#include <string_view>
++#include <vector>
++#include <aquamarine/backend/Misc.hpp>
++
++namespace Aquamarine {
++    /*
++        Scanout-copy mode (xavier-gpu): the compositor renders into a render-only buffer allocated by
++        the GL vendor's GBM and the result is copied into a KMS dumb buffer that the display
++        controller scans out. Needed when the GL stack and the display controller share no usable
++        buffer layout (Jetson: NVIDIA GL allocates kind 0xfe, planes took kind 0 only, LINEAR is
++        external-only in EGL).
++
++        Selected with AQ_SCANOUT_COPY. Unset/0/off keeps upstream behaviour byte for byte.
++    */
++    enum class eScanoutCopy : uint8_t {
++        OFF  = 0,
++        AUTO = 1, /* GPU render into the dumb buffer when EGL accepts it, else CPU readback */
++        GPU  = 2, /* GPU only, never fall back (diagnostics) */
++        CPU  = 3, /* always glReadPixels into the mapped dumb buffer */
++    };
++
++    eScanoutCopy          parseScanoutCopy(std::string_view value);
++    eScanoutCopy          scanoutCopyFromEnv(); /* parsed once, then cached */
++
++    /* NVIDIA block-linear modifier helpers (drm_fourcc.h DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D) */
++    bool                  modifierIsNvidiaBlockLinear(uint64_t modifier);
++    bool                  modifierIsNvidiaCompressed(uint64_t modifier);
++
++    /*
++        Modifiers a render-only buffer of `format` may use. The renderable list is already free of
++        external-only entries (buildGlFormats()); this also drops INVALID and compressed NVIDIA
++        layouts. Order is kept.
++    */
++    std::vector<uint64_t> renderOnlyModifiers(const std::vector<SDRMFormat>& renderable, uint32_t format);
++};
+diff -r a/src/utils/ScanoutCopy.cpp b/src/utils/ScanoutCopy.cpp
+--- a/src/utils/ScanoutCopy.cpp	1970-01-01 01:00:00.000000000 +0100
++++ b/src/utils/ScanoutCopy.cpp	2026-11-13 14:30:37.094447000 +0100
+@@ -0,0 +1,54 @@
++#include "ScanoutCopy.hpp"
++#include <algorithm>
++#include <cstdlib>
++#include <drm_fourcc.h>
++
++using namespace Aquamarine;
++
++eScanoutCopy Aquamarine::parseScanoutCopy(std::string_view value) {
++    if (value.empty() || value == "0" || value == "off" || value == "no" || value == "false")
++        return eScanoutCopy::OFF;
++    if (value == "cpu")
++        return eScanoutCopy::CPU;
++    if (value == "gpu")
++        return eScanoutCopy::GPU;
++    // 1, auto, on, anything else that was clearly meant to enable it
++    return eScanoutCopy::AUTO;
++}
++
++eScanoutCopy Aquamarine::scanoutCopyFromEnv() {
++    static const eScanoutCopy MODE = []() {
++        const auto E = getenv("AQ_SCANOUT_COPY");
++        return parseScanoutCopy(E ? E : "");
++    }();
++    return MODE;
++}
++
++bool Aquamarine::modifierIsNvidiaBlockLinear(uint64_t modifier) {
++    if ((modifier >> 56) != DRM_FORMAT_MOD_VENDOR_NVIDIA)
++        return false;
++    // DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D sets bit 4 (0x10) and keeps bits 5..11 clear
++    return (modifier & 0xff0) == 0x10;
++}
++
++bool Aquamarine::modifierIsNvidiaCompressed(uint64_t modifier) {
++    if (!modifierIsNvidiaBlockLinear(modifier))
++        return false;
++    return ((modifier >> 23) & 0x7) != 0;
++}
++
++std::vector<uint64_t> Aquamarine::renderOnlyModifiers(const std::vector<SDRMFormat>& renderable, uint32_t format) {
++    std::vector<uint64_t> result;
++
++    const auto            IT = std::ranges::find_if(renderable, [format](const auto& f) { return f.drmFormat == format; });
++    if (IT == renderable.end())
++        return result;
++
++    for (const auto& m : IT->modifiers) {
++        if (m == DRM_FORMAT_MOD_INVALID || modifierIsNvidiaCompressed(m))
++            continue;
++        result.emplace_back(m);
++    }
++
++    return result;
++}
+diff -r a/tests/ScanoutCopy.cpp b/tests/ScanoutCopy.cpp
+--- a/tests/ScanoutCopy.cpp	1970-01-01 01:00:00.000000000 +0100
++++ b/tests/ScanoutCopy.cpp	2026-11-13 14:30:37.094775000 +0100
+@@ -0,0 +1,67 @@
++#include <drm_fourcc.h>
++#include <string>
++#include "ScanoutCopy.hpp"
++#include "shared.hpp"
++
++using namespace Aquamarine;
++
++// The XRGB8888 modifier set NVIDIA's R36.5.2 EGL reports on the Jetson AGX Xavier (report 28):
++// kind 0xfe (0x3000000000fe01x, 0x3000000004fe01x) is what NVIDIA GBM allocates, kind 0xdb is the
++// compressed variant. LINEAR is external-only and never reaches this list (buildGlFormats drops it).
++static std::vector<uint64_t> nvidiaXr24Renderable() {
++    std::vector<uint64_t> mods;
++    for (uint64_t base : {0x3000000000fe010ULL, 0x3000000004fe010ULL, 0x3000000008db010ULL, 0x300000000cdb010ULL}) {
++        for (uint64_t h = 0; h < 6; ++h)
++            mods.push_back(base + h);
++    }
++    mods.push_back(DRM_FORMAT_MOD_INVALID);
++    return mods;
++}
++
++int main() {
++    int ret = 0;
++
++    EXPECT(parseScanoutCopy("") == eScanoutCopy::OFF, true);
++    EXPECT(parseScanoutCopy("0") == eScanoutCopy::OFF, true);
++    EXPECT(parseScanoutCopy("off") == eScanoutCopy::OFF, true);
++    EXPECT(parseScanoutCopy("1") == eScanoutCopy::AUTO, true);
++    EXPECT(parseScanoutCopy("auto") == eScanoutCopy::AUTO, true);
++    EXPECT(parseScanoutCopy("cpu") == eScanoutCopy::CPU, true);
++    EXPECT(parseScanoutCopy("gpu") == eScanoutCopy::GPU, true);
++
++    EXPECT(modifierIsNvidiaBlockLinear(DRM_FORMAT_MOD_LINEAR), false);
++    EXPECT(modifierIsNvidiaBlockLinear(DRM_FORMAT_MOD_INVALID), false);
++    EXPECT(modifierIsNvidiaBlockLinear(I915_FORMAT_MOD_X_TILED), false);
++    EXPECT(modifierIsNvidiaBlockLinear(DRM_FORMAT_MOD_NVIDIA_16BX2_BLOCK(0)), true);
++    EXPECT(modifierIsNvidiaBlockLinear(0x3000000004fe014ULL), true);
++    EXPECT(modifierIsNvidiaCompressed(DRM_FORMAT_MOD_NVIDIA_16BX2_BLOCK(5)), false);
++    EXPECT(modifierIsNvidiaCompressed(0x3000000004fe014ULL), false);
++    EXPECT(modifierIsNvidiaCompressed(0x3000000008db010ULL), true);
++    EXPECT(modifierIsNvidiaCompressed(0x300000000cdb015ULL), true);
++
++    const std::vector<SDRMFormat> RENDERABLE = {
++        {.drmFormat = DRM_FORMAT_ARGB8888, .modifiers = nvidiaXr24Renderable()},
++        {.drmFormat = DRM_FORMAT_XRGB8888, .modifiers = nvidiaXr24Renderable()},
++    };
++
++    const auto XR24 = renderOnlyModifiers(RENDERABLE, DRM_FORMAT_XRGB8888);
++    EXPECT(XR24.size(), 12U);
++    EXPECT(XR24.front(), 0x3000000000fe010ULL);
++    EXPECT(XR24.at(5), 0x3000000000fe015ULL);
++    EXPECT(XR24.at(6), 0x3000000004fe010ULL);
++    EXPECT(XR24.back(), 0x3000000004fe015ULL);
++
++    bool anyBad = false;
++    for (auto m : XR24)
++        anyBad = anyBad || m == DRM_FORMAT_MOD_INVALID || modifierIsNvidiaCompressed(m);
++    EXPECT(anyBad, false);
++
++    EXPECT(renderOnlyModifiers(RENDERABLE, DRM_FORMAT_NV12).empty(), true);
++    EXPECT(renderOnlyModifiers({}, DRM_FORMAT_XRGB8888).empty(), true);
++
++    // a non-NVIDIA renderer keeps everything except INVALID
++    const std::vector<SDRMFormat> MESA = {{.drmFormat = DRM_FORMAT_XRGB8888, .modifiers = {DRM_FORMAT_MOD_LINEAR, I915_FORMAT_MOD_X_TILED, DRM_FORMAT_MOD_INVALID}}};
++    EXPECT(renderOnlyModifiers(MESA, DRM_FORMAT_XRGB8888).size(), 2U);
++
++    return ret;
++}

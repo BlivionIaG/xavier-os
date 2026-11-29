@@ -1,0 +1,73 @@
+From: Xavier OS <noreply@invalid>
+Subject: [PATCH] tegra-drm: accept NVIDIA GBM's BLOCK_LINEAR_2D(kind 0xfe) as the legacy 16Bx2 block-linear modifiers
+
+The planes only advertise LINEAR and the legacy DRM_FORMAT_MOD_NVIDIA_16BX2_BLOCK(0..5) [| SECTOR_LAYOUT] modifiers (kind 0).
+NVIDIA's R36 GBM/EGL allocator (libnvidia-allocator, GBM backend "tegra") names its GPU-renderable surfaces
+DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(c=0, s, g=0, k=0xfe, h), e.g. 0x3000000004fe014 (measured on the board, report 28:
+eglQueryDmaBufModifiersEXT(XR24) returns 25 entries: 0x3000000000fe010..15 and 0x3000000004fe010..15 (kind 0xfe, sector 0/1,
+height 0..5), 0x3000000008db010..15 and 0x300000000cdb010..15 (kind 0xdb, compressed) and 0x0 = LINEAR flagged external-only).
+The intersection of the plane's modifiers (LINEAR, kind 0 block-linear) and the EGL set is therefore LINEAR only, which EGL
+reports as "external_only" (sampling, not rendering; rendering into a LINEAR bo through a renderbuffer was not tested because
+CMA was exhausted): a compositor cannot render directly into a scanout-capable buffer without this patch [INFERENCE].
+
+Kind 0xfe is "generic 16Bx2", the layout the legacy modifiers (kind 0) already stand for. This patch
+
+  * advertises BLOCK_LINEAR_2D(0, s, 0, 0xfe, h) for s = 0/1, h = 0..5 on the shared (nvdisplay) planes (hub.c), and
+  * strips the kind in tegra_fb_get_tiling() when it is 0xfe with c = 0 and g = 0, so the existing switch maps it onto
+    TEGRA_BO_TILING_MODE_BLOCK / height h / sector layout. Compressed kinds (c != 0, e.g. 0xdb) and other generations stay -EINVAL.
+
+[INFERENCE] that the display engine reads kind 0xfe surfaces with the same BLOCK layout as kind 0: the R35 userspace did
+scan out GPU-rendered block-linear surfaces through TEGRA_DC_EXT_FLIP_FLAG_BLOCKLINEAR with no kind at all. The patch is
+NOT proven until DISP-28 shows a correct picture from a kind-0xfe surface (a visual check, or the DC CRC). Not compiled.
+
+Applies to nvidia-oot (series subdir `nvidia-oot`, -p1). Test: DISP-28 (tests/disp2x.sh), then the GPU-composited Hyprland
+experiment in docs/research/omarchy-port/28-display-max-spec.md section 8.
+
+---
+--- a/drivers/gpu/drm/tegra/fb.c
++++ b/drivers/gpu/drm/tegra/fb.c
+@@ -50,6 +50,18 @@
+ 			tiling->sector_layout = TEGRA_BO_SECTOR_LAYOUT_GPU;
+ 
+ 		modifier &= ~DRM_FORMAT_MOD_NVIDIA_SECTOR_LAYOUT;
++
++		/*
++		 * NVIDIA's userspace (libnvidia-allocator / GBM on R36) names its
++		 * block-linear surfaces BLOCK_LINEAR_2D(c=0, s, g=0, k=0xfe, h):
++		 * kind 0xfe is generic 16Bx2, the layout the legacy 16BX2_BLOCK(h)
++		 * modifiers (kind 0) already stand for. Treat them alike; any
++		 * compression (c), other GOB generation (g) or other kind stays
++		 * unsupported and falls through to -EINVAL below.
++		 */
++		if (((modifier >> 12) & 0xff) == 0xfe &&
++		    !(modifier & (0x3ULL << 20)) && !(modifier & (0x7ULL << 23)))
++			modifier &= ~(0xffULL << 12);
+ 	}
+ 
+ 	switch (modifier) {
+--- a/drivers/gpu/drm/tegra/hub.c
++++ b/drivers/gpu/drm/tegra/hub.c
+@@ -73,6 +73,23 @@
+ 	DRM_FORMAT_MOD_NVIDIA_16BX2_BLOCK(3) | DRM_FORMAT_MOD_NVIDIA_SECTOR_LAYOUT,
+ 	DRM_FORMAT_MOD_NVIDIA_16BX2_BLOCK(4) | DRM_FORMAT_MOD_NVIDIA_SECTOR_LAYOUT,
+ 	DRM_FORMAT_MOD_NVIDIA_16BX2_BLOCK(5) | DRM_FORMAT_MOD_NVIDIA_SECTOR_LAYOUT,
++	/*
++	 * The same layouts as BLOCK_LINEAR_2D(kind 0xfe, generic 16Bx2): how
++	 * NVIDIA's GBM/EGL allocator (R36) names GPU-rendered scanout buffers.
++	 * tegra_fb_get_tiling() maps them onto the legacy modifiers above.
++	 */
++	DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(0, 0, 0, 0xfe, 0),
++	DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(0, 0, 0, 0xfe, 1),
++	DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(0, 0, 0, 0xfe, 2),
++	DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(0, 0, 0, 0xfe, 3),
++	DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(0, 0, 0, 0xfe, 4),
++	DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(0, 0, 0, 0xfe, 5),
++	DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(0, 1, 0, 0xfe, 0),
++	DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(0, 1, 0, 0xfe, 1),
++	DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(0, 1, 0, 0xfe, 2),
++	DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(0, 1, 0, 0xfe, 3),
++	DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(0, 1, 0, 0xfe, 4),
++	DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(0, 1, 0, 0xfe, 5),
+ 	/* sentinel */
+ 	DRM_FORMAT_MOD_INVALID
+ };

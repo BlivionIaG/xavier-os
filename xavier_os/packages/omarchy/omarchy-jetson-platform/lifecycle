@@ -1,0 +1,51 @@
+#!/bin/bash
+# Entrypoints of Omarchy's lifecycle dispatcher on a Jetson (aarch64-jetson).
+# /usr/lib/omarchy/jetson-boot/<operation> are two-line wrappers around this.
+# See omarchy-lifecycle-dispatch --help and docs/lifecycle-dispatch.md upstream.
+set -euo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/bin
+
+operation=${1:?operation}
+shift
+
+unsupported() {
+  echo "omarchy-jetson-platform: '$operation' is not supported on a Jetson AGX Xavier." >&2
+  echo "It belongs to Omarchy's Limine/UKI boot flows; this machine boots NVIDIA's UEFI -> L4TLauncher -> extlinux chain." >&2
+  exit 1
+}
+
+case $operation in
+  setup-boot)
+    # Writes boot entries only: no UEFI variables, no partitions, no ESP.
+    exec /usr/bin/omarchy-jetson-boot update "$@"
+    ;;
+  setup-system)
+    [[ ! -f /usr/lib/sysusers.d/omarchy-jetson.conf ]] || /usr/bin/systemd-sysusers /usr/lib/sysusers.d/omarchy-jetson.conf
+    ;;
+  update-verify)
+    exec /usr/bin/omarchy-jetson-boot verify
+    ;;
+  update-takeover)
+    # Called with the unowned files an Omarchy package upgrade stopped on.
+    # Never let the boot chain's files be moved aside.
+    for path in "$@"; do
+      path=${path%/}
+      case $path in
+        /boot/extlinux | /boot/extlinux/* | /boot/omarchy | /boot/omarchy/* | /etc/nv_boot_control.conf | /etc/omarchy-jetson | /etc/omarchy-jetson/*)
+          echo "omarchy-jetson-platform: refusing to move $path aside: it is part of the Jetson boot chain" >&2
+          exit 1
+          ;;
+      esac
+    done
+    ;;
+  provision-prepare | provision-commit | provision-verify | reset-prepare | reset-verify | reset-commit | reset-rollback | luks-slots)
+    unsupported
+    ;;
+  setup-user | post-install | pre-remove | enable-fingerprint | disable-fingerprint)
+    : # optional operations, nothing to do on a Jetson
+    ;;
+  *)
+    echo "omarchy-jetson-platform: unknown operation '$operation'" >&2
+    exit 2
+    ;;
+esac

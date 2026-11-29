@@ -1,0 +1,65 @@
+# TEMPLATE: replace <USER> (the account that runs the server) and <REPO> (the path of this checkout) before installing; see docs/DEPLOY.md.
+[Unit]
+Description=xavier_lite — PagedAttention-lite W4A16 inference server
+Documentation=https://github.com/1CatAI/1Cat-vLLM
+After=network-online.target nvidia-persistenced.service
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=<USER>
+Group=<USER>
+WorkingDirectory=/home/<USER>
+
+# Environment
+Environment="PATH=/usr/local/cuda-12.4/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+Environment="LD_LIBRARY_PATH=/usr/local/cuda-12.4/lib64:${LD_LIBRARY_PATH}"
+Environment="HF_HOME=/home/<USER>/.cache/huggingface"
+Environment="CUDA_VISIBLE_DEVICES=0"
+Environment="XAVIER_LITE_MODEL=Qwen/Qwen2.5-7B-Instruct-AWQ"
+Environment="XAVIER_LITE_HOST=0.0.0.0"
+Environment="XAVIER_LITE_PORT=8000"
+Environment="XAVIER_LITE_SLOTS=4"
+Environment="XAVIER_LITE_BLOCKS=2048"
+Environment="XAVIER_LITE_API_KEY="
+
+# Pre-start: verify 1Cat-vLLM kernels built (fail fast if not)
+ExecStartPre=/bin/bash -c 'python3 -c "from xavier_lite.kernels import HAS_KERNELS, awq_gemm; assert HAS_KERNELS, \"1Cat-VLLM kernels not built; run scripts/post-install/build_awq_kernels.sh\"" || exit 1'
+
+# Main command — uses the CLI entry point for arg/env separation
+ExecStart=<REPO>/xavier_lite/deploy/start.sh
+ExecReload=/bin/kill -HUP $MAINPID
+
+# Restart policy: back off on repeated failure
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+
+# Resource limits
+LimitNOFILE=65536
+LimitNPROC=infinity
+TasksMax=infinity
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+ReadWritePaths=/home/<USER>/.cache/huggingface /var/log/xavier_lite
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=xavier-lite
+
+[Install]
+WantedBy=multi-user.target

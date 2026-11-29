@@ -1,0 +1,148 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xavier_lite"
+version = "0.1.0"
+description = "PagedAttention-lite W4A16 inference server for Jetson AGX Xavier (sm_72, Volta)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "Apache-2.0"}
+authors = [
+    {name = "BlivionIaG", email = "maintainer@xavier.invalid"},
+]
+keywords = [
+    "inference",
+    "llm",
+    "jetson",
+    "xavier",
+    "volta",
+    "awq",
+    "paged-attention",
+    "continuous-batching",
+    "vllm",
+    "llama.cpp-alternative",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "torch>=2.7.0",
+    "safetensors>=0.4.0",
+    "huggingface_hub>=0.20.0",
+    "fastapi>=0.100.0",
+    "uvicorn>=0.23.0",
+    "pydantic>=2.0.0",
+    "numpy>=1.24.0",
+    "transformers>=4.30.0",  # tokenizer (optional import; byte-fallback if missing)
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0",
+    "pytest-cov>=4.0",
+    "pytest-asyncio>=0.21",
+    "ruff>=0.1.0",
+    "mypy>=1.0",
+]
+server = [
+    "fastapi>=0.100.0",
+    "uvicorn>=0.23.0",
+    "pydantic>=2.0.0",
+]
+
+[project.urls]
+Homepage = "https://example.invalid/xavier"
+Repository = "https://example.invalid/xavier"
+Issues = "https://example.invalid/xavier/issues"
+
+[project.scripts]
+xavier-lite = "xavier_lite.server.run:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["xavier_lite*"]
+
+[tool.setuptools.package-data]
+"xavier_lite" = ["py.typed"]
+
+[tool.pytest.ini_options]
+minversion = "7.0"
+testpaths = ["xavier_lite/tests"]
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+addopts = [
+    "-ra",
+    "--strict-markers",
+    "--strict-config",
+    "--tb=short",
+]
+filterwarnings = [
+    "ignore::DeprecationWarning",
+    "ignore::PendingDeprecationWarning",
+]
+markers = [
+    "slow: marks tests as slow (deselect with '-m \"not slow\"')",
+    "integration: marks tests that require a running server or external resource",
+    "gpu: marks tests that require a CUDA-capable GPU (skipped on host)",
+]
+
+[tool.coverage.run]
+branch = true
+source = ["xavier_lite"]
+omit = [
+    "xavier_lite/tests/*",
+    "xavier_lite/scripts/bench_forward.py",  # benchmark, not library code
+    "xavier_lite/server/run.py",  # CLI entry, thin wrapper
+]
+
+[tool.coverage.report]
+precision = 1
+show_missing = true
+skip_covered = false
+exclude_lines = [
+    "pragma: no cover",
+    "raise NotImplementedError",
+    "if __name__ == .__main__.:",
+    "if TYPE_CHECKING:",
+    "if not HAS_KERNELS:",
+    "\\.\\.\\.",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+extend-exclude = [
+    ".git",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "build",
+    "dist",
+    "*.egg-info",
+]
+
+[tool.ruff.lint]
+select = [
+    "E",    # pycodestyle errors
+    "W",    # pycodestyle warnings
+    "F",    # pyflakes
+]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+skip-magic-trailing-comma = false
+line-ending = "auto"

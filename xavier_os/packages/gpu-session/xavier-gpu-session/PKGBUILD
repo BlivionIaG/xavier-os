@@ -1,0 +1,61 @@
+# Maintainer: Xavier OS <xavier-os@invalid>
+#
+# The opt-in GPU-composited desktop session, as one package (report 33 §15, ADR 0016): the session wrapper and env, the modifier-limit
+# LD_PRELOAD shim, the Xwayland wrapper, and the Chromium drop-in (+ the fd-broker shim that keeps Chromium's GPU sandbox on, §16).
+# Installs ONLY under /opt/xavier-gpu, /usr/share/xavier-gpu and one SDDM session entry; nothing in /etc, no default changes: the software-rendered session stays the default, and every
+# feature below is switched on by an empty file in ~/.local/share/xavier-gpu/ (the "opt-in switch files"):
+#   modlimit                 LD_PRELOAD /opt/xavier-gpu/lib/libgpuc-modlimit.so into the compositor (cuts NVIDIA's EGL modifier list to 15 entries:
+#                            Hyprland 0.57.2's initDRMFormats sort is not a strict weak ordering and SEGVs with > 16; clients get renderable modifiers)
+#   xwayland-glamor          Hyprland starts /opt/xavier-gpu/bin/Xwayland (NVIDIA EGL + patched egl-gbm: glamor on the GV11B)
+#   chromium-gpu             chromium-gpu runs Chromium with NVIDIA EGL + the safe flags (gpu-session.conf)
+#   chromium-gpu-sandbox     chromium-gpu additionally LD_PRELOADs /opt/xavier-gpu/lib/libgpuc-fdbroker.so: the GPU process KEEPS its seccomp sandbox and its
+#                            broker allowlist, the shim answers the three device opens the allowlist lacks through a helper started before the sandbox
+#                            (report 33 §16). Recommended; wins over chromium-no-gpu-sandbox when both exist
+#   chromium-no-gpu-sandbox  chromium-gpu additionally passes --disable-gpu-sandbox (NO-GPU-SANDBOX.conf; SECURITY TRADE-OFF, read it)
+# Needs, outside this package: aquamarine-xavier-gpu (gpu-composite/pkgbuilds, built by gpu-composite/scripts/build.sh pkg) and NVIDIA's R36.5.2
+# userland in a private per-user tree (not redistributable, never packaged: gpu-composite/session/setup-private-dirs.sh checks it).
+pkgname=xavier-gpu-session
+pkgver=0.1.0
+pkgrel=2
+pkgdesc='Opt-in GPU-composited Hyprland session for the Jetson AGX Xavier: wrapper, modifier-limit shim, Xwayland and Chromium drop-ins'
+arch=('aarch64')
+url='https://developer.nvidia.com/embedded/jetson-linux-r3652'
+license=('MIT')
+depends=('bash' 'glibc' 'egl-wayland-xavier' 'egl-gbm-xavier')
+makedepends=('gcc')
+optdepends=('aquamarine-xavier-gpu: the GPU-capable aquamarine the session loads (installed separately)'
+            'chromium: for chromium-gpu')
+options=('!debug' '!lto')
+install=xavier-gpu-session.install
+source=(modlimit-shim.c
+        fdbroker-shim.c
+        env.sh
+        xavier-gpu-session
+        install-session.sh
+        setup-private-dirs.sh
+        Xwayland-gpu
+        chromium-gpu
+        chromium-gpu-session.conf
+        chromium-NO-GPU-SANDBOX.conf)
+sha256sums=('b6356bde90b0e3c386709f584fa139bb3fac344f74eb82253c15ff59303af746'
+            'f4d3acc091af957942d6c2b20f25876821e8496169ee37fe8130305471e41af5'
+            'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+
+build() {
+  gcc -O2 -fPIC -shared -Wall -ffile-prefix-map="$srcdir"=. -Wl,-soname,libgpuc-modlimit.so -o libgpuc-modlimit.so modlimit-shim.c -ldl
+  gcc -O2 -fPIC -shared -Wall -Wextra -ffile-prefix-map="$srcdir"=. -Wl,-soname,libgpuc-fdbroker.so -o libgpuc-fdbroker.so fdbroker-shim.c -ldl -lpthread
+}
+
+package() {
+  local p=$pkgdir/opt/xavier-gpu
+  install -Dm755 libgpuc-modlimit.so "$p/lib/libgpuc-modlimit.so"
+  install -Dm755 libgpuc-fdbroker.so "$p/lib/libgpuc-fdbroker.so"
+  install -Dm755 Xwayland-gpu "$p/bin/Xwayland"
+  install -Dm755 chromium-gpu "$p/bin/chromium-gpu"
+  install -Dm644 env.sh "$p/session/env.sh"
+  install -Dm755 xavier-gpu-session "$p/session/xavier-gpu-session"
+  install -Dm755 install-session.sh "$p/session/install-session.sh"
+  install -Dm755 setup-private-dirs.sh "$p/session/setup-private-dirs.sh"
+  install -Dm644 chromium-gpu-session.conf "$pkgdir/usr/share/xavier-gpu/chromium/gpu-session.conf"
+  install -Dm644 chromium-NO-GPU-SANDBOX.conf "$pkgdir/usr/share/xavier-gpu/chromium/NO-GPU-SANDBOX.conf"
+}

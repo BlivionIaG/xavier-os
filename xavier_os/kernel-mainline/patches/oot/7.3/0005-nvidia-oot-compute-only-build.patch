@@ -1,0 +1,72 @@
+Subject: [PATCH] nvidia-oot: NV_OOT_COMPUTE_ONLY=y builds only the modules the GV11B compute stack needs
+
+Extends the headless idea (nixos-oot-0002) to a closed allow-list: host1x, host1x-fence, host1x-nvhost, nvmap, nvsciipc, tsecriscv,
+tegra-dce, mc-utils, governor_pod_scaling. Everything else (tegra-drm, camera, CAN, T234/vblk/IVC/safety modules) is not built, so a
+kernel series whose API drift only affects those modules still yields the compute set. Without the variable nothing changes.
+
+--- a/nvidia-oot/drivers/Makefile
++++ b/nvidia-oot/drivers/Makefile
+@@ -85,3 +85,8 @@
+ endif
+ obj-m += nv-virtio/
+ obj-m += usb/
++
++# xavier_os: NV_OOT_COMPUTE_ONLY=y keeps only the compute-stack modules (see patches/oot/7.3/0005)
++ifeq ($(NV_OOT_COMPUTE_ONLY),y)
++obj-m := $(filter gpu/ misc/ platform/tegra/ video/tegra/ devfreq/,$(obj-m))
++endif
+--- a/nvidia-oot/drivers/gpu/Makefile
++++ b/nvidia-oot/drivers/gpu/Makefile
+@@ -19,3 +19,8 @@
+ obj-m += host1x/
+ obj-m += host1x-fence/
+ obj-m += host1x-nvhost/
++
++# xavier_os: NV_OOT_COMPUTE_ONLY=y keeps only the compute-stack modules (see patches/oot/7.3/0005)
++ifeq ($(NV_OOT_COMPUTE_ONLY),y)
++obj-m := $(filter host1x/ host1x-fence/ host1x-nvhost/,$(obj-m))
++endif
+--- a/nvidia-oot/drivers/misc/Makefile
++++ b/nvidia-oot/drivers/misc/Makefile
+@@ -20,3 +20,8 @@
+ ifneq ($(NV_OOT_HEADLESS),y)
+ obj-m += tegra-cec/
+ endif
++
++# xavier_os: NV_OOT_COMPUTE_ONLY=y keeps only the compute-stack modules (see patches/oot/7.3/0005)
++ifeq ($(NV_OOT_COMPUTE_ONLY),y)
++obj-m := $(filter nvsciipc/,$(obj-m))
++endif
+--- a/nvidia-oot/drivers/platform/tegra/Makefile
++++ b/nvidia-oot/drivers/platform/tegra/Makefile
+@@ -24,3 +24,8 @@
+ ifneq ($(filter oot,$(patsubst -,$(space),$(NV_BUILD_KERNEL_OPTIONS))),)
+ obj-m += nvadsp/
+ endif
++
++# xavier_os: NV_OOT_COMPUTE_ONLY=y keeps only the compute-stack modules (see patches/oot/7.3/0005)
++ifeq ($(NV_OOT_COMPUTE_ONLY),y)
++obj-m := $(filter mc-utils/ dce/,$(obj-m))
++endif
+--- a/nvidia-oot/drivers/video/tegra/Makefile
++++ b/nvidia-oot/drivers/video/tegra/Makefile
+@@ -14,3 +14,8 @@
+ obj-m += host/isp/
+ endif
+ obj-m += virt/
++
++# xavier_os: NV_OOT_COMPUTE_ONLY=y keeps only the compute-stack modules (see patches/oot/7.3/0005)
++ifeq ($(NV_OOT_COMPUTE_ONLY),y)
++obj-m := $(filter nvmap/ tsec/,$(obj-m))
++endif
+--- a/nvidia-oot/drivers/devfreq/Makefile
++++ b/nvidia-oot/drivers/devfreq/Makefile
+@@ -5,3 +5,8 @@
+ obj-m   += tegra_wmark.o
+ endif
+ obj-m   += governor_pod_scaling.o
++
++# xavier_os: NV_OOT_COMPUTE_ONLY=y keeps only the compute-stack modules (see patches/oot/7.3/0005)
++ifeq ($(NV_OOT_COMPUTE_ONLY),y)
++obj-m := $(filter governor_pod_scaling.o,$(obj-m))
++endif

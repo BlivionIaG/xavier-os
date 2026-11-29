@@ -1,0 +1,5 @@
+---
+- name: Reload systemd manager
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when: not xavier_in_container

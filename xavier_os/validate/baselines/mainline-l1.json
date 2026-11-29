@@ -1,0 +1,15 @@
+{
+  "_comment": "Entry arch-mainline-L1 (menu 2): mainline 6.18.63-xavier1, boot-only: display driver blacklisted, efi=noruntime, no initrd, 8 cores, schedutil. EMC: 1331 MHz when xavier-emc-pin ran (it is part of the shared rootfs since E2), 1600 MHz = BPMP boot rate without it (E1). Sources: report 14 section 7, report 15, post-e1-20261111.txt.",
+  "kernel.release": "6.18.63-xavier1",
+  "kernel.cmdline_expect": "root=PARTUUID=@{boot.app_partuuid} rw rootwait rootfstype=ext4 console=ttyTCU0,115200n8 net.ifnames=0 efi=noruntime modprobe.blacklist=tegra_drm,host1x",
+  "kernel.cmdline_forbid": "video=efifb:off cma=256M",
+  "dt.model": "NVIDIA Jetson AGX Xavier Developer Kit",
+  "boot.root_partuuid": "@{boot.app_partuuid}",
+  "boot.root_dev": "nvme0n1p1",
+  "net.addr_assign_type": "3",
+  "emc.rate_hz": "1331200000 1600000000",
+  "emc.pin_mhz": 1331,
+  "cpu.online": "0-7",
+  "services.extra": "xavier-emc-pin.service",
+  "services.failed_allowed": "nvpmodel.service"
+}

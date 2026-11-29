@@ -1,0 +1,46 @@
+#!/bin/sh
+# Run a command with native CUDA 12.6 on the R36 userland; leave the system default unchanged.
+#   xavier-cuda-12.6-env ./deviceQuery          eval "$(xavier-cuda-12.6-env --print)"
+# The isolated glibc 2.35 headers avoid a CUDA 12.6/new-glibc declaration conflict;
+# linking and execution still use the board's glibc and R36 driver, not a compatibility driver.
+set -eu
+[ $# -gt 0 ] || { echo 'usage: xavier-cuda-12.6-env [--print] COMMAND [ARG...]' >&2; exit 2; }
+mode=
+if [ -r "${XAVIER_RUN:-/run/xavier}/userland" ]; then read -r mode <"${XAVIER_RUN:-/run/xavier}/userland" || mode=; fi
+[ "$mode" = r36 ] || { echo 'xavier-cuda-12.6-env: active R36 userland required' >&2; exit 1; }
+CUDA_HOME=${XAVIER_CUDA_126:-/usr/local/cuda-12.6}
+CUDA_PATH=$CUDA_HOME
+headers=${XAVIER_CUDA_HEADERS:-/usr/local/cuda-host-headers-2.35/usr/include}
+[ -x "$CUDA_HOME/bin/nvcc" ] && [ -f "$headers/features.h" ] || {
+  echo 'xavier-cuda-12.6-env: toolkit or host headers missing' >&2; exit 1;
+}
+rest=${LD_LIBRARY_PATH:-} keep=
+while [ -n "$rest" ]; do
+  entry=${rest%%:*}
+  case $rest in *:*) rest=${rest#*:} ;; *) rest= ;; esac
+  case $entry in
+    '' | /usr/local/cuda/lib64 | /usr/local/cuda/compat | /usr/local/cuda-*/lib64 | /usr/local/cuda-*/compat | /usr/lib/aarch64-linux-gnu/tegra | /usr/lib/aarch64-linux-gnu/nvidia) ;;
+    *) keep=${keep:+$keep:}$entry ;;
+  esac
+done
+compat=native
+if [ -r /etc/xavier/userland.conf ]; then compat=$(R36_CUDA_COMPAT=native; . /etc/xavier/userland.conf; echo "$R36_CUDA_COMPAT"); fi
+case $compat in
+  native) front= ;;
+  12.6 | 12.9) front=/usr/local/cuda-$compat/compat: ;;
+  *) echo "xavier-cuda-12.6-env: R36_CUDA_COMPAT=$compat: expected native, 12.6 or 12.9" >&2; exit 1 ;;
+esac
+LD_LIBRARY_PATH="${front}$CUDA_HOME/lib64:/usr/lib/aarch64-linux-gnu/nvidia${keep:+:$keep}"
+PATH="$CUDA_HOME/bin:$PATH"
+NVCC_PREPEND_FLAGS="-ccbin /usr/bin/g++-12 -Xcompiler=-isystem,$headers/aarch64-linux-gnu,-isystem,$headers${NVCC_PREPEND_FLAGS:+ $NVCC_PREPEND_FLAGS}"
+CUDAHOSTCXX=/usr/bin/g++-12
+CUDAARCHS=${CUDAARCHS:-72}
+if [ "${1:-}" = "--print" ]; then
+  echo "export CUDA_HOME=$CUDA_HOME CUDA_PATH=$CUDA_HOME"
+  echo "export PATH=$CUDA_HOME/bin:\$PATH"
+  echo "export LD_LIBRARY_PATH=$LD_LIBRARY_PATH"
+  echo "export NVCC_PREPEND_FLAGS=\"-ccbin /usr/bin/g++-12 -Xcompiler=-isystem,$headers/aarch64-linux-gnu,-isystem,$headers\${NVCC_PREPEND_FLAGS:+ \$NVCC_PREPEND_FLAGS}\" CUDAHOSTCXX=/usr/bin/g++-12 CUDAARCHS=$CUDAARCHS"
+  exit 0
+fi
+export CUDA_HOME CUDA_PATH LD_LIBRARY_PATH PATH NVCC_PREPEND_FLAGS CUDAHOSTCXX CUDAARCHS
+exec "$@"

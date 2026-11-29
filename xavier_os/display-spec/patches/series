@@ -1,0 +1,12 @@
+# display-spec patch proposals (report docs/research/omarchy-port/28-display-max-spec.md). NOT in kernel-mainline/patches/oot/series (DisplayCuda
+# owns that and is building -xavier2-gpu): nothing here is applied to any kernel. Format of kernel-mainline/patches/oot/series:
+# <subdir>  <patch>.   `nvidia-oot` = the nvidia-oot directory of the OE4T superproject (patch paths drivers/gpu/drm/tegra/...), -p1.
+# `linux` = the linux-6.18.63 source tree (arch/arm64/boot/dts/...), -p1. Order matters only for sor.c: 0401 then 0403 apply in sequence.
+# All five were dry-run (0401..0405 applied in sequence) with patch(1) against copies of the exact files: OOT tree
+# ~/xavier-build/mainline/src/nvidia-kernel-oot/nvidia-oot/drivers/gpu/drm/tegra/{sor,fb,hub,dc,gem}.c,dc.h of the xavier1-gpu build, and linux-6.18.63
+# arch/arm64/boot/dts/nvidia/tegra194.dtsi. NOT COMPILED. 0405 is the CMA LEAK FIX (report 28 section 11): fold it into -xavier2-gpu first.
+nvidia-oot  display-spec/patches/0401-tegra-drm-sor-hdmi-mode-valid-tmds-limit.patch
+nvidia-oot  display-spec/patches/0402-tegra-drm-accept-nvidia-kind-0xfe-block-linear-modifiers.patch
+nvidia-oot  display-spec/patches/0403-tegra-drm-enable-the-cmu-srgb-output-lut-on-nvdisplay.patch
+linux       display-spec/patches/0404-arm64-tegra-tegra194-iso-smmu-for-display.patch
+nvidia-oot  display-spec/patches/0405-tegra-drm-gem-cached-pin-mapping-must-not-hold-a-bo-reference.patch

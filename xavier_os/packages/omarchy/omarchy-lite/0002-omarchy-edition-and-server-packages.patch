@@ -1,0 +1,207 @@
+From e6486391d0698400efbf97f28f1cf942f12ebceb Mon Sep 17 00:00:00 2001
+From: OmarchyLayer <omarchylayer@xavier.local>
+Date: Wed, 11 Nov 2026 03:16:01 +0100
+Subject: [PATCH 2/4] Add omarchy-edition and the server edition's package list
+
+plans/server.md calls for an edition helper with quiet predicates in the hw-
+tradition and a hand-curated install/omarchy-server.packages. Add both:
+
+- omarchy-edition prints desktop or server from /etc/omarchy-edition (absent
+  means desktop; anything else is refused); omarchy-edition-server is the
+  predicate (exit 1 on a desktop or on an unreadable file, so desktop steps
+  keep running)
+- omarchy-pkg-defaults composes the server list in place of the base on a
+  server; the architecture's and the platform's additions still follow
+- test/shell.d/server-edition-test.sh
+---
+ bin/omarchy-edition                 | 24 +++++++++++++
+ bin/omarchy-edition-server          | 11 ++++++
+ bin/omarchy-pkg-defaults            | 12 +++++--
+ install/omarchy-server.packages     | 54 +++++++++++++++++++++++++++++
+ test/shell.d/server-edition-test.sh | 38 ++++++++++++++++++++
+ 5 files changed, 136 insertions(+), 3 deletions(-)
+ create mode 100755 bin/omarchy-edition
+ create mode 100755 bin/omarchy-edition-server
+ create mode 100644 install/omarchy-server.packages
+ create mode 100755 test/shell.d/server-edition-test.sh
+
+diff --git a/bin/omarchy-edition b/bin/omarchy-edition
+new file mode 100755
+index 0000000..4ee5393
+--- /dev/null
++++ b/bin/omarchy-edition
+@@ -0,0 +1,24 @@
++#!/bin/bash
++
++# omarchy:summary=Print the installed edition: desktop or server
++# omarchy:hidden=true
++
++# The edition is chosen when the machine is built and written to
++# /etc/omarchy-edition (plans/server.md). A machine that has no file is a
++# desktop, as every machine was before editions existed. A file that names
++# anything else is refused rather than guessed, so a typo never turns a desktop
++# into a server or the reverse.
++edition_file=${OMARCHY_EDITION_FILE:-/etc/omarchy-edition}
++
++edition=desktop
++if [[ -f $edition_file ]]; then
++  edition=$(tr -d '[:space:]' <"$edition_file")
++fi
++
++case $edition in
++  desktop | server) echo "$edition" ;;
++  *)
++    echo "Error: $edition_file names no known edition: ${edition:-none}" >&2
++    exit 1
++    ;;
++esac
+diff --git a/bin/omarchy-edition-server b/bin/omarchy-edition-server
+new file mode 100755
+index 0000000..b3a6a26
+--- /dev/null
++++ b/bin/omarchy-edition-server
+@@ -0,0 +1,11 @@
++#!/bin/bash
++
++# omarchy:summary=Detect whether this is the headless server edition (no Hyprland, no Quickshell shell).
++# omarchy:hidden=true
++
++# Quiet predicate in the omarchy-hw-* tradition: exit 0 on a server, 1 on a
++# desktop, and 1 when the edition cannot be read, so every desktop-only step
++# that gates on `! omarchy-edition-server` keeps running on an unknown machine.
++dir=${BASH_SOURCE[0]%/*}
++[[ $dir != "${BASH_SOURCE[0]}" ]] || dir=.
++[[ $("$dir/omarchy-edition" 2>/dev/null) == "server" ]]
+diff --git a/bin/omarchy-pkg-defaults b/bin/omarchy-pkg-defaults
+index ed37b20..d77f01f 100755
+--- a/bin/omarchy-pkg-defaults
++++ b/bin/omarchy-pkg-defaults
+@@ -29,12 +29,18 @@ case $platform in
+     ;;
+ esac
+ 
+-# The base list always exists. An architecture or platform with nothing to add
+-# has no list of its own.
++# The server edition composes its curated list in place of the desktop base
++# (plans/server.md); the architecture's and the platform's additions still apply.
++if omarchy-edition-server; then
++  lists[0]=server
++fi
++
++# The base (or server) list always exists. An architecture or platform with
++# nothing to add has no list of its own.
+ files=()
+ for list in "${lists[@]}"; do
+   file="$OMARCHY_PATH/install/omarchy-$list.packages"
+-  if [[ $list == "base" || -f $file ]]; then
++  if [[ $list == "base" || $list == "server" || -f $file ]]; then
+     files+=("$file")
+   fi
+ done
+diff --git a/install/omarchy-server.packages b/install/omarchy-server.packages
+new file mode 100644
+index 0000000..14a725a
+--- /dev/null
++++ b/install/omarchy-server.packages
+@@ -0,0 +1,54 @@
++# The server edition's package set (omarchy-pkg-defaults, edition=server): a
++# hand-curated subset of omarchy-base.packages, composed in place of it
++# (plans/server.md). The CLI, the TUI toolbox, Docker, networking and security
++# plumbing stay; the compositor, the shell, GUI apps, and the audio, bluetooth
++# and printing stacks go.
++
++# Shell and dev environment
++bash-completion
++bat
++btop
++eza
++fakeroot
++fastfetch
++fd
++fzf
++git
++github-cli
++gum
++inetutils
++inotify-tools
++inxi
++jq
++lazydocker
++lazygit
++less
++man-db
++mise
++neovim
++pacman-contrib
++perl
++ripgrep
++starship
++sudo
++tldr
++tmux
++unzip
++usage
++whois
++zoxide
++
++# Containers
++docker
++docker-buildx
++docker-compose
++
++# Networking and security
++networkmanager
++openssh
++ufw
++ufw-docker
++
++# Memory and snapshots
++snapper
++zram-generator
+diff --git a/test/shell.d/server-edition-test.sh b/test/shell.d/server-edition-test.sh
+new file mode 100755
+index 0000000..8699751
+--- /dev/null
++++ b/test/shell.d/server-edition-test.sh
+@@ -0,0 +1,38 @@
++#!/bin/bash
++
++set -euo pipefail
++
++source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/base-test.sh"
++
++tmp=$(mktemp -d)
++trap 'rm -rf "$tmp"' EXIT
++export OMARCHY_PATH="$ROOT"
++export PATH="$ROOT/bin:$PATH"
++
++# No edition file is a desktop, the way every machine was before editions.
++export OMARCHY_EDITION_FILE="$tmp/no-such-file"
++[[ $(omarchy-edition) == "desktop" ]] || fail "a machine without an edition file is a desktop"
++! omarchy-edition-server || fail "a desktop is not a server"
++printf 'server\n' >"$tmp/edition"
++export OMARCHY_EDITION_FILE="$tmp/edition"
++[[ $(omarchy-edition) == "server" ]] || fail "the edition file names the server"
++omarchy-edition-server || fail "a server is a server"
++printf 'laptop\n' >"$tmp/edition"
++! omarchy-edition >/dev/null 2>&1 || fail "an unknown edition is refused"
++! omarchy-edition-server || fail "an unreadable edition never gates a desktop step off"
++pass "the edition comes from /etc/omarchy-edition and defaults to desktop"
++
++# The server edition composes its own list in place of the desktop base, and
++# the architecture's and the platform's additions still follow it.
++printf 'server\n' >"$tmp/edition"
++server=$(omarchy-pkg-defaults aarch64)
++grep -Fxq tmux <<<"$server" || fail "the server list carries the terminal toolbox"
++grep -Fxq zram-generator <<<"$server" || fail "the aarch64 additions follow the server list"
++for desktop in hyprland quickshell sddm uwsm chromium; do
++  ! grep -Fxq "$desktop" <<<"$server" || fail "the server edition leaves out $desktop"
++done
++[[ -z $(sort <<<"$server" | uniq -d) ]] || fail "each server package is listed once"
++rm -f "$tmp/edition"
++desktop=$(omarchy-pkg-defaults aarch64)
++grep -Fxq hyprland <<<"$desktop" || fail "the desktop edition keeps the base list"
++pass "omarchy-pkg-defaults composes the server list in place of the base on a server"
+-- 
+2.55.0
+

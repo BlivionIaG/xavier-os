@@ -1,0 +1,107 @@
+From: Xavier OS <noreply@invalid>
+Subject: [PATCH] tegra-drm: skip_engines module parameter (runtime escape hatch for failing video-engine probes)
+
+The host1x device of tegra-drm (struct host1x_driver .subdevs) is only added once EVERY client the DT lists
+has registered. The OOT driver lists more clients than the in-tree one (NVENC, NVJPG, OFA, virtual engine; VIC and
+NVDEC also have OOT-only probe code), and none of them was ever probed on T194 with mainline BPMP/MC/ICC. One
+engine whose probe fails (clk_set_rate, devfreq, interconnect, power domain) therefore keeps the display, the
+render node and /dev/dri/* from appearing at all, and nothing says so (the missing client just never registers).
+
+skip_engines (read-only module parameter, set at load time) filters the client list and the registered platform
+drivers:
+
+  0  every client the DT lists (default; unchanged behaviour)
+  1  without NVENC, NVJPG, OFA and the virtual engine (the clients the in-tree driver does not have)
+  2  display only: also without VIC and NVDEC
+
+The DRM syncpoint/fence ioctls that the R36 libnvrm_host1x DRM backend uses (SYNCPOINT_WAIT, host1x-fence) do not
+need any engine. The drivers[] order (engines last: VIC, NVDEC, NVENC, NVJPG, OFA, virtual engine) is what makes
+the driver count work; keep the two in step.
+
+See docs/research/omarchy-port/24-display-plus-cuda.md.
+
+---
+--- a/drivers/gpu/drm/tegra/drm.c
++++ b/drivers/gpu/drm/tegra/drm.c
+@@ -1523,6 +1523,35 @@ static const struct of_device_id host1x_drm_subdevs[] = {
+ 	{ /* sentinel */ }
+ };
+ 
++/*
++ * skip_engines (module parameter, read-only): the host1x device waits for EVERY client the DT lists, so one video
++ * engine that fails to probe keeps the whole DRM device (display and render node) from registering. Runtime
++ * escape hatch (reload tegra-drm): 0 = all clients (default), 1 = without the engines only this driver has
++ * (NVENC, NVJPG, OFA, virtual engine), 2 = display only (also without VIC and NVDEC). Xavier OS patch 0300.
++ */
++static int skip_engines;
++module_param(skip_engines, int, 0444);
++MODULE_PARM_DESC(skip_engines, "0: all engines (default), 1: no NVENC/NVJPG/OFA, 2: display only");
++
++static struct of_device_id host1x_drm_subdevs_filtered[ARRAY_SIZE(host1x_drm_subdevs)];
++
++static bool host1x_drm_skips(const char *compatible)
++{
++	static const char * const level1[] = { "-nvenc", "-nvjpg", "-ofa", "-virtual-engine" };
++	static const char * const level2[] = { "-vic", "-nvdec" };
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(level1); i++)
++		if (skip_engines >= 1 && strstr(compatible, level1[i]))
++			return true;
++
++	for (i = 0; i < ARRAY_SIZE(level2); i++)
++		if (skip_engines >= 2 && strstr(compatible, level2[i]))
++			return true;
++
++	return false;
++}
++
+ static struct host1x_driver host1x_drm_driver = {
+ 	.driver = {
+ 		.name = "drm",
+@@ -1553,20 +1582,35 @@ static struct platform_driver * const drivers[] = {
+ 	&tegra_virt_engine_driver,
+ };
+ 
++static unsigned int host1x_drm_nr_drivers(void)
++{
++	/* the engine drivers are the last entries of drivers[]: VIC, NVDEC (2), then NVENC, NVJPG, OFA, virtual engine (4) */
++	return ARRAY_SIZE(drivers) - (skip_engines >= 2 ? 6 : skip_engines >= 1 ? 4 : 0);
++}
++
+ static int __init host1x_drm_init(void)
+ {
+ 	int err;
++	unsigned int i, n = 0;
+ 
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 18, 0)
+ 	if (drm_firmware_drivers_only())
+ 		return -ENODEV;
+ #endif
+ 
++	if (skip_engines) {
++		for (i = 0; i < ARRAY_SIZE(host1x_drm_subdevs) - 1; i++)
++			if (!host1x_drm_skips(host1x_drm_subdevs[i].compatible))
++				host1x_drm_subdevs_filtered[n++] = host1x_drm_subdevs[i];
++		host1x_drm_driver.subdevs = host1x_drm_subdevs_filtered;
++		pr_info("tegra-drm: skip_engines=%d\n", skip_engines);
++	}
++
+ 	err = host1x_driver_register(&host1x_drm_driver);
+ 	if (err < 0)
+ 		return err;
+ 
+-	err = platform_register_drivers(drivers, ARRAY_SIZE(drivers));
++	err = platform_register_drivers(drivers, host1x_drm_nr_drivers());
+ 	if (err < 0)
+ 		goto unregister_host1x;
+ 
+@@ -1580,7 +1624,7 @@ module_init(host1x_drm_init);
+ 
+ static void __exit host1x_drm_exit(void)
+ {
+-	platform_unregister_drivers(drivers, ARRAY_SIZE(drivers));
++	platform_unregister_drivers(drivers, host1x_drm_nr_drivers());
+ 	host1x_driver_unregister(&host1x_drm_driver);
+ }
+ module_exit(host1x_drm_exit);

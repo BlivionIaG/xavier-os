@@ -1,0 +1,17 @@
+[Unit]
+Description=Select the L4T userland (R35 or R36) that matches the running kernel
+Documentation=man:ld.so(8) man:ldconfig(8)
+# Early oneshot: runs before anything that could load libnvrm_*/libcuda (sysinit.target and everything after it).
+DefaultDependencies=no
+After=local-fs.target
+Before=sysinit.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/xavier-userland-select apply
+TimeoutSec=60
+
+[Install]
+WantedBy=sysinit.target

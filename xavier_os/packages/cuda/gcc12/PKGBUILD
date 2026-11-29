@@ -1,0 +1,61 @@
+# Maintainer: xavier_os <local>
+#
+# Host compiler for nvcc 12.2: GCC 12.3.0 for aarch64, repackaged from Ubuntu 22.04 (jammy) debs.
+#
+# Why not Arch's gcc: nvcc 12.2 (EDG front end) cannot parse gcc 13+/16 headers even with
+# -allow-unsupported-compiler (measured on ALARM gcc 16.1.1: `0.0bf16` literal, `_Float32` undefined, 100 errors).
+# ALARM core ships only gcc 16.x and has no gcc12. Options considered (docs/research/omarchy-port/06-phase-a-results.md):
+#   (a) build gcc 12.5.0 from source with gcc 16: >10 min for `configure` alone under qemu-user, 1-2 h natively, untested -> not used
+#   (b) this repack: ready in minutes. The jammy binaries only need glibc >= 2.35 (Arch has 2.43), gmp/mpfr/mpc/isl/zstd
+#       sonames that Arch also ships, and live in Debian-multiarch directories (/usr/lib/gcc/aarch64-linux-gnu/12,
+#       /usr/include/c++/12, /usr/include/aarch64-linux-gnu/c++/12) that cannot collide with Arch's
+#       /usr/lib/gcc/aarch64-unknown-linux-gnu/16. Link-time libstdc++/libgcc_s resolve to Arch's newer (ABI-compatible) runtime.
+# Only C/C++ (+cpp, ar/nm/ranlib wrappers). Ubuntu's licence texts (GPL-3 + GCC runtime exception) are installed.
+pkgname=gcc12
+pkgver=12.3.0
+_ub=1ubuntu1~22.04.3
+pkgrel=1
+pkgdesc='GCC 12.3.0 (C/C++) from Ubuntu 22.04 arm64, host compiler for nvcc 12.2; /usr/bin/{gcc,g++,cpp}-12'
+arch=(aarch64)
+url='https://packages.ubuntu.com/jammy-updates/gcc-12'
+license=(GPL-3.0-or-later 'GPL-3.0-or-later WITH GCC-exception-3.1')
+depends=(binutils glibc gcc-libs zlib zstd gmp mpfr libmpc isl)
+makedepends=(libarchive zstd)
+options=(!strip !debug !lto !emptydirs staticlibs)
+_u=http://ports.ubuntu.com/ubuntu-ports/pool
+_d=gcc-12_${pkgver}-${_ub}_arm64.deb
+source=("$_u/main/g/gcc-12/gcc-12_${pkgver}-${_ub}_arm64.deb"
+        "$_u/main/g/gcc-12/cpp-12_${pkgver}-${_ub}_arm64.deb"
+        "$_u/main/g/gcc-12/gcc-12-base_${pkgver}-${_ub}_arm64.deb"
+        "$_u/main/g/gcc-12/libgcc-12-dev_${pkgver}-${_ub}_arm64.deb"
+        "$_u/universe/g/gcc-12/g++-12_${pkgver}-${_ub}_arm64.deb"
+        "$_u/universe/g/gcc-12/libstdc++-12-dev_${pkgver}-${_ub}_arm64.deb")
+noextract=("${source[@]##*/}")
+sha256sums=('2180729dad15c8bbfbaf13f455bba3d59f83028b62f5ffbf32812a4e31424b65'  # gcc-12
+            '0397b805655d92b675e151cc350a5dfa311cfc9d8948582dd902abed6419826e'  # cpp-12
+            'b2bc566681989941dd059d6391b01c41854857f26d83c53358287d620dfb0fd4'  # gcc-12-base
+            '370b53ee214186e2e08b5d8dda1835c7a3dbc404651b49e6b9db9a7fb222c847'  # libgcc-12-dev
+            'e1e5ef25ebdb70ce2ac01965662b46ab0de21525d50fde2b9c883828b381f6b6'  # g++-12
+            '8b5e4e208168223f7293c1c9ad22a52785a04313be60464db57e1674fec5799b') # libstdc++-12-dev
+
+package() {
+  local d
+  for d in "${source[@]##*/}"; do
+    bsdtar -xOf "$srcdir/$d" 'data.tar.*' |
+      bsdtar -xpf - --no-same-owner -C "$pkgdir" --exclude '*/usr/share/doc*' --exclude '*/usr/share/man*' \
+        --exclude '*/usr/share/lintian*' --exclude '*/usr/share/gdb*' --exclude '*/usr/share/gcc*'
+  done
+  local g="$pkgdir/usr/lib/gcc/aarch64-linux-gnu/12"
+  # Debian's dev symlinks point into /usr/lib/aarch64-linux-gnu (absent on Arch): repoint at Arch's runtime so that
+  # `-lstdc++`/`-lgcc_s` link the shared libs instead of silently falling back to the static archives.
+  ln -sf /usr/lib/libstdc++.so.6 "$g/libstdc++.so"
+  ln -sf /usr/lib/libgcc_s.so.1  "$g/libgcc_s.so"
+  install -d "$pkgdir/usr/bin"
+  local t
+  for t in gcc g++ cpp gcc-ar gcc-nm gcc-ranlib; do
+    [[ -e $pkgdir/usr/bin/aarch64-linux-gnu-$t-12 ]] && ln -sf "aarch64-linux-gnu-$t-12" "$pkgdir/usr/bin/$t-12"
+  done
+  bsdtar -xOf "$srcdir/gcc-12-base_${pkgver}-${_ub}_arm64.deb" 'data.tar.*' |
+    bsdtar -xOf - ./usr/share/doc/gcc-12-base/copyright |
+    install -Dm644 /dev/stdin "$pkgdir/usr/share/licenses/$pkgname/copyright"
+}

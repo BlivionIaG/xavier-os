@@ -1,0 +1,28 @@
+Subject: [PATCH] host1x-fence: use dma_fence_spinlock() (struct dma_fence::lock is gone in 7.x)
+
+dma_fence now has either an external or an inline lock (extern_lock/inline_lock); dma_fence_spinlock(fence) returns the right one.
+
+--- a/nvidia-oot/drivers/gpu/host1x-fence/dev.c
++++ b/nvidia-oot/drivers/gpu/host1x-fence/dev.c
+@@ -214,8 +214,8 @@
+ 			pfd_fence->callback_set = false;
+ 		}
+ 		/*The lock/unlock just ensures that the callback execution has finished*/
+-		spin_lock(pfd_fence->fence->lock);
+-		spin_unlock(pfd_fence->fence->lock);
++		spin_lock(dma_fence_spinlock(pfd_fence->fence));
++		spin_unlock(dma_fence_spinlock(pfd_fence->fence));
+ 
+ 		dma_fence_put(pfd_fence->fence);
+ 		kfree(pfd_fence);
+@@ -249,8 +249,8 @@
+ 				pfd_fence->callback_set = false;
+ 			}
+ 			/*The lock/unlock just ensures that the callback execution has finished*/
+-			spin_lock(pfd_fence->fence->lock);
+-			spin_unlock(pfd_fence->fence->lock);
++			spin_lock(dma_fence_spinlock(pfd_fence->fence));
++			spin_unlock(dma_fence_spinlock(pfd_fence->fence));
+ 
+ 			dma_fence_put(pfd_fence->fence);
+ 			list_del(&pfd_fence->list);

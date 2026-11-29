@@ -1,0 +1,12 @@
+# Group and mode of the Tegra (Jetson AGX Xavier) device nodes.
+#
+# Written from scratch to produce the ownership the board shows under NVIDIA's
+# L4T Ubuntu (read with `ls -l /dev/nvhost* /dev/nvmap` on 2026-11-11):
+# crw-rw---- root:video for the GPU, media and display nodes, root:debug for the
+# GPU profiling/trace nodes, root:root for nvhost-sched-gpu. NVIDIA's own
+# 99-tegra-devices.rules is under a proprietary licence and is not copied.
+# Later rules override earlier ones, so the generic rule comes first.
+KERNEL=="nvhost-*|nvmap|tegra_camera_ctrl|tegra_cec|tegra_dc_*", GROUP="video", MODE="0660"
+SUBSYSTEM=="dma_heap", KERNEL=="system", GROUP="video", MODE="0660"
+KERNEL=="nvhost-ctxsw-gpu|nvhost-dbg-gpu|nvhost-prof-gpu|nvhost-prof-ctx-gpu|nvhost-prof-dev-gpu|tegra-soc-hwpm", GROUP="debug", MODE="0660"
+KERNEL=="nvhost-sched-gpu", GROUP="root", MODE="0660"

@@ -1,0 +1,19 @@
+[Unit]
+Description=Publish rootless-safe Xavier GPU CDI spec for Podman (/run/cdi/xavier.json)
+After=xavier-docker-cdi.service
+Requires=xavier-docker-cdi.service
+ConditionPathExists=/run/xavier-docker-cdi/xavier.json
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=20s
+RuntimeDirectory=cdi
+RuntimeDirectoryMode=0755
+ExecStart=/usr/bin/bash /usr/local/lib/xavier-containers/publish_podman_cdi.sh /run/xavier-docker-cdi/xavier.json /run/cdi/xavier.json
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,14 @@
+[Unit]
+Description=NVIDIA Jetson power setup (nvpmodel/nvfancontrol config links, governors, hwmon limits)
+Documentation=file:///usr/share/doc/l4t-init/README
+After=systemd-modules-load.service
+Before=nvpmodel.service nvfancontrol.service
+ConditionVirtualization=!container
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/l4t-init/nvpower.sh
+
+[Install]
+WantedBy=multi-user.target

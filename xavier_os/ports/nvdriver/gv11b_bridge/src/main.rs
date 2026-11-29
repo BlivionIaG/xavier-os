@@ -1,0 +1,1659 @@
+mod cubin;
+mod gpu_ctx;
+mod nvgpu_abi;
+mod qmd;
+
+use core::num::NonZeroU32;
+use std::env;
+use std::fs;
+use std::mem::size_of;
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use nv_rs_abi::{CardInfo, NvStatus, PciInfo, RmControl, Wire};
+use nv_rs_core::channels::{method_header, GpEntry, HostFormat, MethodMode};
+use nv_rs_core::compute::gv100;
+use nv_rs_core::gpu::chip_arch::{self, ArchFamily, MmuFormat, TegraSocId};
+use nv_rs_core::gpu::gr_golden::method_class_kind;
+use nv_rs_core::gpu::gv11b_fw;
+use nv_rs_core::mmu;
+use nv_rs_core::rmapi::client::{self as rm_client, UserWrites};
+use nv_rs_core::rmapi::escape;
+use nv_rs_core::rmapi::gpu::{
+    self as rm_gpu, GpuFacts, GrFloorsweeping, CLASS_BINARY_API, CLASS_DEVICE, CLASS_SUBDEVICE,
+    CMD_NUM_SUBDEVICES,
+};
+use nv_rs_core::rmapi::node::{Call, ControlNode, Step};
+use nv_rs_core::rmapi::server::Caller;
+use nv_rs_core::rmapi::slab::{RmAlloc, SlotStorage, VecStorage};
+use nv_rs_core::rmapi::system::{self, Gpu};
+
+use cubin::{pack_cb0, parse_cubin, CubinKernel};
+use gpu_ctx::{cpu_dmb_ld, cpu_dsb_sy, open_dev, GpuSession, SubmitMode};
+use nvgpu_abi::*;
+use qmd::{encode_qmd_22, write_compute_pushbuffer, Qmd22Params, PUSH_WORDS};
+
+fn run_gate1(ctrl_fd: i32) -> Result<GpuCharsSummary, String> {
+    let mut raw = [0u8; 512];
+    let mut req = NvgpuGpuGetCharacteristics {
+        buf_size: raw.len() as u64,
+        buf_addr: raw.as_mut_ptr() as u64,
+    };
+    xioctl(ctrl_fd, NVGPU_GPU_IOCTL_GET_CHARACTERISTICS, &mut req)
+        .map_err(|e| format!("GET_CHARACTERISTICS failed: errno={e}"))?;
+
+    let chars = if req.buf_size >= size_of::<NvgpuGpuCharacteristicsR36>() as u64 {
+        let mut c = NvgpuGpuCharacteristicsR36::default();
+        // SAFETY: `raw` holds at least `size_of::<NvgpuGpuCharacteristicsR36>()` bytes written by the kernel.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                raw.as_ptr(),
+                (&mut c as *mut NvgpuGpuCharacteristicsR36) as *mut u8,
+                size_of::<NvgpuGpuCharacteristicsR36>(),
+            );
+        }
+        GpuCharsSummary {
+            kernel_struct_bytes: req.buf_size,
+            arch: c.arch,
+            impl_: c.impl_,
+            rev: c.rev,
+            num_gpc: c.num_gpc,
+            num_tpc_per_gpc: c.num_tpc_per_gpc,
+            flags: c.flags,
+            twod_class: c.twod_class,
+            threed_class: c.threed_class,
+            compute_class: c.compute_class,
+            gpfifo_class: c.gpfifo_class,
+            inline_to_memory_class: c.inline_to_memory_class,
+            dma_copy_class: c.dma_copy_class,
+            gpc_mask: c.gpc_mask,
+            gpu_va_bit_count: c.gpu_va_bit_count,
+            chipname: c.chipname,
+        }
+    } else {
+        let mut c = NvgpuGpuCharacteristics::default();
+        let copy_len = (req.buf_size as usize).min(size_of::<NvgpuGpuCharacteristics>());
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                raw.as_ptr(),
+                (&mut c as *mut NvgpuGpuCharacteristics) as *mut u8,
+                copy_len,
+            );
+        }
+        GpuCharsSummary {
+            kernel_struct_bytes: req.buf_size,
+            arch: c.arch,
+            impl_: c.impl_,
+            rev: c.rev,
+            num_gpc: c.num_gpc,
+            num_tpc_per_gpc: c.num_tpc_per_gpc,
+            flags: c.flags,
+            twod_class: c.twod_class,
+            threed_class: c.threed_class,
+            compute_class: c.compute_class,
+            gpfifo_class: c.gpfifo_class,
+            inline_to_memory_class: c.inline_to_memory_class,
+            dma_copy_class: c.dma_copy_class,
+            gpc_mask: c.gpc_mask,
+            gpu_va_bit_count: c.gpu_va_bit_count,
+            chipname: c.chipname,
+        }
+    };
+
+    let chip_id = chars.arch + chars.impl_;
+    let chipname_end = chars
+        .chipname
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(chars.chipname.len());
+    let chipname = String::from_utf8_lossy(&chars.chipname[..chipname_end]);
+
+    println!(
+        "GATE 1: chip_id=0x{chip_id:x} (arch=0x{:x}, impl=0x{:x}, rev=0x{:x}, name={chipname}, \
+         chars={}B) gpc={} tpc/gpc={} gpc_mask=0x{:x} va_bits={} flags=0x{:x}",
+        chars.arch,
+        chars.impl_,
+        chars.rev,
+        chars.kernel_struct_bytes,
+        chars.num_gpc,
+        chars.num_tpc_per_gpc,
+        chars.gpc_mask,
+        chars.gpu_va_bit_count,
+        chars.flags
+    );
+    println!(
+        "        classes: compute=0x{:04x} 3d=0x{:04x} gpfifo=0x{:04x} copy=0x{:04x} 2d=0x{:04x} i2m=0x{:04x}",
+        chars.compute_class,
+        chars.threed_class,
+        chars.gpfifo_class,
+        chars.dma_copy_class,
+        chars.twod_class,
+        chars.inline_to_memory_class
+    );
+    println!(
+        "        caps: USERMODE_SUBMIT={} IO_COHERENCE={} PARTIAL_MAPPINGS={} TSG={} R35_KIND_CTRL={}",
+        (chars.flags & NVGPU_GPU_FLAGS_SUPPORT_USERMODE_SUBMIT) != 0,
+        (chars.flags & NVGPU_GPU_FLAGS_SUPPORT_IO_COHERENCE) != 0,
+        (chars.flags & NVGPU_GPU_FLAGS_SUPPORT_PARTIAL_MAPPINGS) != 0,
+        (chars.flags & NVGPU_GPU_FLAGS_SUPPORT_TSG) != 0,
+        (chars.flags & NVGPU_GPU_FLAGS_SUPPORT_MAP_DIRECT_KIND_CTRL) != 0,
+    );
+
+    if chars.arch != NVGPU_GPU_ARCH_GV110
+        || chars.impl_ != NVGPU_GPU_IMPL_GV11B
+        || chip_id != GV11B_CHIP_ID
+    {
+        return Err(format!(
+            "unexpected GPU identity: chip_id=0x{chip_id:x} (expected 0x{GV11B_CHIP_ID:x})"
+        ));
+    }
+    if chars.compute_class != VOLTA_COMPUTE_A
+        || chars.threed_class != VOLTA_A_3D
+        || chars.gpfifo_class != VOLTA_CHANNEL_GPFIFO_A
+        || chars.dma_copy_class != VOLTA_DMA_COPY_A
+    {
+        return Err("unexpected Volta class IDs from GET_CHARACTERISTICS".to_string());
+    }
+
+    let t194 = chip_arch::tegra_soc_profile(TegraSocId::T194);
+    let compute_u16 = chars.compute_class as u16;
+    let threed_u16 = chars.threed_class as u16;
+    let gpfifo_u16 = chars.gpfifo_class as u16;
+    let copy_u16 = chars.dma_copy_class as u16;
+
+    if compute_u16 != t194.compute_class
+        || threed_u16 != t194.three_d_class
+        || gpfifo_u16 != t194.channel_class
+        || copy_u16 != t194.copy_engine_class
+    {
+        return Err(format!(
+            "nv_rs_core TegraSocId::T194 profile mismatch: expected ({:04x},{:04x},{:04x},{:04x})",
+            t194.compute_class, t194.three_d_class, t194.channel_class, t194.copy_engine_class
+        ));
+    }
+    if method_class_kind(compute_u16) != 3 {
+        return Err(format!("method_class_kind(0x{compute_u16:04x}) != 3"));
+    }
+    if method_class_kind(threed_u16) != 0 {
+        return Err(format!("method_class_kind(0x{threed_u16:04x}) != 0"));
+    }
+    if !chip_arch::is_gpfifo_class(gpfifo_u16) {
+        return Err(format!("is_gpfifo_class(0x{gpfifo_u16:04x}) == false"));
+    }
+    if !chip_arch::is_copy_engine_class(copy_u16) {
+        return Err(format!("is_copy_engine_class(0x{copy_u16:04x}) == false"));
+    }
+    let gv11b_prof = chip_arch::profile_for(0x15, 0xb)
+        .ok_or_else(|| "profile_for(0x15, 0xb) returned None".to_string())?;
+    if gv11b_prof.family != ArchFamily::Volta
+        || gv11b_prof.mmu_format != MmuFormat::Ver2
+        || gv11b_prof.gsp_supported
+        || gv11b_prof.gsp_default
+        || gv11b_prof.compute_class != compute_u16
+        || t194.gsp_supported
+    {
+        return Err("profile_for(0x15, 0xb) / T194 non-GSP Volta mismatch".to_string());
+    }
+    let coh_pte = mmu::encode_pte(
+        mmu::Architecture::VoltaIntegrated,
+        mmu::Pte {
+            address: 0x1_0000_0000,
+            aperture: mmu::Aperture::SystemCoherent,
+            protection: mmu::Protection::ReadWriteAtomic,
+            cached: true,
+            access_counters_disabled: false,
+        },
+        mmu::K4,
+    )
+    .map_err(|e| format!("VoltaIntegrated coherent encode_pte failed: {e:?}"))?;
+    let ncoh_pte = mmu::encode_pte(
+        mmu::Architecture::VoltaIntegrated,
+        mmu::Pte {
+            address: 0x1_0000_0000,
+            aperture: mmu::Aperture::SystemNonCoherent,
+            protection: mmu::Protection::ReadWrite,
+            cached: false,
+            access_counters_disabled: false,
+        },
+        mmu::K4,
+    )
+    .map_err(|e| format!("VoltaIntegrated non-coherent encode_pte failed: {e:?}"))?;
+    if coh_pte == 0
+        || ncoh_pte == 0
+        || coh_pte == ncoh_pte
+        || gv11b_fw::GV11B_POLICY.compute_cap != (7, 2)
+    {
+        return Err("VoltaIntegrated sysmem PTE or GV11B_POLICY check failed".to_string());
+    }
+
+    println!(
+        "PASS  Gate 1: GV11B 0x{chip_id:x} matches nv_rs_core::gpu::chip_arch + VoltaIntegrated MMU ({}, non-GSP, sm_72)",
+        t194.name
+    );
+    Ok(chars)
+}
+
+fn run_gate2() -> Result<(), String> {
+    let expected = [('A', 31u32), ('B', 31u32), ('C', 31u32), ('D', 34u32)];
+    let mut counts = [0u32; 4];
+    for (idx, &(letter, exp_regions)) in expected.iter().enumerate() {
+        let path = format!("/usr/lib/firmware/gv11b/NET{letter}_img.bin");
+        let bytes = fs::read(&path).map_err(|e| format!("read({path}) failed: {e}"))?;
+        let netlist = gv11b_fw::parse_netlist(&bytes)
+            .map_err(|e| format!("gv11b_fw::parse_netlist({path}) failed: {e:?}"))?;
+        let count = netlist.region_count();
+        counts[idx] = count;
+        if count != exp_regions {
+            return Err(format!(
+                "{path}: region_count={count}, expected {exp_regions}"
+            ));
+        }
+        println!(
+            "        NET{letter}_img.bin: {} bytes, header_word0=0x{:08x}, regions={count}",
+            bytes.len(),
+            netlist.header_word0()
+        );
+    }
+
+    let acr_bytes = fs::read("/usr/lib/firmware/gv11b/acr_ucode_prod.bin")
+        .map_err(|e| format!("read(acr_ucode_prod.bin) failed: {e}"))?;
+    let acr = gv11b_fw::parse_acr_header(&acr_bytes)
+        .map_err(|e| format!("parse_acr_header(acr_ucode_prod.bin) failed: {e:?}"))?;
+    let fecs_bytes = fs::read("/usr/lib/firmware/gv11b/fecs.bin")
+        .map_err(|e| format!("read(fecs.bin) failed: {e}"))?;
+    let fecs = gv11b_fw::parse_falcon_desc(&fecs_bytes)
+        .map_err(|e| format!("parse_falcon_desc(fecs.bin) failed: {e:?}"))?;
+    let gpccs_bytes = fs::read("/usr/lib/firmware/gv11b/gpccs.bin")
+        .map_err(|e| format!("read(gpccs.bin) failed: {e}"))?;
+    let gpccs = gv11b_fw::parse_falcon_desc(&gpccs_bytes)
+        .map_err(|e| format!("parse_falcon_desc(gpccs.bin) failed: {e:?}"))?;
+    let pmu_bytes = fs::read("/usr/lib/firmware/gv11b/gpmu_ucode_desc.bin")
+        .map_err(|e| format!("read(gpmu_ucode_desc.bin) failed: {e}"))?;
+    let pmu = gv11b_fw::parse_pmu_desc(&pmu_bytes)
+        .map_err(|e| format!("parse_pmu_desc(gpmu_ucode_desc.bin) failed: {e:?}"))?;
+    println!(
+        "        acr_ucode_prod.bin: magic=0x{:x} data={} B; fecs size={} B; gpccs size={} B; gpmu app={} B",
+        acr.magic, acr.data_size, fecs.size, gpccs.size, pmu.app_size
+    );
+
+    println!(
+        "PASS  Gate 2: gv11b_fw verified NET{{A..D}}_img.bin {:?} + acr/fecs/gpccs/gpmu descriptors",
+        counts
+    );
+    Ok(())
+}
+
+fn run_gate3(chars: &GpuCharsSummary, mode: SubmitMode) -> Result<(), String> {
+    let mut sess = GpuSession::new(chars)?;
+    let idx_code = sess.alloc_mapped(4096)?;
+    let idx_const = sess.alloc_mapped(4096)?;
+    let idx_output = sess.alloc_mapped(4096)?;
+    let idx_qmd = sess.alloc_mapped(4096)?;
+    let idx_comp = sess.alloc_mapped(4096)?;
+    let idx_push = sess.alloc_mapped(4096)?;
+
+    let mut ch = sess.open_channel(chars, mode, 1024, true)?;
+    println!(
+        "        nvmap dialect: {}, map_flags=0x{:x}",
+        sess.dialect.map(|d| d.label()).unwrap_or("unknown"),
+        sess.map_flags
+    );
+    let obj_id = ch.alloc_obj_ctx(VOLTA_COMPUTE_A)?;
+    println!("        ALLOC_OBJ_CTX(0x{VOLTA_COMPUTE_A:04x}): obj_id=0x{obj_id:x}");
+
+    let bindings = gv100::Bindings {
+        code: sess.bufs[idx_code].gpu_va.unwrap(),
+        constants: sess.bufs[idx_const].gpu_va.unwrap(),
+        output: sess.bufs[idx_output].gpu_va.unwrap(),
+        qmd: sess.bufs[idx_qmd].gpu_va.unwrap(),
+        completion: sess.bufs[idx_comp].gpu_va.unwrap(),
+    };
+    let validated = bindings
+        .validate()
+        .map_err(|e| format!("gv100::Bindings::validate failed: {e:?}"))?;
+
+    sess.bufs[idx_code].write_bytes(0, gv100::CODE);
+    cpu_dsb_sy();
+
+    let push_va = sess.bufs[idx_push].gpu_va.unwrap();
+    let push_bytes = (gv100::PUSH_WORDS * 4) as u32;
+    let gp_entry = GpEntry::encode(HostFormat::Turing, push_va, push_bytes, false)
+        .map_err(|e| format!("GpEntry::encode failed: {e:?}"))?;
+
+    let seeds: [(u32, u32); 3] = [
+        (0x12f0_4321, 0x1111_0001),
+        (0xdead_beef, 0x2222_0002),
+        (0x5a5a_1337, 0x3333_0003),
+    ];
+
+    for (run_idx, &(seed, payload_raw)) in seeds.iter().enumerate() {
+        let payload = NonZeroU32::new(payload_raw).unwrap();
+        for i in 0..gv100::OUTPUT_WORDS {
+            sess.bufs[idx_output].write_u32(i * 4, 0xaaaa_aaaa);
+        }
+        sess.bufs[idx_comp].write_u32(0, 0);
+
+        let mut const_words = [0u32; gv100::CONSTANT_WORDS];
+        gv100::write_constants(&mut const_words, validated, seed);
+        sess.bufs[idx_const].write_u32_words(0, &const_words);
+
+        let mut qmd_words = [0u32; gv100::QMD_WORDS];
+        gv100::write_qmd(&mut qmd_words, validated, payload);
+        sess.bufs[idx_qmd].write_u32_words(0, &qmd_words);
+
+        let mut push_words = [0u32; gv100::PUSH_WORDS];
+        gv100::write_pushbuffer(&mut push_words, validated, 1)
+            .map_err(|e| format!("write_pushbuffer failed: {e:?}"))?;
+        sess.bufs[idx_push].write_u32_words(0, &push_words);
+        cpu_dsb_sy();
+
+        ch.submit(&sess, gp_entry)?;
+        ch.wait_completion(
+            &sess,
+            idx_comp,
+            0,
+            payload.get(),
+            Duration::from_secs(2),
+            &format!("Gate 3 run {run_idx}"),
+        )?;
+
+        for i in 0..gv100::OUTPUT_WORDS {
+            let actual = sess.bufs[idx_output].read_u32(i * 4);
+            let expected = gv100::expected_output(seed, i as u32);
+            if actual != expected {
+                return Err(format!(
+                    "run {run_idx} seed=0x{seed:08x} output[{i}] mismatch: got 0x{actual:08x}, expected 0x{expected:08x}"
+                ));
+            }
+        }
+        println!(
+            "        run {}: seed=0x{seed:08x} completion=0x{:08x} output[0..64] verified ({})",
+            run_idx + 1,
+            payload.get(),
+            if ch.active_usermode { "usermode" } else { "ioctl" }
+        );
+    }
+
+    println!(
+        "PASS  Gate 3: GV11B hardware compute dispatch verified across {} seeds (zero libcuda)",
+        seeds.len()
+    );
+    Ok(())
+}
+
+fn build_ce_copy_pushbuffer(
+    subch: u8,
+    src_va: u64,
+    dst_va: u64,
+    bytes: u32,
+    comp_va: u64,
+    payload: u32,
+) -> Result<[u32; 17], String> {
+    let set_obj = method_header(MethodMode::Increment, NVC3B5_SET_OBJECT, subch, 1)
+        .map_err(|e| format!("CE SET_OBJECT header failed: {e:?}"))?;
+    let set_sem = method_header(MethodMode::Increment, NVC3B5_SET_SEMAPHORE_A, subch, 3)
+        .map_err(|e| format!("CE SET_SEMAPHORE header failed: {e:?}"))?;
+    let set_offs = method_header(MethodMode::Increment, NVC3B5_OFFSET_IN_UPPER, subch, 4)
+        .map_err(|e| format!("CE OFFSET_IN/OUT header failed: {e:?}"))?;
+    let set_len = method_header(MethodMode::Increment, NVC3B5_LINE_LENGTH_IN, subch, 2)
+        .map_err(|e| format!("CE LINE_LENGTH header failed: {e:?}"))?;
+    let launch = method_header(MethodMode::Increment, NVC3B5_LAUNCH_DMA, subch, 1)
+        .map_err(|e| format!("CE LAUNCH_DMA header failed: {e:?}"))?;
+
+    let launch_flags = NVC3B5_LAUNCH_DMA_DATA_TRANSFER_TYPE_NON_PIPELINED
+        | NVC3B5_LAUNCH_DMA_FLUSH_ENABLE_TRUE
+        | NVC3B5_LAUNCH_DMA_SEMAPHORE_TYPE_RELEASE_ONE_WORD
+        | NVC3B5_LAUNCH_DMA_SRC_MEMORY_LAYOUT_PITCH
+        | NVC3B5_LAUNCH_DMA_DST_MEMORY_LAYOUT_PITCH;
+
+    Ok([
+        set_obj,
+        VOLTA_DMA_COPY_A,
+        set_sem,
+        (comp_va >> 32) as u32,
+        comp_va as u32,
+        payload,
+        set_offs,
+        (src_va >> 32) as u32,
+        src_va as u32,
+        (dst_va >> 32) as u32,
+        dst_va as u32,
+        set_len,
+        bytes,
+        1, // LINE_COUNT = 1
+        launch,
+        launch_flags,
+        0, // padding for alignment (we emit 16 words)
+    ])
+}
+
+fn run_gate4(chars: &GpuCharsSummary, mode: SubmitMode) -> Result<(), String> {
+    const COPY_BYTES: usize = 4 * 1024 * 1024;
+    const COPY_WORDS: usize = COPY_BYTES / 4; // 1,048,576 u32 words
+    const BENCH_ITERS: usize = 32;
+    const CE_SUBCH: u8 = 4;
+
+    let mut sess = GpuSession::new(chars)?;
+    let idx_src = sess.alloc_mapped(COPY_BYTES)?;
+    let idx_dst = sess.alloc_mapped(COPY_BYTES)?;
+    let idx_comp = sess.alloc_mapped(4096)?;
+    let idx_push = sess.alloc_mapped(4096)?;
+
+    let mut ch = sess.open_channel(chars, mode, 1024, false)?;
+    let obj_id = ch.alloc_obj_ctx(VOLTA_DMA_COPY_A)?;
+    println!("GATE 4: ALLOC_OBJ_CTX(0x{VOLTA_DMA_COPY_A:04x}) obj_id=0x{obj_id:x}, subch={CE_SUBCH}");
+
+    let src_va = sess.bufs[idx_src].gpu_va.unwrap();
+    let dst_va = sess.bufs[idx_dst].gpu_va.unwrap();
+    let comp_va = sess.bufs[idx_comp].gpu_va.unwrap();
+    let push_va = sess.bufs[idx_push].gpu_va.unwrap();
+
+    // Fill 4 MiB source pattern and poison destination buffer.
+    {
+        let src_ptr = sess.bufs[idx_src].cpu as *mut u32;
+        let dst_ptr = sess.bufs[idx_dst].cpu as *mut u32;
+        for i in 0..COPY_WORDS {
+            let pat = (i as u32).wrapping_mul(0x9e37_79b9) ^ 0xa55a_1234;
+            unsafe {
+                core::ptr::write_volatile(src_ptr.add(i), pat);
+                core::ptr::write_volatile(dst_ptr.add(i), 0xdead_beef);
+            }
+        }
+    }
+
+    let verify_payload = 0xc3b5_0001u32;
+    sess.bufs[idx_comp].write_u32(0, 0);
+    let words = build_ce_copy_pushbuffer(
+        CE_SUBCH,
+        src_va,
+        dst_va,
+        COPY_BYTES as u32,
+        comp_va,
+        verify_payload,
+    )?;
+    sess.bufs[idx_push].write_u32_words(0, &words[..16]);
+    cpu_dsb_sy();
+
+    let gp_entry = GpEntry::encode(HostFormat::Turing, push_va, 16 * 4, false)
+        .map_err(|e| format!("CE GpEntry::encode failed: {e:?}"))?;
+
+    ch.submit(&sess, gp_entry)?;
+    ch.wait_completion(
+        &sess,
+        idx_comp,
+        0,
+        verify_payload,
+        Duration::from_secs(2),
+        "Gate 4 4MiB verification copy",
+    )?;
+
+    let mut mismatches = 0usize;
+    {
+        let dst_ptr = sess.bufs[idx_dst].cpu as *const u32;
+        for i in 0..COPY_WORDS {
+            let expected = (i as u32).wrapping_mul(0x9e37_79b9) ^ 0xa55a_1234;
+            let got = unsafe { core::ptr::read_volatile(dst_ptr.add(i)) };
+            if got != expected {
+                if mismatches == 0 {
+                    eprintln!(
+                        "        CE mismatch at word {i}: got 0x{got:08x}, expected 0x{expected:08x}"
+                    );
+                }
+                mismatches += 1;
+            }
+        }
+    }
+    if mismatches != 0 {
+        return Err(format!("Gate 4 4MiB DMA copy had {mismatches} word mismatches"));
+    }
+    println!(
+        "        verified {COPY_BYTES}/{COPY_BYTES} bytes exact (1048576 u32 words, 0 mismatches)"
+    );
+
+    // Pre-populate BENCH_ITERS pushbuffer slots for a clean hardware bandwidth benchmark.
+    let bench_push_buf = sess.alloc_mapped(BENCH_ITERS * 64)?;
+    let bench_push_base = sess.bufs[bench_push_buf].gpu_va.unwrap();
+    let mut gp_entries = Vec::with_capacity(BENCH_ITERS);
+    for it in 0..BENCH_ITERS {
+        let payload = 0xc3b5_1000u32 + (it as u32) + 1;
+        let pb = build_ce_copy_pushbuffer(
+            CE_SUBCH,
+            src_va,
+            dst_va,
+            COPY_BYTES as u32,
+            comp_va,
+            payload,
+        )?;
+        sess.bufs[bench_push_buf].write_u32_words(it * 64, &pb[..16]);
+        let gp = GpEntry::encode(
+            HostFormat::Turing,
+            bench_push_base + (it * 64) as u64,
+            16 * 4,
+            false,
+        )
+        .map_err(|e| format!("CE bench GpEntry failed: {e:?}"))?;
+        gp_entries.push((payload, gp));
+    }
+    cpu_dsb_sy();
+
+    let mut iter_us = Vec::with_capacity(BENCH_ITERS);
+    let t_total_start = Instant::now();
+    for (it, &(payload, gp)) in gp_entries.iter().enumerate() {
+        let t0 = Instant::now();
+        if ch.active_usermode {
+            ch.submit_usermode_hot(&sess.bufs[ch.gpfifo_idx], &sess.bufs[ch.userd_idx], gp);
+        } else {
+            ch.submit(&sess, gp)?;
+        }
+        ch.wait_completion(
+            &sess,
+            idx_comp,
+            0,
+            payload,
+            Duration::from_secs(2),
+            &format!("Gate 4 bench iter {it}"),
+        )?;
+        iter_us.push(t0.elapsed().as_nanos() as f64 / 1000.0);
+    }
+    let total_secs = t_total_start.elapsed().as_secs_f64();
+    let total_bytes = (COPY_BYTES as f64) * (BENCH_ITERS as f64);
+    let gbps = total_bytes / total_secs / 1e9;
+    iter_us.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let med_us = iter_us[BENCH_ITERS / 2];
+
+    println!(
+        "PASS  Gate 4: VOLTA_DMA_COPY_A (0xc3b5) 4 MiB copy 0 mismatches; {BENCH_ITERS}x4MiB = {:.2} GB/s (median {:.1} us/copy)",
+        gbps, med_us
+    );
+    Ok(())
+}
+
+#[inline]
+fn f32_to_f16(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x7f_ffff;
+    if exp == 0xff {
+        if mant != 0 {
+            return sign | 0x7e00;
+        }
+        return sign | 0x7c00;
+    }
+    let new_exp = exp - 127 + 15;
+    if new_exp >= 31 {
+        return sign | 0x7c00;
+    }
+    if new_exp <= 0 {
+        if new_exp < -10 {
+            return sign;
+        }
+        let m = (mant | 0x80_0000) >> (1 - new_exp);
+        return sign | (((m + 0x1000) >> 13) as u16);
+    }
+    let round_mant = mant + 0x1000;
+    if round_mant >= 0x80_0000 {
+        return sign | (((new_exp as u16 + 1) << 10) & 0x7c00);
+    }
+    sign | ((new_exp as u16) << 10) | ((round_mant >> 13) as u16)
+}
+
+#[inline]
+fn f16_to_f32(h: u16) -> f32 {
+    let sign = u32::from(h & 0x8000) << 16;
+    let exp = u32::from((h >> 10) & 0x1f);
+    let mant = u32::from(h & 0x3ff);
+    let bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut m = mant;
+            let mut e = 127u32 - 15 + 1;
+            while (m & 0x400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x3ff;
+            sign | (e << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7f80_0000 | (mant << 13)
+    } else {
+        sign | ((exp + (127 - 15)) << 23) | (mant << 13)
+    };
+    f32::from_bits(bits)
+}
+
+struct CubinLaunch {
+    path: String,
+    kernel: Option<String>,
+    grid: Option<[u32; 3]>,
+    block: Option<[u16; 3]>,
+}
+
+fn dispatch_cubin_kernel(
+    sess: &mut GpuSession,
+    ch: &mut gpu_ctx::GpuChannel,
+    kernel: &CubinKernel,
+    grid: [u32; 3],
+    block: [u16; 3],
+    args: &[&[u8]],
+    payload: NonZeroU32,
+) -> Result<(), String> {
+    let cb0_bytes = pack_cb0(kernel, grid, block, args)?;
+    let idx_code = sess.alloc_mapped(kernel.code.len().next_multiple_of(256))?;
+    let idx_const = sess.alloc_mapped(cb0_bytes.len())?;
+    let idx_qmd = sess.alloc_mapped(4096)?;
+    let idx_comp = sess.alloc_mapped(4096)?;
+    let idx_push = sess.alloc_mapped(4096)?;
+
+    sess.bufs[idx_code].write_bytes(0, &kernel.code);
+    sess.bufs[idx_const].write_bytes(0, &cb0_bytes);
+    sess.bufs[idx_comp].write_u32(0, 0);
+
+    let qmd_words = encode_qmd_22(&Qmd22Params {
+        grid,
+        block,
+        register_count: kernel.register_count,
+        shared_mem_bytes: kernel.shared_mem_bytes,
+        barrier_count: if kernel.shared_mem_bytes > 0 || kernel.uses_wmma {
+            1
+        } else {
+            0
+        },
+        cb0_bytes: cb0_bytes.len() as u32,
+        code_va: sess.bufs[idx_code].gpu_va.unwrap(),
+        const0_va: sess.bufs[idx_const].gpu_va.unwrap(),
+        completion_va: sess.bufs[idx_comp].gpu_va.unwrap(),
+        payload,
+    })?;
+    sess.bufs[idx_qmd].write_u32_words(0, &qmd_words);
+
+    let mut push_words = [0u32; PUSH_WORDS];
+    write_compute_pushbuffer(&mut push_words, sess.bufs[idx_qmd].gpu_va.unwrap(), 1)
+        .map_err(|e| format!("write_compute_pushbuffer failed: {e:?}"))?;
+    sess.bufs[idx_push].write_u32_words(0, &push_words);
+    cpu_dsb_sy();
+
+    let gp_entry = GpEntry::encode(
+        HostFormat::Turing,
+        sess.bufs[idx_push].gpu_va.unwrap(),
+        (PUSH_WORDS * 4) as u32,
+        false,
+    )
+    .map_err(|e| format!("GpEntry::encode failed: {e:?}"))?;
+
+    ch.submit(sess, gp_entry)?;
+    ch.wait_completion(
+        sess,
+        idx_comp,
+        0,
+        payload.get(),
+        Duration::from_secs(2),
+        &format!("cubin kernel '{}'", kernel.name),
+    )?;
+    Ok(())
+}
+
+fn run_gate5_cubin(
+    chars: &GpuCharsSummary,
+    mode: SubmitMode,
+    launch: &CubinLaunch,
+) -> Result<(), String> {
+    let elf_bytes = fs::read(&launch.path)
+        .map_err(|e| format!("read cubin '{}': {e}", launch.path))?;
+    let kernel = parse_cubin(&elf_bytes, launch.kernel.as_deref())?;
+    println!(
+        "GATE 5: loaded cubin '{}' kernel='{}' sm_{} code={}B regs={} smem={}B params={} (wmma={})",
+        launch.path,
+        kernel.name,
+        kernel.sm_arch,
+        kernel.code.len(),
+        kernel.register_count,
+        kernel.shared_mem_bytes,
+        kernel.params.len(),
+        kernel.uses_wmma
+    );
+    if kernel.sm_arch != 72 {
+        return Err(format!(
+            "cubin sm_arch={} (expected sm_72)",
+            kernel.sm_arch
+        ));
+    }
+
+    let mut sess = GpuSession::new(chars)?;
+    let mut ch = sess.open_channel(chars, mode, 1024, false)?;
+    let _ = ch.alloc_obj_ctx(VOLTA_COMPUTE_A)?;
+
+    let kname_lower = kernel.name.to_ascii_lowercase();
+    let param_sizes: Vec<u16> = kernel.params.iter().map(|p| p.size).collect();
+
+    if kname_lower.contains("axpy") || param_sizes == [4, 8, 8, 4] {
+        let grid = launch.grid.unwrap_or([64, 1, 1]);
+        let block = launch.block.unwrap_or([256, 1, 1]);
+        let n_elems = (grid[0] as usize)
+            * (grid[1] as usize)
+            * (grid[2] as usize)
+            * usize::from(block[0])
+            * usize::from(block[1])
+            * usize::from(block[2]);
+        let buf_bytes = n_elems * 4;
+        let idx_x = sess.alloc_mapped(buf_bytes)?;
+        let idx_y = sess.alloc_mapped(buf_bytes)?;
+
+        let a: f32 = 2.25;
+        let mut expected = Vec::with_capacity(n_elems);
+        for i in 0..n_elems {
+            let x_val = ((i % 97) as f32) * 0.125 + 1.0;
+            let y_val = ((i % 53) as f32) * 0.25 - 2.0;
+            sess.bufs[idx_x].write_u32(i * 4, x_val.to_bits());
+            sess.bufs[idx_y].write_u32(i * 4, y_val.to_bits());
+            expected.push(a * x_val + y_val);
+        }
+        cpu_dsb_sy();
+
+        let a_bytes = a.to_bits().to_le_bytes();
+        let x_va_bytes = sess.bufs[idx_x].gpu_va.unwrap().to_le_bytes();
+        let y_va_bytes = sess.bufs[idx_y].gpu_va.unwrap().to_le_bytes();
+        let n_bytes = (n_elems as i32).to_le_bytes();
+
+        dispatch_cubin_kernel(
+            &mut sess,
+            &mut ch,
+            &kernel,
+            grid,
+            block,
+            &[&a_bytes, &x_va_bytes, &y_va_bytes, &n_bytes],
+            NonZeroU32::new(0x5000_0001).unwrap(),
+        )?;
+
+        let mut mismatches = 0usize;
+        for (i, &exp) in expected.iter().enumerate() {
+            let got = sess.bufs[idx_y].read_f32(i * 4);
+            if (got - exp).abs() > 1e-6 {
+                if mismatches == 0 {
+                    eprintln!("        AXPY mismatch at [{i}]: got {got}, expected {exp}");
+                }
+                mismatches += 1;
+            }
+        }
+        if mismatches != 0 {
+            return Err(format!(
+                "AXPY cubin verification failed: {mismatches}/{n_elems} mismatches"
+            ));
+        }
+        println!(
+            "PASS  nvdriver-gv11b-runner cubin execution PASS ({}: {}x{}={} FP32 elements, 0/{} mismatches, zero libcuda)",
+            kernel.name, grid[0], block[0], n_elems, n_elems
+        );
+    } else if kname_lower.contains("wmma") || kernel.uses_wmma || param_sizes == [8, 8, 8] {
+        let grid = launch.grid.unwrap_or([1, 1, 1]);
+        let block = launch.block.unwrap_or([32, 1, 1]);
+        const M: usize = 16;
+        const N: usize = 16;
+        const K: usize = 16;
+
+        let idx_a = sess.alloc_mapped(M * K * 2)?;
+        let idx_b = sess.alloc_mapped(K * N * 2)?;
+        let idx_c = sess.alloc_mapped(M * N * 4)?;
+
+        let mut a_f32 = [0.0f32; M * K];
+        let mut b_f32 = [0.0f32; K * N];
+        for r in 0..M {
+            for k in 0..K {
+                let raw = (((r * 7 + k * 3) % 13) as f32) * 0.125 - 0.5;
+                let h = f32_to_f16(raw);
+                sess.bufs[idx_a].write_u16((r * K + k) * 2, h);
+                a_f32[r * K + k] = f16_to_f32(h);
+            }
+        }
+        for k in 0..K {
+            for c in 0..N {
+                let raw = (((k * 5 + c * 11) % 15) as f32) * 0.125 - 0.75;
+                let h = f32_to_f16(raw);
+                sess.bufs[idx_b].write_u16((k * N + c) * 2, h);
+                b_f32[k * N + c] = f16_to_f32(h);
+            }
+        }
+        for i in 0..(M * N) {
+            sess.bufs[idx_c].write_u32(i * 4, 0x7fc0_0000); // NaN poison
+        }
+        cpu_dsb_sy();
+
+        let a_va_bytes = sess.bufs[idx_a].gpu_va.unwrap().to_le_bytes();
+        let b_va_bytes = sess.bufs[idx_b].gpu_va.unwrap().to_le_bytes();
+        let c_va_bytes = sess.bufs[idx_c].gpu_va.unwrap().to_le_bytes();
+
+        dispatch_cubin_kernel(
+            &mut sess,
+            &mut ch,
+            &kernel,
+            grid,
+            block,
+            &[&a_va_bytes, &b_va_bytes, &c_va_bytes],
+            NonZeroU32::new(0x5000_0002).unwrap(),
+        )?;
+
+        let mut max_abs_diff = 0.0f32;
+        for r in 0..M {
+            for c in 0..N {
+                let mut acc = 0.0f32;
+                for k in 0..K {
+                    acc += a_f32[r * K + k] * b_f32[k * N + c];
+                }
+                let got = sess.bufs[idx_c].read_f32((r * N + c) * 4);
+                let diff = (got - acc).abs();
+                if diff.is_nan() || diff > max_abs_diff {
+                    max_abs_diff = diff;
+                }
+            }
+        }
+        if max_abs_diff.is_nan() || max_abs_diff >= 1e-2 {
+            return Err(format!(
+                "WMMA 16x16x16 HMMA verification failed: max_abs_diff={max_abs_diff} (expected < 1e-2)"
+            ));
+        }
+        println!(
+            "PASS  nvdriver-gv11b-runner cubin execution PASS ({}: HMMA FP16 Tensor Core 16x16x16, max_abs_diff={:.6} < 1e-2 across 256 elements, zero libcuda)",
+            kernel.name, max_abs_diff
+        );
+    } else if param_sizes == [8] {
+        let grid = launch.grid.unwrap_or([1, 1, 1]);
+        let block = launch.block.unwrap_or([32, 1, 1]);
+        let idx_out = sess.alloc_mapped(4096)?;
+        let out_va_bytes = sess.bufs[idx_out].gpu_va.unwrap().to_le_bytes();
+        dispatch_cubin_kernel(
+            &mut sess,
+            &mut ch,
+            &kernel,
+            grid,
+            block,
+            &[&out_va_bytes],
+            NonZeroU32::new(0x5000_0003).unwrap(),
+        )?;
+        println!(
+            "PASS  nvdriver-gv11b-runner cubin execution PASS ({}: generic 1-ptr dispatch, out[0]=0x{:08x}, zero libcuda)",
+            kernel.name,
+            sess.bufs[idx_out].read_u32(0)
+        );
+    } else {
+        return Err(format!(
+            "unsupported cubin signature for '{}' (param sizes {:?}); supported: axpy (4,8,8,4), wmma (8,8,8), or 1-ptr (8)",
+            kernel.name, param_sizes
+        ));
+    }
+
+    Ok(())
+}
+
+fn count_open_fds() -> Result<usize, String> {
+    let entries = fs::read_dir("/proc/self/fd")
+        .map_err(|e| format!("read_dir(/proc/self/fd) failed: {e}"))?;
+    Ok(entries.count())
+}
+
+fn read_cma_free_kb() -> Option<u64> {
+    let content = fs::read_to_string("/proc/meminfo").ok()?;
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("CmaFree:") {
+            let num = rest.split_whitespace().next()?;
+            return num.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+fn run_gate6(chars: &GpuCharsSummary) -> Result<(), String> {
+    const LAUNCHES: usize = 100;
+    const OUTPUT_BYTES_PER_LAUNCH: usize = gv100::OUTPUT_WORDS * 4; // 256 B
+    const CONST_STRIDE: usize = 512;
+    const QMD_STRIDE: usize = 256;
+    const PUSH_STRIDE: usize = 64;
+
+    let fd_before = count_open_fds()?;
+    let cma_before_kb = read_cma_free_kb();
+
+    {
+        let mut sess = GpuSession::new(chars)?;
+        let idx_code = sess.alloc_mapped(4096)?;
+        let idx_comp = sess.alloc_mapped(4096)?;
+        let idx_consts = sess.alloc_mapped(LAUNCHES * CONST_STRIDE)?;
+        let idx_outputs = sess.alloc_mapped(LAUNCHES * OUTPUT_BYTES_PER_LAUNCH)?;
+        let idx_qmds = sess.alloc_mapped(LAUNCHES * QMD_STRIDE)?;
+        let idx_pushs = sess.alloc_mapped(LAUNCHES * PUSH_STRIDE)?;
+
+        let mut ch = sess.open_channel(chars, SubmitMode::Usermode, 1024, false)?;
+        let _ = ch.alloc_obj_ctx(VOLTA_COMPUTE_A)?;
+        if !ch.active_usermode {
+            return Err("Gate 6 requires USERMODE_SUBMIT doorbell".to_string());
+        }
+
+        sess.bufs[idx_code].write_bytes(0, gv100::CODE);
+        sess.bufs[idx_comp].write_u32(0, 0);
+
+        let code_va = sess.bufs[idx_code].gpu_va.unwrap();
+        let comp_va = sess.bufs[idx_comp].gpu_va.unwrap();
+        let const_base_va = sess.bufs[idx_consts].gpu_va.unwrap();
+        let out_base_va = sess.bufs[idx_outputs].gpu_va.unwrap();
+        let qmd_base_va = sess.bufs[idx_qmds].gpu_va.unwrap();
+        let push_base_va = sess.bufs[idx_pushs].gpu_va.unwrap();
+
+        let mut prebuilt = Vec::with_capacity(LAUNCHES);
+        for i in 0..LAUNCHES {
+            let seed = 0x6000_0001u32.wrapping_add((i as u32).wrapping_mul(0x0101_0101));
+            let payload = NonZeroU32::new(0x7000_0001u32 + (i as u32)).unwrap();
+
+            let out_va_i = out_base_va + (i * OUTPUT_BYTES_PER_LAUNCH) as u64;
+            let const_va_i = const_base_va + (i * CONST_STRIDE) as u64;
+            let qmd_va_i = qmd_base_va + (i * QMD_STRIDE) as u64;
+            let push_va_i = push_base_va + (i * PUSH_STRIDE) as u64;
+
+            for w in 0..gv100::OUTPUT_WORDS {
+                sess.bufs[idx_outputs].write_u32(i * OUTPUT_BYTES_PER_LAUNCH + w * 4, 0xaaaa_aaaa);
+            }
+
+            let mut const_words = [0u32; gv100::CONSTANT_WORDS];
+            const_words[0] = gv100::OUTPUT_WORDS as u32;
+            const_words[1] = 1;
+            const_words[2] = 1;
+            const_words[0x160 / 4] = out_va_i as u32;
+            const_words[0x164 / 4] = (out_va_i >> 32) as u32;
+            const_words[0x168 / 4] = seed;
+            const_words[0x16c / 4] = gv100::OUTPUT_WORDS as u32;
+            sess.bufs[idx_consts].write_u32_words(i * CONST_STRIDE, &const_words);
+
+            let qmd_words = encode_qmd_22(&Qmd22Params {
+                grid: [1, 1, 1],
+                block: [gv100::OUTPUT_WORDS as u16, 1, 1],
+                register_count: 8,
+                shared_mem_bytes: 0,
+                barrier_count: 0,
+                cb0_bytes: (gv100::CONSTANT_WORDS * 4) as u32,
+                code_va,
+                const0_va: const_va_i,
+                completion_va: comp_va,
+                payload,
+            })?;
+            sess.bufs[idx_qmds].write_u32_words(i * QMD_STRIDE, &qmd_words);
+
+            let mut push_words = [0u32; PUSH_WORDS];
+            write_compute_pushbuffer(&mut push_words, qmd_va_i, 1)
+                .map_err(|e| format!("Gate 6 pushbuffer encode failed: {e:?}"))?;
+            sess.bufs[idx_pushs].write_u32_words(i * PUSH_STRIDE, &push_words);
+
+            let gp_entry =
+                GpEntry::encode(HostFormat::Turing, push_va_i, (PUSH_WORDS * 4) as u32, false)
+                    .map_err(|e| format!("Gate 6 GpEntry failed: {e:?}"))?;
+            prebuilt.push((seed, payload.get(), gp_entry));
+        }
+        cpu_dsb_sy();
+
+        // Warmup 2 launches (not counted? No, all 100 launches are checked and timed cleanly;
+        // pre-warmed by Gate 3 or measured directly across 100 consecutive launches).
+        let gpfifo_buf = &sess.bufs[ch.gpfifo_idx];
+        let userd_buf = &sess.bufs[ch.userd_idx];
+        let comp_buf = &sess.bufs[idx_comp];
+
+        let mut latencies_us = Vec::with_capacity(LAUNCHES);
+        let t_batch_start = Instant::now();
+        for (i, &(_, payload, gp_entry)) in prebuilt.iter().enumerate() {
+            let t0 = Instant::now();
+            ch.submit_usermode_hot(gpfifo_buf, userd_buf, gp_entry);
+
+            let deadline = t0 + Duration::from_secs(2);
+            loop {
+                cpu_dmb_ld();
+                if comp_buf.read_u32(0) == payload {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "Gate 6 launch {i}/100 timed out waiting for payload 0x{payload:08x}"
+                    ));
+                }
+                core::hint::spin_loop();
+            }
+            latencies_us.push(t0.elapsed().as_nanos() as f64 / 1000.0);
+        }
+        let batch_secs = t_batch_start.elapsed().as_secs_f64();
+
+        // Verify all 100 x 64 output words outside the timed hot loop.
+        let mut mismatches = 0usize;
+        for (i, &(seed, _, _)) in prebuilt.iter().enumerate() {
+            for w in 0..gv100::OUTPUT_WORDS {
+                let actual = sess.bufs[idx_outputs].read_u32(i * OUTPUT_BYTES_PER_LAUNCH + w * 4);
+                let expected = gv100::expected_output(seed, w as u32);
+                if actual != expected {
+                    if mismatches == 0 {
+                        eprintln!(
+                            "        Gate 6 mismatch at launch {i} word {w}: got 0x{actual:08x}, expected 0x{expected:08x}"
+                        );
+                    }
+                    mismatches += 1;
+                }
+            }
+        }
+        if mismatches != 0 {
+            return Err(format!("Gate 6 had {mismatches} output mismatches across {LAUNCHES} launches"));
+        }
+
+        latencies_us.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let min_us = latencies_us[0];
+        let median_us = latencies_us[LAUNCHES / 2];
+        let p95_us = latencies_us[(LAUNCHES * 95) / 100];
+        let max_us = latencies_us[LAUNCHES - 1];
+        let launches_per_sec = (LAUNCHES as f64) / batch_secs;
+
+        drop(ch);
+        drop(sess);
+
+        let fd_after = count_open_fds()?;
+        let fd_delta = (fd_after as isize) - (fd_before as isize);
+        let cma_after_kb = read_cma_free_kb();
+        let cma_msg = match (cma_before_kb, cma_after_kb) {
+            (Some(b), Some(a)) => format!("CmaFree delta={} KiB ({b}->{a} KiB)", (a as i64) - (b as i64)),
+            _ => "CmaFree n/a".to_string(),
+        };
+
+        if fd_delta != 0 {
+            return Err(format!("Gate 6 fd leak detected: fd_delta={fd_delta}"));
+        }
+
+        println!(
+            "PASS  Gate 6: {LAUNCHES}/100 zero-syscall USERMODE_SUBMIT launches verified (0/{LAUNCHES} mismatches); \
+             median={median_us:.1} us p95={p95_us:.1} us min={min_us:.1} us max={max_us:.1} us ({launches_per_sec:.0} launches/s), \
+             fd_delta={fd_delta}, {cma_msg}"
+        );
+    }
+
+    Ok(())
+}
+
+struct StdRmAlloc;
+struct StdSlots<T>(Vec<Option<T>>);
+struct StdVec<T>(Vec<T>);
+
+impl<T> SlotStorage<T> for StdSlots<T> {
+    const EMPTY: Self = Self(Vec::new());
+    #[inline]
+    fn as_slice(&self) -> &[Option<T>] {
+        self.0.as_slice()
+    }
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [Option<T>] {
+        self.0.as_mut_slice()
+    }
+    #[inline]
+    fn push_none(&mut self) -> Option<usize> {
+        self.0.try_reserve(1).ok()?;
+        let idx = self.0.len();
+        self.0.push(None);
+        Some(idx)
+    }
+}
+
+impl<T> VecStorage<T> for StdVec<T> {
+    const EMPTY: Self = Self(Vec::new());
+    #[inline]
+    fn as_slice(&self) -> &[T] {
+        self.0.as_slice()
+    }
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        self.0.as_mut_slice()
+    }
+    #[inline]
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+    #[inline]
+    fn try_push(&mut self, value: T) -> bool {
+        if self.0.try_reserve(1).is_err() {
+            return false;
+        }
+        self.0.push(value);
+        true
+    }
+}
+
+impl RmAlloc for StdRmAlloc {
+    type Slots<T> = StdSlots<T>;
+    type Vec<T> = StdVec<T>;
+}
+
+fn rmapi_escape_call(
+    node: &mut ControlNode<8, 64, StdRmAlloc>,
+    call: &Call,
+    top: &mut [u8],
+    params: &mut Vec<u8>,
+) -> i32 {
+    let mut writes = UserWrites::default();
+    match node.prepare(call, top) {
+        Step::Finish(rc) => rc,
+        Step::Copy { len, .. } => {
+            params.resize(params.len().max(len), 0);
+            node.execute(call, top, &mut params[..len], &mut writes)
+        }
+    }
+}
+
+fn rmapi_word(bytes: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
+}
+
+fn rmapi_rm_control(
+    node: &mut ControlNode<8, 64, StdRmAlloc>,
+    who: &Caller,
+    client: u32,
+    object: u32,
+    cmd: u32,
+    params: &mut Vec<u8>,
+) -> Result<NvStatus, String> {
+    let ctl = RmControl {
+        h_client: client,
+        h_object: object,
+        cmd,
+        flags: 0,
+        params: 0x1000,
+        params_size: params.len() as u32,
+        status: 0,
+    };
+    let mut top = [0u8; RmControl::SIZE];
+    ctl.encode(&mut top)
+        .map_err(|e| format!("RmControl::encode failed: {e:?}"))?;
+    let call = Call {
+        caller: *who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let rc = rmapi_escape_call(node, &call, &mut top, params);
+    if rc != 0 {
+        return Err(format!("RM_CONTROL(0x{cmd:08x}) ioctl rc={rc}"));
+    }
+    let out = RmControl::decode(&top)
+        .map_err(|e| format!("RmControl::decode failed: {e:?}"))?;
+    Ok(NvStatus(out.status))
+}
+
+fn run_gate7(chars: &GpuCharsSummary) -> Result<(), String> {
+    let mut node = Box::new(ControlNode::<8, 64, StdRmAlloc>::new());
+    let boot0 = ((chars.arch >> 4) << 24) | ((chars.impl_ & 0xf) << 20) | (chars.rev & 0xff);
+    let mut facts = GpuFacts::new(boot0, 0x15b0_10de, 0x15b0_10de, (chars.rev & 0xff) as u8);
+    let tpc_mask = if chars.num_tpc_per_gpc == 0 || chars.num_tpc_per_gpc >= 32 {
+        0xf
+    } else {
+        (1u32 << chars.num_tpc_per_gpc) - 1
+    };
+    facts.gr_fs = Some(GrFloorsweeping {
+        gpc_mask: chars.gpc_mask,
+        tpc_masks: [tpc_mask, 0, 0, 0, 0, 0, 0, 0],
+    });
+
+    let gpu = Gpu {
+        card: CardInfo {
+            valid: 0,
+            pci_info: PciInfo {
+                domain: 0,
+                bus: 0,
+                slot: 0,
+                function: 0,
+                vendor_id: 0x10de,
+                device_id: 0x15b0,
+            },
+            gpu_id: GV11B_CHIP_ID,
+            interrupt_line: 0,
+            reg_address: 0x1700_0000,
+            reg_size: 0x0100_0000,
+            fb_address: 0,
+            fb_size: 0,
+            minor_number: 0,
+            dev_name: [0; 10],
+        },
+        extra: 0,
+        excluded: false,
+        attached: None,
+        facts: Some(facts),
+        opens: 0,
+    };
+    node.gpus
+        .add(gpu)
+        .map_err(|e| format!("GpuTable::add failed: {e}"))?;
+
+    // 1. NV_ESC_CARD_INFO on control node
+    let who = Caller {
+        owner: 0x1000,
+        pid: 1,
+        admin: false,
+        gpu_access: 1,
+        pinned: false,
+    };
+    let mut card_buf = [0u8; CardInfo::SIZE];
+    let rc = rmapi_escape_call(
+        &mut node,
+        &Call {
+            caller: who,
+            escape: system::ESC_CARD_INFO,
+            control_node: true,
+        },
+        &mut card_buf,
+        &mut Vec::new(),
+    );
+    if rc != 0 {
+        return Err(format!("NV_ESC_CARD_INFO failed: rc={rc}"));
+    }
+    let card = CardInfo::decode(&card_buf)
+        .map_err(|e| format!("CardInfo::decode failed: {e:?}"))?;
+    if card.valid != 1 || card.gpu_id != GV11B_CHIP_ID || card.pci_info.vendor_id != 0x10de {
+        return Err(format!("unexpected CardInfo: {card:?}"));
+    }
+
+    // 2. Open device node and allocate client -> device (0x80) -> subdevice (0x2080)
+    node.gpu_open(0)
+        .map_err(|e| format!("ControlNode::gpu_open(0) failed: {e}"))?;
+
+    let mut root_req = [0u8; 0x30];
+    let rc = rmapi_escape_call(
+        &mut node,
+        &Call {
+            caller: who,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        },
+        &mut root_req,
+        &mut Vec::new(),
+    );
+    if rc != 0 || rmapi_word(&root_req, 40) != NvStatus::OK.0 {
+        return Err(format!(
+            "RM_ALLOC root client failed: rc={rc} status=0x{:x}",
+            rmapi_word(&root_req, 40)
+        ));
+    }
+    let client = rmapi_word(&root_req, 8);
+
+    let mut dev_params = vec![0u8; 56];
+    dev_params[4..8].copy_from_slice(&client.to_le_bytes());
+    dev_params[48] = 2;
+    let mut dev_req = [0u8; 0x30];
+    dev_req[0..4].copy_from_slice(&client.to_le_bytes());
+    dev_req[4..8].copy_from_slice(&client.to_le_bytes());
+    dev_req[12..16].copy_from_slice(&CLASS_DEVICE.to_le_bytes());
+    dev_req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    let rc = rmapi_escape_call(
+        &mut node,
+        &Call {
+            caller: who,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        },
+        &mut dev_req,
+        &mut dev_params,
+    );
+    if rc != 0 || rmapi_word(&dev_req, 40) != NvStatus::OK.0 {
+        return Err(format!(
+            "RM_ALLOC CLASS_DEVICE failed: rc={rc} status=0x{:x}",
+            rmapi_word(&dev_req, 40)
+        ));
+    }
+    let device = rmapi_word(&dev_req, 8);
+
+    let mut sub_params = vec![0u8; 4];
+    let mut sub_req = [0u8; 0x30];
+    sub_req[0..4].copy_from_slice(&client.to_le_bytes());
+    sub_req[4..8].copy_from_slice(&device.to_le_bytes());
+    sub_req[12..16].copy_from_slice(&CLASS_SUBDEVICE.to_le_bytes());
+    sub_req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    let rc = rmapi_escape_call(
+        &mut node,
+        &Call {
+            caller: who,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        },
+        &mut sub_req,
+        &mut sub_params,
+    );
+    if rc != 0 || rmapi_word(&sub_req, 40) != NvStatus::OK.0 {
+        return Err(format!(
+            "RM_ALLOC CLASS_SUBDEVICE failed: rc={rc} status=0x{:x}",
+            rmapi_word(&sub_req, 40)
+        ));
+    }
+    let subdevice = rmapi_word(&sub_req, 8);
+
+    let mut bin_params = vec![0u8; 4];
+    let mut bin_req = [0u8; 0x30];
+    bin_req[0..4].copy_from_slice(&client.to_le_bytes());
+    bin_req[4..8].copy_from_slice(&subdevice.to_le_bytes());
+    bin_req[12..16].copy_from_slice(&CLASS_BINARY_API.to_le_bytes());
+    bin_req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    let rc = rmapi_escape_call(
+        &mut node,
+        &Call {
+            caller: who,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        },
+        &mut bin_req,
+        &mut bin_params,
+    );
+    if rc != 0 || rmapi_word(&bin_req, 40) != NvStatus::OK.0 {
+        return Err(format!(
+            "RM_ALLOC CLASS_BINARY_API failed: rc={rc} status=0x{:x}",
+            rmapi_word(&bin_req, 40)
+        ));
+    }
+
+    // 3. Client-level RM_CONTROL queries via ControlNode
+    let mut p_probed = vec![0u8; 384];
+    let st = rmapi_rm_control(
+        &mut node,
+        &who,
+        client,
+        client,
+        rm_client::CMD_PROBED_IDS,
+        &mut p_probed,
+    )?;
+    if st != NvStatus::OK || rmapi_word(&p_probed, 0) != GV11B_CHIP_ID {
+        return Err(format!(
+            "CMD_PROBED_IDS failed: {st:?} id0=0x{:x}",
+            rmapi_word(&p_probed, 0)
+        ));
+    }
+
+    let mut p_attached = vec![0u8; 128];
+    let st = rmapi_rm_control(
+        &mut node,
+        &who,
+        client,
+        client,
+        rm_client::CMD_ATTACHED_IDS,
+        &mut p_attached,
+    )?;
+    if st != NvStatus::OK || rmapi_word(&p_attached, 0) != GV11B_CHIP_ID {
+        return Err(format!(
+            "CMD_ATTACHED_IDS failed: {st:?} id0=0x{:x}",
+            rmapi_word(&p_attached, 0)
+        ));
+    }
+
+    let mut p_id_info = vec![0u8; 32];
+    p_id_info[0..4].copy_from_slice(&GV11B_CHIP_ID.to_le_bytes());
+    let st = rmapi_rm_control(
+        &mut node,
+        &who,
+        client,
+        client,
+        rm_client::CMD_ID_INFO_V2,
+        &mut p_id_info,
+    )?;
+    if st != NvStatus::OK {
+        return Err(format!("CMD_ID_INFO_V2 failed: {st:?}"));
+    }
+
+    // 4. Direct GV11B GpuFacts chip/floorsweeping queries via nv_rs_core::rmapi::gpu
+    let gv11b_facts = node
+        .gpus
+        .facts_mut(GV11B_CHIP_ID)
+        .ok_or_else(|| "facts_mut(GV11B) returned None".to_string())?;
+    let mut p_arch = [0u8; 16];
+    let st = rm_gpu::arch_info(gv11b_facts, &mut p_arch);
+    let arch_out = rmapi_word(&p_arch, 0);
+    let impl_out = rmapi_word(&p_arch, 4);
+    let rev_out = rmapi_word(&p_arch, 8);
+    if st != NvStatus::OK
+        || arch_out != chars.arch
+        || impl_out != chars.impl_
+        || rev_out != (chars.rev & 0xff)
+    {
+        return Err(format!(
+            "rm_gpu::arch_info mismatch: {st:?} arch=0x{arch_out:x} impl=0x{impl_out:x} rev=0x{rev_out:x}"
+        ));
+    }
+
+    let gr_fs = gv11b_facts.gr_fs.expect("gr_fs populated");
+    let mut p_grmgr = [0u8; 32];
+    p_grmgr[0..2].copy_from_slice(&1u16.to_le_bytes()); // numQueries = 1
+    p_grmgr[8..10].copy_from_slice(&1u16.to_le_bytes()); // queryType = 1 (GPC_MASK)
+    let st = rm_gpu::grmgr_fs_info(&gr_fs, &mut p_grmgr);
+    let gpc_mask_out = rmapi_word(&p_grmgr, 16);
+    if st != NvStatus::OK || gpc_mask_out != chars.gpc_mask {
+        return Err(format!(
+            "rm_gpu::grmgr_fs_info mismatch: {st:?} gpc_mask=0x{gpc_mask_out:x}"
+        ));
+    }
+
+    // Verify ControlNode subdevice/device guard on non-GV100 (0x15b) returns NOT_SUPPORTED cleanly.
+    let mut p_num_sub = vec![0u8; 4];
+    let st_sub = rmapi_rm_control(&mut node, &who, client, device, CMD_NUM_SUBDEVICES, &mut p_num_sub)?;
+    if st_sub != NvStatus::NOT_SUPPORTED {
+        return Err(format!(
+            "expected NOT_SUPPORTED for device control on 0x15b, got {st_sub:?}"
+        ));
+    }
+
+    let _ = node.close(who.owner);
+    let _ = node.gpu_release(0);
+
+    println!(
+        "PASS  Gate 7: nv_rs_core::rmapi self-test NvStatus::OK (ESC_CARD_INFO gpu_id=0x{:x}, \
+         RM_ALLOC 0x41/0x80/0x2080/0x2081, PROBED/ATTACHED_IDS=0x{:x}, \
+         ARCH_INFO=0x{arch_out:x}/0x{impl_out:x}/0x{rev_out:x}, GPC_MASK=0x{gpc_mask_out:x}, sm_72)",
+        card.gpu_id,
+        rmapi_word(&p_probed, 0),
+    );
+    Ok(())
+}
+
+struct CliConfig {
+    g1: bool,
+    g2: bool,
+    g3: bool,
+    g4: bool,
+    g5: bool,
+    g6: bool,
+    g7: bool,
+    mode: SubmitMode,
+    cubins: Vec<CubinLaunch>,
+}
+
+fn parse_dim3(s: &str) -> Result<[u32; 3], String> {
+    let parts: Vec<&str> = s.split('x').collect();
+    if parts.len() != 3 {
+        return Err(format!("expected XxYxZ dimension, got '{s}'"));
+    }
+    let x = parts[0].parse::<u32>().map_err(|_| format!("bad dim '{s}'"))?;
+    let y = parts[1].parse::<u32>().map_err(|_| format!("bad dim '{s}'"))?;
+    let z = parts[2].parse::<u32>().map_err(|_| format!("bad dim '{s}'"))?;
+    Ok([x, y, z])
+}
+
+fn parse_args() -> Result<CliConfig, String> {
+    let mut cfg = CliConfig {
+        g1: false,
+        g2: false,
+        g3: false,
+        g4: false,
+        g5: false,
+        g6: false,
+        g7: false,
+        mode: SubmitMode::Auto,
+        cubins: Vec::new(),
+    };
+
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--gate1" => cfg.g1 = true,
+            "--gate2" => cfg.g2 = true,
+            "--gate3" => cfg.g3 = true,
+            "--gate4" => cfg.g4 = true,
+            "--gate5" => cfg.g5 = true,
+            "--gate6" => cfg.g6 = true,
+            "--gate7" => cfg.g7 = true,
+            "--usermode" => cfg.mode = SubmitMode::Usermode,
+            "--submit-ioctl" => cfg.mode = SubmitMode::Ioctl,
+            "--cubin" => {
+                i += 1;
+                let path = args
+                    .get(i)
+                    .ok_or_else(|| "--cubin requires a file path".to_string())?
+                    .clone();
+                cfg.cubins.push(CubinLaunch {
+                    path,
+                    kernel: None,
+                    grid: None,
+                    block: None,
+                });
+                cfg.g5 = true;
+            }
+            "--kernel" => {
+                i += 1;
+                let name = args
+                    .get(i)
+                    .ok_or_else(|| "--kernel requires a kernel name".to_string())?
+                    .clone();
+                let last = cfg
+                    .cubins
+                    .last_mut()
+                    .ok_or_else(|| "--kernel must follow --cubin".to_string())?;
+                last.kernel = Some(name);
+            }
+            "--grid" => {
+                i += 1;
+                let s = args
+                    .get(i)
+                    .ok_or_else(|| "--grid requires XxYxZ".to_string())?;
+                let d = parse_dim3(s)?;
+                let last = cfg
+                    .cubins
+                    .last_mut()
+                    .ok_or_else(|| "--grid must follow --cubin".to_string())?;
+                last.grid = Some(d);
+            }
+            "--block" => {
+                i += 1;
+                let s = args
+                    .get(i)
+                    .ok_or_else(|| "--block requires XxYxZ".to_string())?;
+                let d = parse_dim3(s)?;
+                let b = [
+                    u16::try_from(d[0]).map_err(|_| "block_x > u16")?,
+                    u16::try_from(d[1]).map_err(|_| "block_y > u16")?,
+                    u16::try_from(d[2]).map_err(|_| "block_z > u16")?,
+                ];
+                let last = cfg
+                    .cubins
+                    .last_mut()
+                    .ok_or_else(|| "--block must follow --cubin".to_string())?;
+                last.block = Some(b);
+            }
+            "--help" | "-h" => {
+                println!(
+                    "Usage: nvdriver-gv11b-runner [--gate1..--gate7] [--usermode|--submit-ioctl] [--cubin <file> [--kernel <name>] [--grid XxYxZ] [--block XxYxZ]]"
+                );
+                std::process::exit(0);
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+        i += 1;
+    }
+
+    if !cfg.g1 && !cfg.g2 && !cfg.g3 && !cfg.g4 && !cfg.g5 && !cfg.g6 && !cfg.g7 {
+        cfg.g1 = true;
+        cfg.g2 = true;
+        cfg.g3 = true;
+        cfg.g4 = true;
+        cfg.g6 = true;
+        cfg.g7 = true;
+    }
+    Ok(cfg)
+}
+
+fn main() -> ExitCode {
+    let cfg = match parse_args() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("FAIL: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let need_chars = cfg.g1 || cfg.g3 || cfg.g4 || cfg.g5 || cfg.g6 || cfg.g7;
+    let chars = if need_chars {
+        let ctrl_fd = match open_dev(NVGPU_DEV_CTRL_PATH, O_RDWR | O_CLOEXEC) {
+            Ok(fd) => fd,
+            Err(e) => {
+                eprintln!("FAIL Gate 1: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        let res = run_gate1(ctrl_fd);
+        unsafe { close(ctrl_fd) };
+        match res {
+            Ok(c) => Some(c),
+            Err(e) => {
+                eprintln!("FAIL Gate 1: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        None
+    };
+
+    if cfg.g2 {
+        if let Err(e) = run_gate2() {
+            eprintln!("FAIL Gate 2: {e}");
+            return ExitCode::from(1);
+        }
+    }
+
+    if cfg.g3 {
+        let c = chars.as_ref().expect("characteristics loaded for gate 3");
+        if let Err(e) = run_gate3(c, cfg.mode) {
+            eprintln!("FAIL Gate 3: {e}");
+            return ExitCode::from(1);
+        }
+    }
+
+    if cfg.g4 {
+        let c = chars.as_ref().expect("characteristics loaded for gate 4");
+        if let Err(e) = run_gate4(c, cfg.mode) {
+            eprintln!("FAIL Gate 4: {e}");
+            return ExitCode::from(1);
+        }
+    }
+
+    if cfg.g5 {
+        if cfg.cubins.is_empty() {
+            eprintln!("FAIL Gate 5: --gate5 requires --cubin <file>");
+            return ExitCode::from(2);
+        }
+        let c = chars.as_ref().expect("characteristics loaded for gate 5");
+        for launch in &cfg.cubins {
+            if let Err(e) = run_gate5_cubin(c, cfg.mode, launch) {
+                eprintln!("FAIL Gate 5: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    if cfg.g6 {
+        let c = chars.as_ref().expect("characteristics loaded for gate 6");
+        if let Err(e) = run_gate6(c) {
+            eprintln!("FAIL Gate 6: {e}");
+            return ExitCode::from(1);
+        }
+    }
+
+    if cfg.g7 {
+        let c = chars.as_ref().expect("characteristics loaded for gate 7");
+        if let Err(e) = run_gate7(c) {
+            eprintln!("FAIL Gate 7: {e}");
+            return ExitCode::from(1);
+        }
+    }
+
+    println!("RESULT PASS: all requested GV11B bridge gates succeeded");
+    ExitCode::SUCCESS
+}

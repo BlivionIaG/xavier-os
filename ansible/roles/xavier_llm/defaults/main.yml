@@ -1,0 +1,6 @@
+---
+# Defaults for xavier_llm.
+llm_install_ollama: false
+llm_image_llama_cpp: "dustynv/llama_cpp:r35.4.1"  # overridden by inventory/group_vars/all.yml (jetpack_tag)
+llm_image_ollama: "dustynv/ollama:r35.4.1"
+llm_models_dir: "/mnt/llm-models"

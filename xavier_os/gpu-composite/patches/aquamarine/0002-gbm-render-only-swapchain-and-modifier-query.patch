@@ -1,0 +1,63 @@
+diff -r a/src/allocator/GBM.cpp b/src/allocator/GBM.cpp
+--- a/src/allocator/GBM.cpp	2026-11-13 14:15:07.860185477 +0100
++++ b/src/allocator/GBM.cpp	2026-11-13 14:46:59.273161632 +0100
+@@ -5,6 +5,7 @@
+ #include <aquamarine/allocator/Swapchain.hpp>
+ #include "FormatUtils.hpp"
+ #include "Shared.hpp"
++#include "ScanoutCopy.hpp"
+ #include <xf86drm.h>
+ #include <gbm.h>
+ #include <unistd.h>
+@@ -74,6 +75,11 @@
+     const bool MULTIGPU         = params.multigpu && params.scanout;
+     const bool EXPLICIT_SCANOUT = params.scanout && swapchain->currentOptions().scanoutOutput && !params.multigpu;
+ 
++    // xavier-gpu scanout-copy: this swapchain (output or cursor) is render-only, the DRM backend copies it
++    // into a dumb buffer for the plane. It must be allocatable by the GL vendor and never touches a plane.
++    const bool COPY = params.scanout && !MULTIGPU && swapchain->backendImpl && swapchain->backendImpl->type() == AQ_BACKEND_DRM &&
++        ((CDRMBackend*)swapchain->backendImpl.get())->scanoutCopy();
++
+     TRACE(allocator->backend->log(AQ_LOG_TRACE,
+                                   std::format("GBM: Allocating a buffer: size {}, format {}, cursor: {}, multigpu: {}, scanout: {}", attrs.size, fourccToName(attrs.format), CURSOR,
+                                               MULTIGPU, params.scanout)));
+@@ -101,10 +107,16 @@
+         return;
+     }
+ 
+-    bool foundFormat = false;
++    bool foundFormat = COPY;
++    if (COPY) {
++        explicitModifiers = renderOnlyModifiers(RENDERABLE, attrs.format);
++        allocator->backend->log(AQ_LOG_DEBUG, std::format("GBM: scanout-copy buffer, {} render-only modifiers for {}", explicitModifiers.size(), fourccToName(attrs.format)));
++    }
+     // check if we can use modifiers. If the requested support has any explicit modifier
+     // supported by the primary backend, we can.
+     for (auto const& f : FORMATS) {
++        if (COPY)
++            break;
+         if (f.drmFormat != attrs.format)
+             continue;
+ 
+@@ -163,7 +175,7 @@
+     }
+ 
+     uint32_t flags = GBM_BO_USE_RENDERING;
+-    if (params.scanout && !MULTIGPU)
++    if (params.scanout && !MULTIGPU && !COPY)
+         flags |= GBM_BO_USE_SCANOUT;
+ 
+     uint64_t modifier = DRM_FORMAT_MOD_INVALID;
+@@ -222,6 +234,12 @@
+         return;
+     }
+ 
++    if (modifier == DRM_FORMAT_MOD_INVALID && (COPY || envEnabled("AQ_GBM_QUERY_MODIFIER"))) {
++        // a modifier-less allocation still has a layout, KMS and EGL must be told which one
++        modifier = gbm_bo_get_modifier(bo);
++        allocator->backend->log(AQ_LOG_DEBUG, std::format("GBM: queried the modifier of a modifier-less allocation: 0x{:x} : {}", modifier, drmModifierToName(modifier)));
++    }
++
+     attrs.planes   = gbm_bo_get_plane_count(bo);
+     attrs.modifier = modifier;
+ 

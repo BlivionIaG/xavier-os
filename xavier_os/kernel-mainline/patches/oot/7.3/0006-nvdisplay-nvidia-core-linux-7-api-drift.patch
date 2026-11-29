@@ -1,0 +1,73 @@
+Subject: [PATCH] nvdisplay: nvidia.ko core adapts to Linux 7.x (in_irq, strncpy, dma_map_ops.map_resource, pm_runtime_put)
+
+Scope: the NVRM-only nvidia.ko used on T194 (nvidia-modeset / nvidia-drm are NOT part of the compute set and still need the DRM
+atomic rename work: struct drm_atomic_state -> drm_atomic_commit etc.).
+* in_irq() was removed: in_hardirq().
+* strncpy() was removed: strscpy_pad() (same zero padding, always terminates).
+* struct dma_map_ops has no map_resource member any more: report "no peer MMIO mapping" (SoC, no PCI peers).
+* pm_runtime_put() returns void: the powergate path reports success.
+
+--- a/nvdisplay/kernel-open/common/inc/nv-time.h
++++ b/nvdisplay/kernel-open/common/inc/nv-time.h
+@@ -142,7 +142,7 @@
+     ktime_get_raw_ts64(&tm1);
+ #endif
+ 
+-    if (in_irq() && (us > NV_MAX_ISR_DELAY_US))
++    if (in_hardirq() && (us > NV_MAX_ISR_DELAY_US))
+         return NV_ERR_GENERIC;
+ 
+     mdelay_safe_msec = us / 1000;
+@@ -187,7 +187,7 @@
+     tm_start = tm_aux;
+ #endif
+ 
+-    if (in_irq() && (ms > NV_MAX_ISR_DELAY_MS))
++    if (in_hardirq() && (ms > NV_MAX_ISR_DELAY_MS))
+     {
+         return NV_ERR_GENERIC;
+     }
+--- a/nvdisplay/kernel-open/nvidia/os-interface.c
++++ b/nvdisplay/kernel-open/nvidia/os-interface.c
+@@ -329,7 +329,7 @@
+ 
+ NvBool NV_API_CALL os_is_isr(void)
+ {
+-    return (in_irq());
++    return (in_hardirq());
+ }
+ 
+ // return TRUE if the caller is the super-user
+@@ -750,8 +750,7 @@
+ void NV_API_CALL os_get_current_process_name(char *buf, NvU32 len)
+ {
+     task_lock(current);
+-    strncpy(buf, current->comm, len - 1);
+-    buf[len - 1] = '\0';
++    strscpy_pad(buf, current->comm, len);
+     task_unlock(current);
+ }
+ 
+--- a/nvdisplay/kernel-open/nvidia/nv-dma.c
++++ b/nvdisplay/kernel-open/nvidia/nv-dma.c
+@@ -796,7 +796,7 @@
+ #endif
+     }
+ 
+-    return (ops->map_resource != NULL);
++    return NV_FALSE; /* Linux 7.x: struct dma_map_ops has no map_resource */
+ #else
+     return NV_FALSE;
+ #endif
+--- a/nvdisplay/kernel-open/nvidia/nv-platform-pm.c
++++ b/nvdisplay/kernel-open/nvidia/nv-platform-pm.c
+@@ -106,7 +106,8 @@
+     nv_linux_state_t *nvl = NV_GET_NVL_FROM_NV_STATE(nv);
+     NvS32 ret             = -EBUSY;
+ 
+-    ret = pm_runtime_put(nvl->dev);
++    pm_runtime_put(nvl->dev); /* returns void since Linux 7.x */
++    ret = 0;
+ 
+     if (ret == 0)
+     {

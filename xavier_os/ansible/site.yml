@@ -1,0 +1,21 @@
+---
+# site.yml - the whole declarative layer of the Xavier's Arch system, in install order (ADR 0012, ../REPRODUCE.md).
+# Check first:  ansible-playbook site.yml --check --diff     Apply:  ansible-playbook site.yml
+# Scope with tags (base, network, boot, cuda, omarchy, validate) or -e xavier_hosts=xavier_container for the container test.
+- name: Xavier OS - base, network, boot, CUDA, Omarchy, validation
+  hosts: "{{ xavier_hosts | default('xavier_os') }}"
+  become: true
+  gather_facts: true
+  roles:
+    - role: xavier_base
+      tags: [base]
+    - role: xavier_network
+      tags: [network]
+    - role: xavier_boot
+      tags: [boot]
+    - role: xavier_cuda
+      tags: [cuda]
+    - role: xavier_omarchy
+      tags: [omarchy]
+    - role: xavier_validate
+      tags: [validate]

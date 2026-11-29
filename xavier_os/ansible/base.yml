@@ -1,0 +1,9 @@
+---
+# base.yml - apply role xavier_base alone (ADR 0012). Check first:  ansible-playbook base.yml --check --diff
+- name: Xavier OS - xavier_base
+  hosts: "{{ xavier_hosts | default('xavier_os') }}"
+  become: true
+  gather_facts: true
+  roles:
+    - role: xavier_base
+      tags: [base]

@@ -1,0 +1,54 @@
+# opencode scratch (session data, todos, plans)
+.omo/
+
+# codegraph index (regenerated)
+.codegraph/
+
+# secrets (NEVER commit)
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+*.p12
+*secret*
+*credential*
+*api_key*
+
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.coverage
+htmlcov/
+coverage.xml
+
+# node (if ratchet-side tooling ever lands)
+node_modules/
+
+# editor / OS
+.vscode/
+.idea/
+.DS_Store
+*.swp
+*.swo
+
+# state snapshots in raw form (kept under docs/research/state-snapshots/
+# are DATA, not ignore — gitignore them only if they grow too large)
+
+# ansible stack — venv (any), installed Galaxy artifacts, fact cache
+ansible/.venv*/
+ansible/collections/
+ansible/roles_galaxy/
+ansible/.facts_cache/
+ansible/collections_cache/
+ansible/retry/
+*.retry
+
+# private, identity-bearing copies of docs (never commit; see docs/ship/OPEN-QUESTIONS.md)
+local/

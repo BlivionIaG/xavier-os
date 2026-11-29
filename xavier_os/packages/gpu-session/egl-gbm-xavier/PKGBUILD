@@ -1,0 +1,46 @@
+# Maintainer: Xavier OS <xavier-os@invalid>
+#
+# egl-gbm 1.1.4 (NVIDIA, MIT, EGL_KHR_platform_gbm for NVIDIA's EGL) + patch 0001: accept the GBM backend name "tegra" (NVIDIA's R36
+# GBM backend reports "tegra", the stock library only accepts "nvidia"), so EGL_PLATFORM_GBM_KHR works on the GV11B. Needed by
+# Hyprland's Xwayland glamor in the GPU session (report 33 §14 C1).
+#
+# PRIVATE, NOT A REPLACEMENT (see egl-wayland-xavier): the JSON goes to /usr/share/xavier-gpu/egl_platform.d/wayland+gbm only, never
+# glvnd's system directory. Upstream's meson reports "1.1.3" in the library name (libnvidia-egl-gbm.so.1.1.3) for the 1.1.4 tag.
+pkgname=egl-gbm-xavier
+pkgver=1.1.4
+pkgrel=1
+pkgdesc='egl-gbm accepting the tegra GBM backend; private JSON, opt-in GPU session only'
+arch=('aarch64')
+url='https://github.com/NVIDIA/egl-gbm'
+license=('MIT')
+depends=('glibc' 'libdrm' 'libglvnd' 'egl-wayland-xavier')
+makedepends=('meson' 'ninja' 'eglexternalplatform' 'pkgconf')
+provides=("egl-gbm=$pkgver" 'libnvidia-egl-gbm.so')
+conflicts=('egl-gbm')
+options=('!debug' '!lto')
+source=("egl-gbm-$pkgver.tar.gz::https://github.com/NVIDIA/egl-gbm/archive/refs/tags/$pkgver.tar.gz"
+        '0001-egl-gbm-accept-the-tegra-gbm-backend.patch')
+sha256sums=('9738d7961550a67f2fcca5923374d1869ac214e00e96da6393b7206e3ef293e0'
+            'bf6700c41ac94e9ccd3812e6b1e4844f72ecc00c017d7638489b1c9b78a4f812')
+
+prepare() {
+  cd "$srcdir/egl-gbm-$pkgver"
+  patch -Np1 -i "$srcdir/0001-egl-gbm-accept-the-tegra-gbm-backend.patch"
+}
+
+build() {
+  CFLAGS="${CFLAGS} -ffile-prefix-map=$srcdir=." \
+  arch-meson "egl-gbm-$pkgver" build
+  meson compile -C build
+}
+
+package() {
+  DESTDIR="$pkgdir" meson install -C build
+  rm -rf "$pkgdir/usr/share/egl"
+  install -d "$pkgdir/usr/share/xavier-gpu/egl_platform.d/wayland+gbm"
+  printf '%s\n' '{' '    "file_format_version" : "1.0.0",' '    "ICD" : {' \
+    '        "library_path" : "/usr/lib/libnvidia-egl-gbm.so.1"' '    }' '}' \
+    >"$pkgdir/usr/share/xavier-gpu/egl_platform.d/wayland+gbm/15_nvidia_gbm.json"
+  install -Dm644 "egl-gbm-$pkgver/COPYING" "$pkgdir/usr/share/licenses/$pkgname/COPYING" 2>/dev/null ||
+    install -Dm644 "egl-gbm-$pkgver/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

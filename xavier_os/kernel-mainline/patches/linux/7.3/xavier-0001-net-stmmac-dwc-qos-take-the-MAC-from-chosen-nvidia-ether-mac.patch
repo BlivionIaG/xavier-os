@@ -1,0 +1,68 @@
+SPDX-FileCopyrightText: 2026 xavier-os contributors
+SPDX-License-Identifier: GPL-2.0-only
+
+Subject: [PATCH] net: stmmac: dwc-qos: take the MAC from /chosen/nvidia,ether-mac
+
+Rebased for Linux 7.3.6 from patches/linux/6.18/xavier-0001. Fill res->mac from
+/chosen/nvidia,ether-mac in tegra_eqos_probe() when no DT local-mac-address or
+NVMEM MAC is present, avoiding a random MAC on every boot.
+
+--- a/drivers/net/ethernet/stmicro/stmmac/dwmac-dwc-qos-eth.c
++++ b/drivers/net/ethernet/stmicro/stmmac/dwmac-dwc-qos-eth.c
+@@ -8,6 +8,7 @@
+ #include <linux/clk.h>
+ #include <linux/clk-provider.h>
+ #include <linux/device.h>
++#include <linux/etherdevice.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/ethtool.h>
+ #include <linux/interconnect.h>
+@@ -233,6 +234,38 @@
+ 	}
+ }
+ 
++/*
++ * NVIDIA's UEFI does not put a local-mac-address into the ethernet node: it
++ * hands the board's MAC over as the string "xx:xx:xx:xx:xx:xx" in the
++ * /chosen/nvidia,ether-mac property (what the L4T eqos/nvethernet drivers
++ * read). Without it stmmac falls back to a random MAC and the DHCP lease
++ * of the board changes on every boot. A MAC from the ethernet node (or an
++ * NVMEM cell) is already in @mac and wins.
++ */
++static void tegra_eqos_chosen_mac(struct device *dev, u8 *mac)
++{
++	struct device_node *chosen;
++	const char *str;
++	u8 addr[ETH_ALEN];
++
++	if (!is_zero_ether_addr(mac))
++		return;
++
++	chosen = of_find_node_by_path("/chosen");
++	if (!chosen)
++		return;
++
++	if (!of_property_read_string(chosen, "nvidia,ether-mac", &str) &&
++	    sscanf(str, "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx", &addr[0], &addr[1],
++		   &addr[2], &addr[3], &addr[4], &addr[5]) == ETH_ALEN &&
++	    is_valid_ether_addr(addr)) {
++		ether_addr_copy(mac, addr);
++		dev_info(dev, "MAC address %pM from /chosen/nvidia,ether-mac\n", mac);
++	}
++
++	of_node_put(chosen);
++}
++
+ static int tegra_eqos_probe(struct platform_device *pdev,
+ 			    struct plat_stmmacenet_data *plat_dat,
+ 			    struct stmmac_resources *res)
+@@ -248,6 +281,9 @@
+ 	eqos->dev = &pdev->dev;
+ 	eqos->regs = res->addr;
+ 
++	/* before stmmac_dvr_probe(): res->mac wins over the "device MAC address" fallbacks */
++	tegra_eqos_chosen_mac(dev, res->mac);
++
+ 	if (!is_of_node(dev->fwnode))
+ 		goto bypass_clk_reset_gpio;
+ 

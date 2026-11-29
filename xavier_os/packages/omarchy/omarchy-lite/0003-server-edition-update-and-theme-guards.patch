@@ -1,0 +1,132 @@
+From 7c98d13d2d1785c76b4722ab96de7e8016457ea3 Mon Sep 17 00:00:00 2001
+From: OmarchyLayer <omarchylayer@xavier.local>
+Date: Wed, 11 Nov 2026 03:16:01 +0100
+Subject: [PATCH 3/4] Skip the shell and compositor steps of update and theme
+ set on a server
+
+On the server edition there is no Quickshell shell or Hyprland session:
+
+- omarchy-update no longer restarts the shell or asks it to clear the update
+  badge; omarchy-update-restart skips the Hyprland-restart prompt and the
+  shell restart
+- omarchy-theme-set stages and renders the theme like a headless run and then
+  retints only what a terminal shows (tmux, btop, helix, opencode, hunk) and
+  runs the theme-set hook, instead of calling the shell, hyprctl and the
+  terminals' restart commands
+- omarchy-snapshot restore explains itself on a machine without
+  limine-snapper-restore instead of failing on the missing binary
+---
+ bin/omarchy-snapshot       |  8 ++++++++
+ bin/omarchy-theme-set      | 12 ++++++++++++
+ bin/omarchy-update         |  5 +++--
+ bin/omarchy-update-restart | 19 ++++++++++++-------
+ 4 files changed, 35 insertions(+), 9 deletions(-)
+
+diff --git a/bin/omarchy-snapshot b/bin/omarchy-snapshot
+index 34ac5cd..88b88b3 100755
+--- a/bin/omarchy-snapshot
++++ b/bin/omarchy-snapshot
+@@ -44,6 +44,14 @@ create)
+   echo "Snapshots can be selected during boot."
+   ;;
+ restore)
++  # Restoring is Limine's job. A machine with another boot chain (a Jetson
++  # boots through L4TLauncher and extlinux) has no restore command, and must
++  # say so rather than fail on a missing binary after asking for sudo.
++  if omarchy-cmd-missing limine-snapper-restore; then
++    echo "Snapshot restore needs Limine (limine-snapper-restore), which this machine does not use." >&2
++    echo "Roll back from the boot menu or with 'snapper rollback' instead." >&2
++    exit 1
++  fi
+   sudo limine-snapper-restore
+   ;;
+ esac
+diff --git a/bin/omarchy-theme-set b/bin/omarchy-theme-set
+index 4ca7c80..2c108ee 100755
+--- a/bin/omarchy-theme-set
++++ b/bin/omarchy-theme-set
+@@ -397,6 +397,14 @@ if [[ ${OMARCHY_THEME_HEADLESS:-} == "1" || ${OMARCHY_THEME_OFFLINE:-} == "1" ]]
+   THEME_HEADLESS=1
+ fi
+ 
++# The server edition has no compositor or shell to retint: stage and render the
++# theme like a headless run, then retint only the terminal side below.
++THEME_SERVER=0
++if omarchy-edition-server; then
++  THEME_HEADLESS=1
++  THEME_SERVER=1
++fi
++
+ if [[ -z $THEME_NAME || $THEME_NAME == .* || $THEME_NAME == */* ]]; then
+   echo "Invalid theme name: $1"
+   exit 1
+@@ -631,4 +639,8 @@ if [[ $THEME_HEADLESS != "1" ]]; then
+ 
+   # Mirror the theme to herdr machines. SSH can take a while, so this never holds up the theme change.
+   setsid omarchy-theme-set-herdr-machines >>"$HOME/.local/state/omarchy/theme-set-herdr-machines.log" 2>&1 </dev/null &
++elif [[ $THEME_SERVER == "1" ]]; then
++  # What a terminal session shows: tmux, btop and the editors running in it.
++  run_parallel omarchy-theme-set-tmux omarchy-restart-btop omarchy-restart-helix omarchy-restart-opencode omarchy-theme-set-hunk
++  omarchy-hook theme-set "$THEME_NAME" >/dev/null
+ fi
+diff --git a/bin/omarchy-update b/bin/omarchy-update
+index 8fdef4d..2d9cb5a 100755
+--- a/bin/omarchy-update
++++ b/bin/omarchy-update
+@@ -101,7 +101,8 @@ if [[ ${1:-} == "-y" ]] || omarchy-update-confirm; then
+   omarchy-update-system-pkgs
+ 
+   # Migrations call the shell over IPC, so give them one running current code.
+-  if omarchy-migrate --pending >/dev/null; then
++  # The server edition has no shell.
++  if omarchy-migrate --pending >/dev/null && ! omarchy-edition-server; then
+     omarchy-restart-shell || true
+   fi
+   omarchy-migrate
+@@ -112,7 +113,7 @@ if [[ ${1:-} == "-y" ]] || omarchy-update-confirm; then
+   # The dev checkout was fast-forwarded and the full upgrade went through, so
+   # there is no Omarchy update left to show. Rechecking would download every
+   # sync database again and refetch the checkout only to hear the same.
+-  omarchy-shell -q omarchy.system-update clear
++  omarchy-edition-server || omarchy-shell -q omarchy.system-update clear
+ 
+   # Service restart helpers can need sudo. The reboot-only phase below
+   # performs no privileged work.
+diff --git a/bin/omarchy-update-restart b/bin/omarchy-update-restart
+index 47993ea..e6afceb 100755
+--- a/bin/omarchy-update-restart
++++ b/bin/omarchy-update-restart
+@@ -43,9 +43,11 @@ if [[ $mode != "--services-only" ]]; then
+     confirm_reboot "$(omarchy-i18n update.rebootRequired)"
+   fi
+ 
+-  running_hyprland=$(readlink /proc/$(pgrep -x Hyprland)/exe 2>/dev/null)
+-  if [[ $running_hyprland == *"(deleted)"* ]]; then
+-    confirm_reboot "$(omarchy-i18n update.hyprlandReboot)"
++  if ! omarchy-edition-server; then
++    running_hyprland=$(readlink /proc/$(pgrep -x Hyprland)/exe 2>/dev/null)
++    if [[ $running_hyprland == *"(deleted)"* ]]; then
++      confirm_reboot "$(omarchy-i18n update.hyprlandReboot)"
++    fi
+   fi
+ fi
+ 
+@@ -62,8 +64,11 @@ if [[ $mode != "--reboot-only" ]]; then
+ 
+   # Updates routinely replace the shell's QML, and a stale process can lazy-load
+   # new files into old code. A restart failure (locked session, ssh, TTY) only
+-  # prints its reason: the next update or login gets a fresh shell anyway.
+-  echo -e "\e[32m\nRestarting shell\e[0m"
+-  echo "All plugins have been reloaded"
+-  omarchy-restart-shell || true
++  # prints its reason: the next update or login gets a fresh shell anyway. The
++  # server edition has no shell.
++  if ! omarchy-edition-server; then
++    echo -e "\e[32m\nRestarting shell\e[0m"
++    echo "All plugins have been reloaded"
++    omarchy-restart-shell || true
++  fi
+ fi
+-- 
+2.55.0
+

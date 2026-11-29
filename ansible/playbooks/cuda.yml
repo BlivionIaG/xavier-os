@@ -1,0 +1,9 @@
+---
+# cuda.yml — install CUDA 12.2 (+compat) beside the stock stack; opt-in only.
+- name: Jetson AGX Xavier — CUDA 12.2 via compat
+  hosts: xavier
+  become: true
+  gather_facts: true
+  roles:
+    - role: xavier_cuda
+      tags: [cuda]

@@ -1,0 +1,12 @@
+[Unit]
+Description=Cap the GPU clock range (nvgpu devfreq) to the MODE_15W_DESKTOP limits
+# Only meaningful on the mainline kernels with the out-of-tree nvgpu (uname -r '*-gpu', R36_KERNEL_GLOB; the script re-checks it).
+ConditionKernelVersion=*-gpu
+# Started by udev when the devfreq node 17000000.gpu appears (62-xavier-gpu-cap.rules); also ordered after the module loader of the
+# E3/E4 overlays so a boot that loads nvgpu early applies the cap before anything opens the GPU.
+After=xavier-gpu-load.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/xavier-gpu-cap apply
+TimeoutSec=30

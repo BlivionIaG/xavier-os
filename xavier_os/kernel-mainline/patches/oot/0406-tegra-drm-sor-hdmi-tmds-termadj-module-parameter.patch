@@ -1,0 +1,35 @@
+From: Xavier OS <noreply@invalid>
+Subject: [PATCH] tegra-drm: sor: module parameter hdmi_tmds_termadj to A/B the TMDS termination adjust at runtime
+
+Report 28 section 4: 4K60 (594 MHz) on the board's HDMI link shows sink-side SCDC character errors on channel 1 (~67/s); the
+mainline/OOT `tegra194_sor_hdmi_defaults[]` writes SOR_PLL1 TMDS_TERMADJ = 12 for the 600 MHz range (15 for 150/300 MHz) while the stock
+R35 `prod_c_hdmi_*` tables leave the field at its default. To A/B that without a rebuild, tegra_sor_hdmi_enable() takes the value from this
+parameter when it is >= 0:
+
+  /sys/module/tegra_drm/parameters/hdmi_tmds_termadj   -1 = the settings table (default, no behaviour change), 0..15 = TERMADJ
+
+Read at every HDMI modeset (the register is programmed in tegra_sor_hdmi_enable()), so: write the value, then re-apply the mode.
+Default -1 changes nothing. Applies to nvidia-oot (series subdir `nvidia-oot`, -p1) after 0401/0403 (offset only).
+---
+--- a/drivers/gpu/drm/tegra/sor.c
++++ b/drivers/gpu/drm/tegra/sor.c
+@@ -48,6 +48,10 @@
+ #include "sor.h"
+ #include <trace/events/trace.h>
+ 
++static int hdmi_tmds_termadj = -1;
++module_param(hdmi_tmds_termadj, int, 0644);
++MODULE_PARM_DESC(hdmi_tmds_termadj, "SOR_PLL1 TMDS_TERMADJ for HDMI (0..15); -1 = the per-frequency settings table (default)");
++
+ #define SOR_REKEY 0x38
+ 
+ struct tegra_sor_hdmi_settings {
+@@ -2550,7 +2554,7 @@
+ 	value &= ~SOR_PLL1_LOADADJ_MASK;
+ 	value &= ~SOR_PLL1_TMDS_TERMADJ_MASK;
+ 	value |= SOR_PLL1_LOADADJ(settings->loadadj);
+-	value |= SOR_PLL1_TMDS_TERMADJ(settings->tmds_termadj);
++	value |= SOR_PLL1_TMDS_TERMADJ(hdmi_tmds_termadj >= 0 ? hdmi_tmds_termadj & 0xf : settings->tmds_termadj);
+ 	value |= SOR_PLL1_TMDS_TERM;
+ 	tegra_sor_writel(sor, value, sor->soc->regs->pll1);
+ 

@@ -1,0 +1,17 @@
+#!/bin/sh
+# Run one command with CUDA 12.2 (+compat) active; for systemd units / cron / non-login shells.
+#   cuda-12.2-env ./llama-bench ...        eval "$(cuda-12.2-env --print)"
+CUDA_HOME=/usr/local/cuda-12.2
+if [ "${1:-}" = "--print" ]; then
+  echo "export CUDA_HOME=$CUDA_HOME CUDA_PATH=$CUDA_HOME"
+  echo "export PATH=$CUDA_HOME/bin:\$PATH"
+  echo "export LD_LIBRARY_PATH=$CUDA_HOME/compat:$CUDA_HOME/lib64\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
+  echo "export NVCC_APPEND_FLAGS=\"-ccbin /usr/bin/g++-12\${NVCC_APPEND_FLAGS:+ \$NVCC_APPEND_FLAGS}\" CUDAHOSTCXX=/usr/bin/g++-12"
+  exit 0
+fi
+[ $# -gt 0 ] || { echo "usage: cuda-12.2-env [--print] CMD [ARGS...]" >&2; exit 2; }
+export CUDA_HOME CUDA_PATH=$CUDA_HOME
+export PATH="$CUDA_HOME/bin:$PATH"
+export LD_LIBRARY_PATH="$CUDA_HOME/compat:$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+[ ! -x /usr/bin/g++-12 ] || { export NVCC_APPEND_FLAGS="-ccbin /usr/bin/g++-12${NVCC_APPEND_FLAGS:+ $NVCC_APPEND_FLAGS}" CUDAHOSTCXX=/usr/bin/g++-12; }
+exec "$@"

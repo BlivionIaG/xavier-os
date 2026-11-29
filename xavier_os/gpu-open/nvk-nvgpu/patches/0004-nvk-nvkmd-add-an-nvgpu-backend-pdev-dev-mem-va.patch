@@ -1,0 +1,1779 @@
+From 3fd1704483fdcf88f64c7f7b181423ac2095bc24 Mon Sep 17 00:00:00 2001
+From: xavier-nvk-port <noreply@invalid>
+Date: Wed, 11 Nov 2026 21:58:41 +0000
+Subject: [PATCH 4/4] nvk/nvkmd: add an nvgpu backend (pdev, dev, mem, va)
+
+Experimental backend for NVIDIA's downstream nvgpu driver, the only
+driver for the Jetson AGX Xavier GV11B on L4T 5.10.  Behind the new
+-Dnvk-nvgpu=true option (default off).
+
+ - pdev: opens /dev/nvgpu/igpu0/ctrl, GET_CHARACTERISTICS, builds
+   nv_device_info (GV11B only), hooks vk_instance
+   physical_devices.enumerate and falls back to DRM probing
+ - dev: nvmap client, unified-VA address space, one ALLOC_SPACE
+   window sub-allocated with util_vma_heap, nvmap ALLOC layout probe
+   (R35/R36/R39)
+ - mem: nvmap CREATE/ALLOC/GET_FD, mmap of the dma-buf, zeroed pages,
+   cached vs coherent GPU mapping flags
+ - va: MAP_BUFFER_EX/UNMAP_BUFFER bookkeeping per VA
+ - ctx, sparse, replay, dma-buf import/export, tiled alloc: fail with
+   VK_ERROR_INITIALIZATION_FAILED and a message
+
+Includes test_nvkmd_nvgpu (built on request) that drives the backend
+through the nvkmd API.  Untested on hardware.  Unsubmitted.
+---
+ meson.options                                 |   9 +
+ src/nouveau/vulkan/meson.build                |  32 ++
+ src/nouveau/vulkan/nvk_instance.c             |  32 ++
+ src/nouveau/vulkan/nvkmd/nvgpu/nvkmd_nvgpu.h  | 170 +++++++
+ .../vulkan/nvkmd/nvgpu/nvkmd_nvgpu_ctx.c      |  26 ++
+ .../vulkan/nvkmd/nvgpu/nvkmd_nvgpu_dev.c      | 187 ++++++++
+ .../vulkan/nvkmd/nvgpu/nvkmd_nvgpu_mem.c      | 436 ++++++++++++++++++
+ .../vulkan/nvkmd/nvgpu/nvkmd_nvgpu_pdev.c     | 280 +++++++++++
+ .../vulkan/nvkmd/nvgpu/nvkmd_nvgpu_va.c       | 249 ++++++++++
+ .../vulkan/nvkmd/nvgpu/test_nvkmd_nvgpu.c     | 162 +++++++
+ src/nouveau/vulkan/nvkmd/nvkmd.c              |  15 +
+ src/nouveau/vulkan/nvkmd/nvkmd.h              |  11 +
+ 12 files changed, 1609 insertions(+)
+ create mode 100644 src/nouveau/vulkan/nvkmd/nvgpu/nvkmd_nvgpu.h
+ create mode 100644 src/nouveau/vulkan/nvkmd/nvgpu/nvkmd_nvgpu_ctx.c
+ create mode 100644 src/nouveau/vulkan/nvkmd/nvgpu/nvkmd_nvgpu_dev.c
+ create mode 100644 src/nouveau/vulkan/nvkmd/nvgpu/nvkmd_nvgpu_mem.c
+ create mode 100644 src/nouveau/vulkan/nvkmd/nvgpu/nvkmd_nvgpu_pdev.c
+ create mode 100644 src/nouveau/vulkan/nvkmd/nvgpu/nvkmd_nvgpu_va.c
+ create mode 100644 src/nouveau/vulkan/nvkmd/nvgpu/test_nvkmd_nvgpu.c
+
+diff --git a/meson.options b/meson.options
+index 1dce628ea34..2a148feafb9 100644
+--- a/meson.options
++++ b/meson.options
+@@ -810,6 +810,15 @@ option(
+                 'Can be extracted with readelf -x .note.gnu.build-id'
+ )
+ 
++option(
++  'nvk-nvgpu',
++  type : 'boolean',
++  value : false,
++  description : 'Build the experimental NVK backend for NVIDIA\'s downstream ' +
++                '"nvgpu" kernel driver (Tegra, no DRM node). Requires a ' +
++                'Linux target; only Jetson AGX Xavier (GV11B) is supported.'
++)
++
+ option(
+   'min-windows-version',
+   type : 'integer',
+diff --git a/src/nouveau/vulkan/meson.build b/src/nouveau/vulkan/meson.build
+index 285f485b4bf..d99f5ab6e03 100644
+--- a/src/nouveau/vulkan/meson.build
++++ b/src/nouveau/vulkan/meson.build
+@@ -267,6 +267,24 @@ nvk_rust_h = custom_target(
+ 
+ nvk_flags = []
+ 
++if get_option('nvk-nvgpu')
++  if host_machine.system() != 'linux'
++    error('-Dnvk-nvgpu=true requires a Linux target')
++  endif
++  nvk_files += files(
++    'nvkmd/nvgpu/nvkmd_nvgpu.h',
++    'nvkmd/nvgpu/nvkmd_nvgpu_abi.h',
++    'nvkmd/nvgpu/nvkmd_nvgpu_ctx.c',
++    'nvkmd/nvgpu/nvkmd_nvgpu_dev.c',
++    'nvkmd/nvgpu/nvkmd_nvgpu_mem.c',
++    'nvkmd/nvgpu/nvkmd_nvgpu_pdev.c',
++    'nvkmd/nvgpu/nvkmd_nvgpu_va.c',
++  )
++  nvk_flags += '-DNVK_HAS_NVGPU=1'
++else
++  nvk_flags += '-DNVK_HAS_NVGPU=0'
++endif
++
+ nvk_build_id = get_option('nvk-build-id')
+ if nvk_build_id != ''
+   nvk_flags += '-DNVK_BUILD_ID_OVERRIDE="' + nvk_build_id + '"'
+@@ -294,6 +312,20 @@ libnvk = static_library(
+   gnu_symbol_visibility : 'hidden',
+ )
+ 
++if get_option('nvk-nvgpu')
++  # Needs an nvgpu kernel (or the LD_PRELOAD mock), so it is not a meson
++  # test(); build with `ninja src/nouveau/vulkan/test_nvkmd_nvgpu`.
++  executable(
++    'test_nvkmd_nvgpu',
++    files('nvkmd/nvgpu/test_nvkmd_nvgpu.c'),
++    include_directories : nvk_include_directories,
++    dependencies : [nvk_deps],
++    link_with : [libnvk],
++    c_args : [no_override_init_args, nvk_flags],
++    build_by_default : false,
++  )
++endif
++
+ libvulkan_nouveau = shared_library(
+   'vulkan_nouveau',
+   link_whole : [libnvk],
+diff --git a/src/nouveau/vulkan/nvk_instance.c b/src/nouveau/vulkan/nvk_instance.c
+index ce217ce2a2f..bd1e7d9b671 100644
+--- a/src/nouveau/vulkan/nvk_instance.c
++++ b/src/nouveau/vulkan/nvk_instance.c
+@@ -6,6 +6,7 @@
+ 
+ #include "nvk_entrypoints.h"
+ #include "nvk_physical_device.h"
++#include "nvkmd/nvkmd.h"
+ #include "nvk_drirc.h"
+ 
+ #include "vulkan/wsi/wsi_common.h"
+@@ -128,6 +129,34 @@ nvk_init_dri_options(struct nvk_instance *instance)
+       instance->debug_flags |= NVK_DEBUG_ZERO_MEMORY;
+ }
+ 
++#if NVK_HAS_NVGPU
++/* NVIDIA's downstream "nvgpu" kernel driver (Tegra, no DRM node).  When there
++ * is no nvgpu control node or the GPU is not supported by the backend,
++ * VK_ERROR_INCOMPATIBLE_DRIVER makes the common code fall back to the DRM
++ * (nouveau) enumeration.
++ */
++static VkResult
++nvk_enumerate_nvgpu_physical_devices(struct vk_instance *_instance)
++{
++   struct nvk_instance *instance = (struct nvk_instance *)_instance;
++
++   struct nvkmd_pdev *nvkmd;
++   VkResult result = nvkmd_try_create_pdev_for_nvgpu(&instance->vk.base,
++                                                     instance->debug_flags,
++                                                     &nvkmd);
++   if (result != VK_SUCCESS)
++      return result;
++
++   struct vk_physical_device *pdev;
++   result = nvk_create_physical_device_from_nvkmd(instance, nvkmd, &pdev);
++   if (result != VK_SUCCESS)
++      return result;
++
++   list_addtail(&pdev->link, &instance->vk.physical_devices.list);
++   return VK_SUCCESS;
++}
++#endif
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ nvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
+                    const VkAllocationCallbacks *pAllocator,
+@@ -164,6 +193,9 @@ nvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
+    instance->vk.physical_devices.try_create_for_drm =
+       nvk_create_drm_physical_device;
+    instance->vk.physical_devices.destroy = nvk_physical_device_destroy;
++#if NVK_HAS_NVGPU
++   instance->vk.physical_devices.enumerate = nvk_enumerate_nvgpu_physical_devices;
++#endif
+ 
+    const struct build_id_note *note =
+       build_id_find_nhdr_for_addr(nvk_CreateInstance);
+diff --git a/src/nouveau/vulkan/nvkmd/nvgpu/nvkmd_nvgpu.h b/src/nouveau/vulkan/nvkmd/nvgpu/nvkmd_nvgpu.h
+new file mode 100644
+index 00000000000..41f0c84db10
+--- /dev/null
++++ b/src/nouveau/vulkan/nvkmd/nvgpu/nvkmd_nvgpu.h
+@@ -0,0 +1,170 @@
++/*
++ * Copyright © 2026 The xavier project contributors
++ * SPDX-License-Identifier: MIT
++ */
++#ifndef NVKMD_NVGPU_H
++#define NVKMD_NVGPU_H 1
++
++#include "nvkmd/nvkmd.h"
++#include "nvkmd_nvgpu_abi.h"
++#include "util/simple_mtx.h"
++#include "util/u_memory.h"
++#include "util/u_dynarray.h"
++#include "util/vma.h"
++
++/* NVIDIA nvgpu (Tegra) backend for NVK.
++ *
++ * Status: work package series WP0-WP2 (see xavier_os/gpu-open/nvk-nvgpu/DESIGN.md)
++ *   - pdev:  open ctrl node, query characteristics, build nv_device_info
++ *   - dev:   nvmap client, address space (+VA reservation) and VA heap
++ *   - mem:   nvmap allocation, CPU map through the exported dma-buf, GPU map
++ *   - va:    sub-allocation of the reserved VA window, MAP_BUFFER_EX binds
++ *   - ctx:   NOT implemented (WP3); creation fails with
++ *            VK_ERROR_INITIALIZATION_FAILED and a message
++ */
++
++/* Kernel ABI dialect, detected once per pdev from the characteristics flags and
++ * by probing the request codes whose size changed between L4T releases.
++ */
++struct nvkmd_nvgpu_abi {
++   /* characteristics bit 23: R35 dialect of MAP_BUFFER_EX (flags bit 8 is mandatory,
++    * bit 4 = IO_COHERENT, bit 9 = PLATFORM_ATOMIC).  Absent: R36+ dialect.
++    */
++   bool map_direct_kind_ctrl;
++   /* Which NVMAP_IOC_ALLOC argument size the running nvmap accepts: 16/20/32 */
++   uint8_t nvmap_alloc_size;
++};
++
++struct nvkmd_nvgpu_pdev {
++   struct nvkmd_pdev base;
++
++   int ctrl_fd;
++   char ctrl_path[64];
++
++   struct nvgpu_gpu_characteristics chars;
++   uint32_t chars_kernel_size;
++   uint32_t tpc_count;
++
++   const struct vk_sync_type *sync_types[1];
++};
++
++NVKMD_DECL_SUBCLASS(pdev, nvgpu);
++
++VkResult nvkmd_nvgpu_try_create_pdev(struct vk_object_base *log_obj,
++                                     enum nvk_debug debug_flags,
++                                     struct nvkmd_pdev **pdev_out);
++
++/* The VA window we reserve inside the GPU address space (ALLOC_SPACE with
++ * FIXED_OFFSET) and hand out to NVK.  The rest of [AS start, AS end) stays
++ * with nvgpu for its own per-channel mappings (GPFIFO, USERD, syncpoint
++ * shims, graphics context buffers).  Mirrors what CUDA does: AS =
++ * [0x4000000, 0x2000000000), reservations from 0x100000000.
++ */
++#define NVKMD_NVGPU_AS_START        UINT64_C(0x0004000000)
++#define NVKMD_NVGPU_AS_END          UINT64_C(0x2000000000)
++#define NVKMD_NVGPU_HEAP_START      UINT64_C(0x0100000000)
++#define NVKMD_NVGPU_HEAP_SIZE_MAX   (UINT64_C(64) << 30)
++#define NVKMD_NVGPU_HEAP_SIZE_MIN   (UINT64_C(1) << 30)
++#define NVKMD_NVGPU_GPU_PAGE_SIZE   4096u
++
++struct nvkmd_nvgpu_dev {
++   struct nvkmd_dev base;
++
++   int ctrl_fd;  /* private ctrl fd of this device */
++   int nvmap_fd;
++   int as_fd;
++
++   struct nvkmd_nvgpu_abi abi;
++
++   uint64_t heap_start, heap_size;
++   simple_mtx_t heap_mutex;
++   struct util_vma_heap heap;
++};
++
++NVKMD_DECL_SUBCLASS(dev, nvgpu);
++
++VkResult nvkmd_nvgpu_create_dev(struct nvkmd_pdev *pdev,
++                                struct vk_object_base *log_obj,
++                                struct nvkmd_dev **dev_out);
++
++/* ioctl() with EINTR retry; returns 0 or -errno */
++int nvkmd_nvgpu_ioctl(int fd, unsigned long request, void *arg);
++
++/* Not-yet-implemented paths: logs "nvkmd_nvgpu: not implemented: <msg>" with
++ * mesa_loge() (vk_errorf() output is compiled out of release builds unless an
++ * app installs a debug-utils callback) and returns
++ * VK_ERROR_INITIALIZATION_FAILED.
++ */
++VkResult nvkmd_nvgpu_unimplemented(struct vk_object_base *log_obj,
++                                   const char *format, ...)
++   __attribute__((format(printf, 2, 3)));
++
++struct nvkmd_nvgpu_mem {
++   struct nvkmd_mem base;
++
++   uint32_t nvmap_handle;
++   int dmabuf_fd;
++   /* GPU map flags used for every bind of this memory */
++   uint32_t gpu_map_flags;
++};
++
++NVKMD_DECL_SUBCLASS(mem, nvgpu);
++
++VkResult nvkmd_nvgpu_alloc_mem(struct nvkmd_dev *dev,
++                               struct vk_object_base *log_obj,
++                               uint64_t size_B, uint64_t align_B,
++                               enum nvkmd_mem_flags flags,
++                               struct nvkmd_mem **mem_out);
++
++VkResult nvkmd_nvgpu_alloc_tiled_mem(struct nvkmd_dev *dev,
++                                     struct vk_object_base *log_obj,
++                                     uint64_t size_B, uint64_t align_B,
++                                     uint8_t pte_kind, uint16_t tile_mode,
++                                     enum nvkmd_mem_flags flags,
++                                     struct nvkmd_mem **mem_out);
++
++VkResult nvkmd_nvgpu_import_dma_buf(struct nvkmd_dev *dev,
++                                    struct vk_object_base *log_obj,
++                                    int fd, struct nvkmd_mem **mem_out);
++
++/* nvmap wrappers (mem.c).  _probe() picks the NVMAP_IOC_ALLOC layout. */
++VkResult nvkmd_nvgpu_nvmap_probe(struct nvkmd_nvgpu_dev *dev,
++                                 struct vk_object_base *log_obj);
++int nvkmd_nvgpu_nvmap_create(struct nvkmd_nvgpu_dev *dev, uint32_t size_B,
++                             uint32_t *handle_out);
++int nvkmd_nvgpu_nvmap_alloc(struct nvkmd_nvgpu_dev *dev, uint32_t handle,
++                            uint32_t flags, uint32_t align_B);
++int nvkmd_nvgpu_nvmap_get_fd(struct nvkmd_nvgpu_dev *dev, uint32_t handle,
++                             int *fd_out);
++void nvkmd_nvgpu_nvmap_free(struct nvkmd_nvgpu_dev *dev, uint32_t handle);
++
++/* A VA range: a slice of the reserved window plus the list of buffer mappings
++ * currently installed in it (nvgpu can only unmap a mapping as a whole, at the
++ * offset where it started, so we must remember them).
++ */
++struct nvkmd_nvgpu_mapping {
++   uint64_t va_offset_B;
++   uint64_t size_B;
++};
++
++struct nvkmd_nvgpu_va {
++   struct nvkmd_va base;
++
++   simple_mtx_t mutex;
++   struct util_dynarray mappings; /* struct nvkmd_nvgpu_mapping */
++};
++
++NVKMD_DECL_SUBCLASS(va, nvgpu);
++
++VkResult nvkmd_nvgpu_alloc_va(struct nvkmd_dev *dev,
++                              struct vk_object_base *log_obj,
++                              enum nvkmd_va_flags flags, uint8_t pte_kind,
++                              uint64_t size_B, uint64_t align_B,
++                              uint64_t fixed_addr, struct nvkmd_va **va_out);
++
++VkResult nvkmd_nvgpu_create_ctx(struct nvkmd_dev *dev,
++                                struct vk_object_base *log_obj,
++                                enum nvkmd_engines engines,
++                                struct nvkmd_ctx **ctx_out);
++
++#endif /* NVKMD_NVGPU_H */
+diff --git a/src/nouveau/vulkan/nvkmd/nvgpu/nvkmd_nvgpu_ctx.c b/src/nouveau/vulkan/nvkmd/nvgpu/nvkmd_nvgpu_ctx.c
+new file mode 100644
+index 00000000000..dd1a9ad7374
+--- /dev/null
++++ b/src/nouveau/vulkan/nvkmd/nvgpu/nvkmd_nvgpu_ctx.c
+@@ -0,0 +1,26 @@
++/*
++ * Copyright © 2026 The xavier project contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "nvkmd_nvgpu.h"
++
++#include "vk_log.h"
++
++/* WP3/WP4 (see xavier_os/gpu-open/nvk-nvgpu/DESIGN.md): TSG + channel + AS
++ * bind + SETUP_BIND(USERMODE_SUPPORT) + GPFIFO submit + semaphore-based sync.
++ * None of that exists yet, and nothing here pretends otherwise: creating a
++ * queue (and therefore a logical device) fails with an explicit message.
++ */
++VkResult
++nvkmd_nvgpu_create_ctx(struct nvkmd_dev *dev,
++                       struct vk_object_base *log_obj,
++                       enum nvkmd_engines engines,
++                       struct nvkmd_ctx **ctx_out)
++{
++   return nvkmd_nvgpu_unimplemented(log_obj,
++                    "command submission (nvkmd ctx, engines 0x%x) is not "
++                    "implemented yet: the nvgpu backend currently provides "
++                    "device query, memory and VA management only (see "
++                    "DESIGN.md WP3/WP4)", engines);
++}
+diff --git a/src/nouveau/vulkan/nvkmd/nvgpu/nvkmd_nvgpu_dev.c b/src/nouveau/vulkan/nvkmd/nvgpu/nvkmd_nvgpu_dev.c
+new file mode 100644
+index 00000000000..e9e9430fe5e
+--- /dev/null
++++ b/src/nouveau/vulkan/nvkmd/nvgpu/nvkmd_nvgpu_dev.c
+@@ -0,0 +1,187 @@
++/*
++ * Copyright © 2026 The xavier project contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "nvkmd_nvgpu.h"
++
++#include "vk_log.h"
++
++#include <errno.h>
++#include <stdio.h>
++#include <fcntl.h>
++#include <inttypes.h>
++#include <string.h>
++#include <unistd.h>
++
++static void
++free_reserved_window(struct nvkmd_nvgpu_dev *dev)
++{
++   struct nvgpu_as_free_space_args args = {
++      .offset = dev->heap_start,
++      .pages = dev->heap_size / NVKMD_NVGPU_GPU_PAGE_SIZE,
++      .page_size = NVKMD_NVGPU_GPU_PAGE_SIZE,
++   };
++   int err = nvkmd_nvgpu_ioctl(dev->as_fd, NVGPU_AS_IOCTL_FREE_SPACE, &args);
++   if (err)
++      fprintf(stderr, "nvk/nvgpu: AS FREE_SPACE failed: %s\n", strerror(-err));
++}
++
++VkResult
++nvkmd_nvgpu_create_dev(struct nvkmd_pdev *_pdev,
++                       struct vk_object_base *log_obj,
++                       struct nvkmd_dev **dev_out)
++{
++   struct nvkmd_nvgpu_pdev *pdev = nvkmd_nvgpu_pdev(_pdev);
++   VkResult result;
++   int err;
++
++   struct nvkmd_nvgpu_dev *dev = CALLOC_STRUCT(nvkmd_nvgpu_dev);
++   if (dev == NULL)
++      return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   dev->ctrl_fd = dev->nvmap_fd = dev->as_fd = -1;
++
++   dev->ctrl_fd = open(pdev->ctrl_path, O_RDWR | O_CLOEXEC);
++   if (dev->ctrl_fd < 0) {
++      result = vk_errorf(log_obj, VK_ERROR_INITIALIZATION_FAILED,
++                         "nvgpu: cannot open %s: %m", pdev->ctrl_path);
++      goto fail;
++   }
++
++   dev->nvmap_fd = open(NVMAP_DEV_PATH, O_RDWR | O_SYNC | O_CLOEXEC);
++   if (dev->nvmap_fd < 0) {
++      result = vk_errorf(log_obj, VK_ERROR_INITIALIZATION_FAILED,
++                         "nvgpu: cannot open " NVMAP_DEV_PATH ": %m");
++      goto fail;
++   }
++
++   dev->abi.map_direct_kind_ctrl =
++      (pdev->chars.flags & NVGPU_GPU_FLAGS_SUPPORT_MAP_DIRECT_KIND_CTRL) != 0;
++
++   /* A unified-VA address space without big pages and NOT flagged
++    * USERSPACE_MANAGED, so nvgpu can still place its own per-channel
++    * mappings (GPFIFO, USERD, context buffers) outside our window.  This
++    * is exactly what libcuda (R35.6.5) asks for on the same hardware:
++    * flags = UNIFIED_VA, [0x4000000, 0x2000000000).
++    */
++   struct nvgpu_gpu_alloc_as_args as = {
++      .big_page_size = 0,
++      .flags = NVGPU_GPU_ALLOC_AS_FLAGS_UNIFIED_VA,
++      .va_range_start = NVKMD_NVGPU_AS_START,
++      .va_range_end = NVKMD_NVGPU_AS_END,
++   };
++   err = nvkmd_nvgpu_ioctl(dev->ctrl_fd, NVGPU_GPU_IOCTL_ALLOC_AS, &as);
++   if (err) {
++      result = vk_errorf(log_obj, VK_ERROR_INITIALIZATION_FAILED,
++                         "nvgpu: ALLOC_AS failed: %s", strerror(-err));
++      goto fail;
++   }
++   dev->as_fd = as.as_fd;
++
++   /* Reserve one big window that NVK sub-allocates from.  Fixed-offset
++    * mappings can only be installed inside a reservation.  Try the
++    * largest window first and halve on failure.
++    */
++   uint64_t size = NVKMD_NVGPU_HEAP_SIZE_MAX;
++   for (;; size /= 2) {
++      struct nvgpu_as_alloc_space_args space = {
++         .pages = size / NVKMD_NVGPU_GPU_PAGE_SIZE,
++         .page_size = NVKMD_NVGPU_GPU_PAGE_SIZE,
++         .flags = NVGPU_AS_ALLOC_SPACE_FLAGS_FIXED_OFFSET,
++         .offset_or_align = NVKMD_NVGPU_HEAP_START,
++      };
++      err = nvkmd_nvgpu_ioctl(dev->as_fd, NVGPU_AS_IOCTL_ALLOC_SPACE, &space);
++      if (err == 0)
++         break;
++      if (size <= NVKMD_NVGPU_HEAP_SIZE_MIN) {
++         result = vk_errorf(log_obj, VK_ERROR_INITIALIZATION_FAILED,
++                            "nvgpu: AS ALLOC_SPACE(0x%" PRIx64 " + 0x%" PRIx64
++                            ") failed: %s", (uint64_t)NVKMD_NVGPU_HEAP_START,
++                            size, strerror(-err));
++         goto fail;
++      }
++   }
++   dev->heap_start = NVKMD_NVGPU_HEAP_START;
++   dev->heap_size = size;
++
++   result = nvkmd_nvgpu_nvmap_probe(dev, log_obj);
++   if (result != VK_SUCCESS)
++      goto fail_space;
++
++   simple_mtx_init(&dev->heap_mutex, mtx_plain);
++   util_vma_heap_init(&dev->heap, dev->heap_start, dev->heap_size);
++
++   dev->base.ops = &nvkmd_nvgpu_dev_ops;
++   dev->base.pdev = &pdev->base;
++   dev->base.va_start = dev->heap_start;
++   dev->base.va_end = dev->heap_start + dev->heap_size;
++
++   list_inithead(&dev->base.mems);
++   simple_mtx_init(&dev->base.mems_mutex, mtx_plain);
++
++   *dev_out = &dev->base;
++   return VK_SUCCESS;
++
++fail_space:
++   free_reserved_window(dev);
++fail:
++   if (dev->as_fd >= 0)
++      close(dev->as_fd);
++   if (dev->nvmap_fd >= 0)
++      close(dev->nvmap_fd);
++   if (dev->ctrl_fd >= 0)
++      close(dev->ctrl_fd);
++   FREE(dev);
++   return result;
++}
++
++static void
++nvkmd_nvgpu_dev_destroy(struct nvkmd_dev *_dev)
++{
++   struct nvkmd_nvgpu_dev *dev = nvkmd_nvgpu_dev(_dev);
++
++   util_vma_heap_finish(&dev->heap);
++   simple_mtx_destroy(&dev->heap_mutex);
++
++   /* Closing the AS fd drops every remaining mapping; the explicit
++    * FREE_SPACE keeps the kernel log quiet and mirrors libcuda's teardown.
++    */
++   free_reserved_window(dev);
++   close(dev->as_fd);
++   close(dev->nvmap_fd);
++   close(dev->ctrl_fd);
++   FREE(dev);
++}
++
++static uint64_t
++nvkmd_nvgpu_dev_get_gpu_timestamp(struct nvkmd_dev *_dev)
++{
++   struct nvkmd_nvgpu_dev *dev = nvkmd_nvgpu_dev(_dev);
++
++   struct nvgpu_gpu_get_gpu_time_args args = { 0 };
++   int err = nvkmd_nvgpu_ioctl(dev->ctrl_fd, NVGPU_GPU_IOCTL_GET_GPU_TIME,
++                               &args);
++   if (err) {
++      fprintf(stderr, "nvk/nvgpu: GET_GPU_TIME failed: %s\n", strerror(-err));
++      return 0;
++   }
++   return args.gpu_timestamp;
++}
++
++static int
++nvkmd_nvgpu_dev_get_drm_fd(struct nvkmd_dev *dev)
++{
++   return -1;
++}
++
++const struct nvkmd_dev_ops nvkmd_nvgpu_dev_ops = {
++   .destroy = nvkmd_nvgpu_dev_destroy,
++   .get_gpu_timestamp = nvkmd_nvgpu_dev_get_gpu_timestamp,
++   .get_drm_fd = nvkmd_nvgpu_dev_get_drm_fd,
++   .alloc_mem = nvkmd_nvgpu_alloc_mem,
++   .alloc_tiled_mem = nvkmd_nvgpu_alloc_tiled_mem,
++   .import_dma_buf = nvkmd_nvgpu_import_dma_buf,
++   .alloc_va = nvkmd_nvgpu_alloc_va,
++   .create_ctx = nvkmd_nvgpu_create_ctx,
++};
+diff --git a/src/nouveau/vulkan/nvkmd/nvgpu/nvkmd_nvgpu_mem.c b/src/nouveau/vulkan/nvkmd/nvgpu/nvkmd_nvgpu_mem.c
+new file mode 100644
+index 00000000000..ed822bc2496
+--- /dev/null
++++ b/src/nouveau/vulkan/nvkmd/nvgpu/nvkmd_nvgpu_mem.c
+@@ -0,0 +1,436 @@
++/*
++ * Copyright © 2026 The xavier project contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "nvkmd_nvgpu.h"
++
++#include "util/bitscan.h"
++#include "util/u_math.h"
++#include "vk_log.h"
++
++#include <errno.h>
++#include <inttypes.h>
++#include <stdio.h>
++#include <sys/ioctl.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++/*
++ * nvmap wrappers
++ *
++ * Per buffer, libcuda (R35.6.5) does CREATE -> ALLOC -> GET_FD and keeps both
++ * the handle and the dma-buf fd for the lifetime of the buffer
++ * (docs/research/omarchy-port/13-board-probe-x1.md).  We do the same.
++ */
++
++int
++nvkmd_nvgpu_nvmap_create(struct nvkmd_nvgpu_dev *dev, uint32_t size_B,
++                         uint32_t *handle_out)
++{
++   struct nvmap_create_handle args = { .size_or_fd = size_B };
++   int err = nvkmd_nvgpu_ioctl(dev->nvmap_fd, NVMAP_IOC_CREATE, &args);
++   if (err)
++      return err;
++   *handle_out = args.handle;
++   return 0;
++}
++
++static int
++nvmap_alloc_variant(int nvmap_fd, unsigned size_variant, uint32_t handle,
++                    uint32_t flags, uint32_t align_B)
++{
++   const uint32_t heap_mask = NVMAP_HEAP_IOVMM;
++
++   switch (size_variant) {
++   case 16: {
++      struct nvmap_alloc_handle_r35 a = {
++         .handle = handle, .heap_mask = heap_mask,
++         .flags = flags, .align = align_B,
++      };
++      return nvkmd_nvgpu_ioctl(nvmap_fd, NVMAP_IOC_ALLOC_R35, &a);
++   }
++   case 20: {
++      struct nvmap_alloc_handle_r36 a = {
++         .handle = handle, .heap_mask = heap_mask,
++         .flags = flags, .align = align_B, .numa_nid = -1,
++      };
++      return nvkmd_nvgpu_ioctl(nvmap_fd, NVMAP_IOC_ALLOC_R36, &a);
++   }
++   case 32: {
++      struct nvmap_alloc_handle_r39 a = {
++         .handle = handle, .heap_mask = heap_mask,
++         .flags = flags, .align = align_B, .numa_nid = -1,
++      };
++      return nvkmd_nvgpu_ioctl(nvmap_fd, NVMAP_IOC_ALLOC_R39, &a);
++   }
++   default:
++      UNREACHABLE("bad nvmap alloc variant");
++   }
++}
++
++int
++nvkmd_nvgpu_nvmap_alloc(struct nvkmd_nvgpu_dev *dev, uint32_t handle,
++                        uint32_t flags, uint32_t align_B)
++{
++   assert(dev->abi.nvmap_alloc_size != 0);
++   return nvmap_alloc_variant(dev->nvmap_fd, dev->abi.nvmap_alloc_size,
++                              handle, flags, align_B);
++}
++
++int
++nvkmd_nvgpu_nvmap_get_fd(struct nvkmd_nvgpu_dev *dev, uint32_t handle,
++                         int *fd_out)
++{
++   struct nvmap_create_handle args = { .handle = handle };
++   int err = nvkmd_nvgpu_ioctl(dev->nvmap_fd, NVMAP_IOC_GET_FD, &args);
++   if (err)
++      return err;
++   *fd_out = (int)args.size_or_fd;
++   return 0;
++}
++
++void
++nvkmd_nvgpu_nvmap_free(struct nvkmd_nvgpu_dev *dev, uint32_t handle)
++{
++   /* The handle is the ioctl argument itself, not a pointer to it. */
++   ioctl(dev->nvmap_fd, NVMAP_IOC_FREE, (unsigned long)handle);
++}
++
++/* The size of struct nvmap_alloc_handle changed in R36 (20 B) and R39 (32 B);
++ * the request code embeds the size so a wrong guess fails with ENOTTY.  Probe
++ * with a throw-away page.  Order: R36 (the likely mainline-ish target), R35
++ * (the stock board), R39.
++ */
++VkResult
++nvkmd_nvgpu_nvmap_probe(struct nvkmd_nvgpu_dev *dev,
++                        struct vk_object_base *log_obj)
++{
++   static const uint8_t variants[] = { 20, 16, 32 };
++
++   uint32_t handle;
++   int err = nvkmd_nvgpu_nvmap_create(dev, 4096, &handle);
++   if (err) {
++      return vk_errorf(log_obj, VK_ERROR_INITIALIZATION_FAILED,
++                       "nvmap: CREATE failed: %s", strerror(-err));
++   }
++
++   err = -ENOTTY;
++   for (unsigned i = 0; i < ARRAY_SIZE(variants); i++) {
++      err = nvmap_alloc_variant(dev->nvmap_fd, variants[i], handle,
++                                NVMAP_HANDLE_WRITE_COMBINE, 4096);
++      if (err == 0) {
++         dev->abi.nvmap_alloc_size = variants[i];
++         break;
++      }
++      if (err != -ENOTTY)
++         break;
++   }
++   nvkmd_nvgpu_nvmap_free(dev, handle);
++
++   if (dev->abi.nvmap_alloc_size == 0) {
++      return vk_errorf(log_obj, VK_ERROR_INITIALIZATION_FAILED,
++                       "nvmap: no known NVMAP_IOC_ALLOC layout (16/20/32 "
++                       "bytes) is accepted by this kernel: %s",
++                       strerror(-err));
++   }
++   return VK_SUCCESS;
++}
++
++/*
++ * Memory objects
++ */
++
++static uint32_t
++compute_gpu_map_flags(const struct nvkmd_nvgpu_dev *dev, bool coherent)
++{
++   const struct nvkmd_nvgpu_pdev *pdev =
++      container_of(dev->base.pdev, const struct nvkmd_nvgpu_pdev, base);
++   const bool r35 = dev->abi.map_direct_kind_ctrl;
++
++   uint32_t flags = NVGPU_AS_MAP_FLAGS_FIXED_OFFSET |
++                    (NVGPU_AS_MAP_ACCESS_READ_WRITE <<
++                     NVGPU_AS_MAP_FLAGS_ACCESS_SHIFT);
++
++   /* R35 requires the kind to be passed explicitly (and rejects the call
++    * otherwise); R36+ removed the flag and rejects it.
++    */
++   if (r35)
++      flags |= NVGPU_AS_MAP_FLAGS_DIRECT_KIND_CTRL;
++
++   if (!coherent) {
++      /* CPU maps are cacheable, so the GPU may cache too (L2); software does
++       * the cache maintenance (nvkmd_mem_sync_*).
++       */
++      flags |= NVGPU_AS_MAP_FLAGS_CACHEABLE;
++   } else if (pdev->chars.flags & NVGPU_GPU_FLAGS_SUPPORT_IO_COHERENCE) {
++      /* CPU maps are write-combined/uncached; ask for the GPU to access this
++       * memory through the coherent path.  R35 libcuda uses exactly
++       * IO_COHERENT|PLATFORM_ATOMIC for coherent mappings (flags 0xb11).
++       */
++      flags |= r35 ? (NVGPU_AS_MAP_FLAGS_IO_COHERENT |
++                      NVGPU_AS_MAP_FLAGS_PLATFORM_ATOMIC)
++                   : NVGPU_AS_MAP_FLAGS_SYSTEM_COHERENT;
++   }
++   /* else: coherent via uncached GPU access (no CACHEABLE bit). */
++
++   return flags;
++}
++
++static void
++free_nvmap_bufs(struct nvkmd_nvgpu_dev *dev, struct nvkmd_nvgpu_mem *mem)
++{
++   if (mem->dmabuf_fd >= 0)
++      close(mem->dmabuf_fd);
++   if (mem->nvmap_handle)
++      nvkmd_nvgpu_nvmap_free(dev, mem->nvmap_handle);
++}
++
++VkResult
++nvkmd_nvgpu_alloc_mem(struct nvkmd_dev *_dev,
++                      struct vk_object_base *log_obj,
++                      uint64_t size_B, uint64_t align_B,
++                      enum nvkmd_mem_flags flags,
++                      struct nvkmd_mem **mem_out)
++{
++   struct nvkmd_nvgpu_dev *dev = nvkmd_nvgpu_dev(_dev);
++   VkResult result;
++   int err;
++
++   /* Everything is system memory; placement flags are all equivalent. */
++   assert(util_bitcount(flags & NVKMD_MEM_PLACEMENT_FLAGS) == 1);
++
++   if (dev->base.pdev->debug_flags & NVK_DEBUG_FORCE_COHERENT)
++      flags |= NVKMD_MEM_COHERENT;
++
++   assert(util_is_power_of_two_or_zero64(align_B));
++   align_B = MAX2(align_B, dev->base.pdev->bind_align_B);
++   size_B = align64(size_B, align_B);
++   if (size_B > UINT32_MAX) {
++      /* NVMAP_IOC_CREATE takes a 32-bit size */
++      return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                       "nvgpu: allocation of 0x%" PRIx64 " bytes exceeds the "
++                       "4 GiB nvmap handle limit", size_B);
++   }
++
++   struct nvkmd_nvgpu_mem *mem = CALLOC_STRUCT(nvkmd_nvgpu_mem);
++   if (mem == NULL)
++      return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
++   mem->dmabuf_fd = -1;
++
++   nvkmd_mem_init(&dev->base, &mem->base, &nvkmd_nvgpu_mem_ops,
++                  flags, size_B, align_B);
++
++   const bool coherent = (flags & NVKMD_MEM_COHERENT) != 0;
++   mem->gpu_map_flags = compute_gpu_map_flags(dev, coherent);
++
++   /* Always zero: nvmap hands out pages from the kernel page allocator and
++    * we must not leak other processes' data into Vulkan allocations.
++    */
++   uint32_t nvmap_flags = NVMAP_HANDLE_ZEROED_PAGES;
++   if (coherent && (flags & NVKMD_MEM_CAN_MAP))
++      nvmap_flags |= NVMAP_HANDLE_WRITE_COMBINE;
++   else
++      nvmap_flags |= NVMAP_HANDLE_INNER_CACHEABLE;
++
++   err = nvkmd_nvgpu_nvmap_create(dev, size_B, &mem->nvmap_handle);
++   if (err) {
++      result = vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                         "nvmap CREATE(0x%" PRIx64 ") failed: %s",
++                         size_B, strerror(-err));
++      goto fail_mem;
++   }
++
++   /* Physical alignment beyond a page is meaningless for IOVMM-backed
++    * handles; GPU VA alignment is handled by the VA allocator.
++    */
++   err = nvkmd_nvgpu_nvmap_alloc(dev, mem->nvmap_handle, nvmap_flags, 4096);
++   if (err) {
++      result = vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                         "nvmap ALLOC(0x%" PRIx64 ", flags 0x%x) failed: %s",
++                         size_B, nvmap_flags, strerror(-err));
++      goto fail_nvmap;
++   }
++
++   err = nvkmd_nvgpu_nvmap_get_fd(dev, mem->nvmap_handle, &mem->dmabuf_fd);
++   if (err) {
++      mem->dmabuf_fd = -1;
++      result = vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                         "nvmap GET_FD failed: %s", strerror(-err));
++      goto fail_nvmap;
++   }
++
++   result = nvkmd_dev_alloc_va(&dev->base, log_obj, 0 /* va_flags */,
++                               0 /* pte_kind: pitch/linear */,
++                               size_B, align_B, 0 /* fixed_addr */,
++                               &mem->base.va);
++   if (result != VK_SUCCESS)
++      goto fail_nvmap;
++
++   result = nvkmd_va_bind_mem(mem->base.va, log_obj, 0 /* va_offset_B */,
++                              &mem->base, 0 /* mem_offset_B */, size_B);
++   if (result != VK_SUCCESS)
++      goto fail_va;
++
++   *mem_out = &mem->base;
++   return VK_SUCCESS;
++
++fail_va:
++   nvkmd_va_free(mem->base.va);
++fail_nvmap:
++   free_nvmap_bufs(dev, mem);
++fail_mem:
++   FREE(mem);
++   return result;
++}
++
++VkResult
++nvkmd_nvgpu_alloc_tiled_mem(struct nvkmd_dev *dev,
++                            struct vk_object_base *log_obj,
++                            uint64_t size_B, uint64_t align_B,
++                            uint8_t pte_kind, uint16_t tile_mode,
++                            enum nvkmd_mem_flags flags,
++                            struct nvkmd_mem **mem_out)
++{
++   /* kmd_info.has_alloc_tiled is false, NVK must not get here. */
++   return nvkmd_nvgpu_unimplemented(log_obj,
++                    "alloc_tiled_mem is not implemented "
++                    "(pte_kind 0x%x, tile_mode 0x%x)", pte_kind, tile_mode);
++}
++
++VkResult
++nvkmd_nvgpu_import_dma_buf(struct nvkmd_dev *dev,
++                           struct vk_object_base *log_obj,
++                           int fd, struct nvkmd_mem **mem_out)
++{
++   /* kmd_info.has_dma_buf is false, NVK must not get here. */
++   return nvkmd_nvgpu_unimplemented(log_obj,
++                    "dma-buf import is not implemented (WP8)");
++}
++
++static void
++nvkmd_nvgpu_mem_free(struct nvkmd_mem *_mem)
++{
++   struct nvkmd_nvgpu_mem *mem = nvkmd_nvgpu_mem(_mem);
++   struct nvkmd_nvgpu_dev *dev = nvkmd_nvgpu_dev(_mem->dev);
++
++   /* Unmap from the GPU first, then drop our references. */
++   nvkmd_va_free(mem->base.va);
++   free_nvmap_bufs(dev, mem);
++   FREE(mem);
++}
++
++static VkResult
++nvkmd_nvgpu_mem_map(struct nvkmd_mem *_mem,
++                    struct vk_object_base *log_obj,
++                    enum nvkmd_mem_map_flags map_flags,
++                    void *fixed_addr,
++                    void **map_out)
++{
++   struct nvkmd_nvgpu_mem *mem = nvkmd_nvgpu_mem(_mem);
++
++   int prot = 0;
++   if (map_flags & NVKMD_MEM_MAP_RD)
++      prot |= PROT_READ;
++   if (map_flags & NVKMD_MEM_MAP_WR)
++      prot |= PROT_WRITE;
++
++   int flags = MAP_SHARED;
++   if (map_flags & NVKMD_MEM_MAP_FIXED)
++      flags |= MAP_FIXED;
++
++   /* nvmap dma-bufs are mmap()able; the cacheability of the CPU mapping is
++    * the one chosen at nvmap ALLOC time.
++    */
++   void *map = mmap(fixed_addr, mem->base.size_B, prot, flags,
++                    mem->dmabuf_fd, 0);
++   if (map == MAP_FAILED) {
++      return vk_errorf(log_obj, VK_ERROR_MEMORY_MAP_FAILED,
++                       "mmap of nvmap dma-buf failed: %m");
++   }
++
++   *map_out = map;
++   return VK_SUCCESS;
++}
++
++static void
++nvkmd_nvgpu_mem_unmap(struct nvkmd_mem *_mem,
++                      enum nvkmd_mem_map_flags flags,
++                      void *map)
++{
++   munmap(map, _mem->size_B);
++}
++
++static VkResult
++nvkmd_nvgpu_mem_overmap(struct nvkmd_mem *_mem,
++                        struct vk_object_base *log_obj,
++                        enum nvkmd_mem_map_flags flags,
++                        void *map)
++{
++   void *new_map = mmap(map, _mem->size_B, PROT_NONE,
++                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
++   if (new_map == MAP_FAILED) {
++      return vk_errorf(log_obj, VK_ERROR_MEMORY_MAP_FAILED,
++                       "Failed to map over original mapping");
++   }
++
++   assert(new_map == map);
++   return VK_SUCCESS;
++}
++
++/* Only reached when the platform has no userspace cache maintenance
++ * (util_has_cache_ops() is true on aarch64, which is the only real target;
++ * this covers cross-checking builds and the mock test).
++ */
++static void
++nvmap_cache_op(struct nvkmd_mem *_mem, uint64_t offset_B, uint64_t range_B,
++               int op)
++{
++   struct nvkmd_nvgpu_mem *mem = nvkmd_nvgpu_mem(_mem);
++   struct nvkmd_nvgpu_dev *dev = nvkmd_nvgpu_dev(_mem->dev);
++
++   char *map = _mem->map != NULL ? _mem->map : _mem->client_map;
++   if (map == NULL)
++      return;
++
++   struct nvmap_cache_op args = {
++      .addr = (uintptr_t)(map + offset_B),
++      .handle = mem->nvmap_handle,
++      .len = range_B,
++      .op = op,
++   };
++   int err = nvkmd_nvgpu_ioctl(dev->nvmap_fd, NVMAP_IOC_CACHE, &args);
++   if (err)
++      fprintf(stderr, "nvk/nvgpu: NVMAP_IOC_CACHE failed: %s\n", strerror(-err));
++}
++
++static void
++nvkmd_nvgpu_mem_sync_to_gpu(struct nvkmd_mem *mem, uint64_t offset_B,
++                            uint64_t range_B)
++{
++   nvmap_cache_op(mem, offset_B, range_B, NVMAP_CACHE_OP_WB);
++}
++
++static void
++nvkmd_nvgpu_mem_sync_from_gpu(struct nvkmd_mem *mem, uint64_t offset_B,
++                              uint64_t range_B)
++{
++   nvmap_cache_op(mem, offset_B, range_B, NVMAP_CACHE_OP_WB_INV);
++}
++
++static uint32_t
++nvkmd_nvgpu_mem_log_handle(struct nvkmd_mem *_mem)
++{
++   return nvkmd_nvgpu_mem(_mem)->nvmap_handle;
++}
++
++const struct nvkmd_mem_ops nvkmd_nvgpu_mem_ops = {
++   .free = nvkmd_nvgpu_mem_free,
++   .map = nvkmd_nvgpu_mem_map,
++   .unmap = nvkmd_nvgpu_mem_unmap,
++   .overmap = nvkmd_nvgpu_mem_overmap,
++   .sync_to_gpu = nvkmd_nvgpu_mem_sync_to_gpu,
++   .sync_from_gpu = nvkmd_nvgpu_mem_sync_from_gpu,
++   .log_handle = nvkmd_nvgpu_mem_log_handle,
++};
+diff --git a/src/nouveau/vulkan/nvkmd/nvgpu/nvkmd_nvgpu_pdev.c b/src/nouveau/vulkan/nvkmd/nvgpu/nvkmd_nvgpu_pdev.c
+new file mode 100644
+index 00000000000..54b2887b220
+--- /dev/null
++++ b/src/nouveau/vulkan/nvkmd/nvgpu/nvkmd_nvgpu_pdev.c
+@@ -0,0 +1,280 @@
++/*
++ * Copyright © 2026 The xavier project contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "nvkmd_nvgpu.h"
++
++#include "nouveau_device.h"
++#include "util/bitscan.h"
++#include "util/cache_ops.h"
++#include "util/log.h"
++#include "util/os_misc.h"
++#include "vk_log.h"
++
++#include <ctype.h>
++#include <errno.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <fcntl.h>
++#include <inttypes.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <unistd.h>
++
++int
++nvkmd_nvgpu_ioctl(int fd, unsigned long request, void *arg)
++{
++   int ret;
++   do {
++      ret = ioctl(fd, request, arg);
++   } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
++   return ret == -1 ? -errno : ret;
++}
++
++VkResult
++nvkmd_nvgpu_unimplemented(struct vk_object_base *log_obj,
++                          const char *format, ...)
++{
++   char msg[256];
++   va_list va;
++   va_start(va, format);
++   vsnprintf(msg, sizeof(msg), format, va);
++   va_end(va);
++
++   mesa_loge("nvkmd_nvgpu: not implemented: %s", msg);
++   return vk_errorf(log_obj, VK_ERROR_INITIALIZATION_FAILED,
++                    "nvkmd_nvgpu: not implemented: %s", msg);
++}
++
++/* The only chip this backend has been written for.  Orin (GA10B, 0x17b), TX2
++ * (GP10B, 0x13b) and TX1 (GM20B, 0x12b) are recognised so the message is
++ * useful, but they are not enabled: the class/engine setup of the ctx work
++ * package is only specified for Volta.
++ */
++#define NVKMD_NVGPU_CHIPSET_GV11B 0x15b
++
++static int
++open_ctrl_node(char *path_out, size_t path_len)
++{
++   const char *override = getenv("NVK_NVGPU_CTRL");
++   const char *candidates[] = {
++      override, NVGPU_DEV_CTRL_PATH, NVGPU_DEV_CTRL_PATH_LEGACY,
++   };
++
++   int last_errno = ENOENT;
++   for (unsigned i = 0; i < ARRAY_SIZE(candidates); i++) {
++      if (candidates[i] == NULL || candidates[i][0] == '\0')
++         continue;
++      int fd = open(candidates[i], O_RDWR | O_CLOEXEC);
++      if (fd >= 0) {
++         snprintf(path_out, path_len, "%s", candidates[i]);
++         return fd;
++      }
++      /* ENOENT is the normal "no nvgpu here" case; remember anything else. */
++      if (errno != ENOENT)
++         last_errno = errno;
++      if (i == 0 && override != NULL && override[0] != '\0')
++         break; /* an explicit override is never silently replaced */
++   }
++   return -last_errno;
++}
++
++static void
++nvkmd_nvgpu_pdev_destroy(struct nvkmd_pdev *_pdev)
++{
++   struct nvkmd_nvgpu_pdev *pdev = nvkmd_nvgpu_pdev(_pdev);
++
++   close(pdev->ctrl_fd);
++   FREE(pdev);
++}
++
++static uint64_t
++nvkmd_nvgpu_pdev_get_vram_used(struct nvkmd_pdev *pdev)
++{
++   /* Unified memory: there is no VRAM.  has_get_vram_used is false. */
++   return 0;
++}
++
++static int
++nvkmd_nvgpu_pdev_get_drm_primary_fd(struct nvkmd_pdev *pdev)
++{
++   return -1;
++}
++
++const struct nvkmd_pdev_ops nvkmd_nvgpu_pdev_ops = {
++   .destroy = nvkmd_nvgpu_pdev_destroy,
++   .get_vram_used = nvkmd_nvgpu_pdev_get_vram_used,
++   .get_drm_primary_fd = nvkmd_nvgpu_pdev_get_drm_primary_fd,
++   .create_dev = nvkmd_nvgpu_create_dev,
++};
++
++static uint32_t
++query_tpc_count(struct nvkmd_nvgpu_pdev *pdev)
++{
++   const struct nvgpu_gpu_characteristics *c = &pdev->chars;
++   uint32_t masks[32] = { 0 };
++   struct nvgpu_gpu_get_tpc_masks_args args = {
++      .mask_buf_size = sizeof(masks),
++      .mask_buf_addr = (uintptr_t)masks,
++   };
++   if (nvkmd_nvgpu_ioctl(pdev->ctrl_fd, NVGPU_GPU_IOCTL_GET_TPC_MASKS,
++                         &args) == 0) {
++      uint32_t n = MIN2(args.mask_buf_size, sizeof(masks)) / sizeof(masks[0]);
++      uint32_t tpcs = 0;
++      for (uint32_t i = 0; i < n; i++)
++         tpcs += util_bitcount(masks[i]);
++      if (tpcs > 0)
++         return tpcs;
++   }
++
++   /* Older kernels / failure: floorsweeping unknown, assume none. */
++   return util_bitcount(c->gpc_mask) * c->num_tpc_per_gpc;
++}
++
++VkResult
++nvkmd_nvgpu_try_create_pdev(struct vk_object_base *log_obj,
++                            enum nvk_debug debug_flags,
++                            struct nvkmd_pdev **pdev_out)
++{
++   char path[64];
++   VkResult result;
++   int fd = open_ctrl_node(path, sizeof(path));
++   if (fd < 0) {
++      if (fd != -ENOENT) {
++         /* Do not fail instance-wide enumeration, but do not be silent either:
++          * the typical cause is a user that is not in the "video" group.
++          */
++         mesa_logw("nvk/nvgpu: cannot open the nvgpu control node: %s "
++                   "(device nodes are root:video 0660; add the user to "
++                   "'video')", strerror(-fd));
++      }
++      return VK_ERROR_INCOMPATIBLE_DRIVER;
++   }
++
++   struct nvkmd_nvgpu_pdev *pdev = CALLOC_STRUCT(nvkmd_nvgpu_pdev);
++   if (pdev == NULL) {
++      close(fd);
++      return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
++   }
++   pdev->ctrl_fd = fd;
++   snprintf(pdev->ctrl_path, sizeof(pdev->ctrl_path), "%s", path);
++
++   struct nvgpu_gpu_get_characteristics get = {
++      .buf_size = sizeof(pdev->chars),
++      .buf_addr = (uintptr_t)&pdev->chars,
++   };
++   int err = nvkmd_nvgpu_ioctl(fd, NVGPU_GPU_IOCTL_GET_CHARACTERISTICS, &get);
++   if (err) {
++      result = vk_errorf(log_obj, VK_ERROR_INITIALIZATION_FAILED,
++                         "nvgpu: GET_CHARACTERISTICS on %s failed: %s",
++                         path, strerror(-err));
++      goto fail;
++   }
++   pdev->chars_kernel_size = get.buf_size;
++
++   const struct nvgpu_gpu_characteristics *c = &pdev->chars;
++   const uint32_t chipset = c->arch + c->impl;
++   if (chipset != NVKMD_NVGPU_CHIPSET_GV11B) {
++      mesa_logw("nvk/nvgpu: %s reports chip 0x%x (arch 0x%x impl 0x%x, '%.8s'):"
++                " only GV11B (0x%x, Tegra194 / Jetson AGX Xavier) is supported "
++                "by nvkmd_nvgpu", path, chipset, c->arch, c->impl,
++                (const char *)c->chipname, NVKMD_NVGPU_CHIPSET_GV11B);
++      FREE(pdev);
++      close(fd);
++      return VK_ERROR_INCOMPATIBLE_DRIVER;
++   }
++
++   /* Everything NVK relies on for the memory model must be there. */
++   static const struct {
++      uint64_t flag;
++      const char *name;
++   } required[] = {
++      { NVGPU_GPU_FLAGS_SUPPORT_PARTIAL_MAPPINGS, "PARTIAL_MAPPINGS" },
++      { NVGPU_GPU_FLAGS_SUPPORT_TSG, "TSG" },
++   };
++   for (unsigned i = 0; i < ARRAY_SIZE(required); i++) {
++      if (!(c->flags & required[i].flag)) {
++         result = vk_errorf(log_obj, VK_ERROR_INITIALIZATION_FAILED,
++                            "nvgpu: kernel lacks required capability "
++                            "%s (flags 0x%" PRIx64 ")",
++                            required[i].name, c->flags);
++         goto fail;
++      }
++   }
++   if (c->compute_class == 0 || c->gpfifo_class == 0 ||
++       c->threed_class == 0 || c->dma_copy_class == 0) {
++      result = vk_errorf(log_obj, VK_ERROR_INITIALIZATION_FAILED,
++                         "nvgpu: GPU reports no usable engine classes "
++                         "(3d 0x%x compute 0x%x copy 0x%x gpfifo 0x%x)",
++                         c->threed_class, c->compute_class,
++                         c->dma_copy_class, c->gpfifo_class);
++      goto fail;
++   }
++
++   pdev->tpc_count = query_tpc_count(pdev);
++
++   struct nv_device_info *info = &pdev->base.dev_info;
++   info->type = NV_DEVICE_TYPE_SOC;
++   info->device_id = chipset; /* no PCI id on Tegra; nouveau does the same */
++   info->chipset = chipset;
++   snprintf(info->chipset_name, sizeof(info->chipset_name), "%.8s",
++            (const char *)c->chipname);
++   for (char *p = info->chipset_name; *p; p++)
++      *p = toupper((unsigned char)*p); /* NVK prints "<name> (NVK GV11B)" */
++   snprintf(info->device_name, sizeof(info->device_name),
++            "NVIDIA Tegra Xavier");
++   info->gpc_count = util_bitcount(c->gpc_mask);
++   info->tpc_count = pdev->tpc_count;
++   info->cls_copy = c->dma_copy_class;
++   info->cls_eng2d = c->twod_class;
++   info->cls_eng3d = c->threed_class;
++   info->cls_m2mf = c->inline_to_memory_class;
++   info->cls_compute = c->compute_class;
++   info->cls_gpfifo = c->gpfifo_class;
++   info->cls_vdec = 0;
++   info->vram_size_B = 0;
++   info->bar_size_B = 0;
++   info->has_transfer_queue = false; /* needs the copy channel, WP7 */
++   info->has_video = false;
++   nouveau_ws_device_info_init_arch(info);
++   info->nc_atom_size_B = util_cache_granularity();
++
++   pdev->base.ops = &nvkmd_nvgpu_pdev_ops;
++   pdev->base.debug_flags = debug_flags;
++   pdev->base.kmd_info = (struct nvkmd_info) {
++      /* nvmap can export dma-bufs but NVK's external-memory path needs the
++       * ctx/sync work first (WP8).  Explicitly off.
++       */
++      .has_dma_buf = false,
++      .has_get_vram_used = false,
++      .has_alloc_tiled = false,
++      .has_map_fixed = true,
++      .has_overmap = true,
++      .has_compression = false,
++   };
++
++   /* GPU PTEs are 4K here; CPU mappings of nvmap dma-bufs are page granular. */
++   uint64_t os_page_size;
++   os_get_page_size(&os_page_size);
++   pdev->base.bind_align_B = MAX2(os_page_size, NVKMD_NVGPU_GPU_PAGE_SIZE);
++
++   /* No DRM node: render/primary dev_t stay 0. */
++
++   /* The ctx/sync work packages (WP3/WP4) install real sync types.  Until
++    * then the list is empty (but non-NULL), which is a valid "no
++    * semaphores/fences" configuration for vk_physical_device; creating a
++    * logical device fails at nvkmd_dev_create_ctx() with an explicit message.
++    */
++   pdev->sync_types[0] = NULL;
++   pdev->base.sync_types = pdev->sync_types;
++
++   *pdev_out = &pdev->base;
++   return VK_SUCCESS;
++
++fail:
++   close(fd);
++   FREE(pdev);
++   return result;
++}
+diff --git a/src/nouveau/vulkan/nvkmd/nvgpu/nvkmd_nvgpu_va.c b/src/nouveau/vulkan/nvkmd/nvgpu/nvkmd_nvgpu_va.c
+new file mode 100644
+index 00000000000..9af5694d691
+--- /dev/null
++++ b/src/nouveau/vulkan/nvkmd/nvgpu/nvkmd_nvgpu_va.c
+@@ -0,0 +1,249 @@
++/*
++ * Copyright © 2026 The xavier project contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "nvkmd_nvgpu.h"
++
++#include "util/bitscan.h"
++#include "util/u_math.h"
++#include "vk_log.h"
++
++#include <errno.h>
++#include <inttypes.h>
++#include <string.h>
++
++/* VA model (see DESIGN.md "Memory model"):
++ *
++ *   - one FIXED_OFFSET reservation (AS ALLOC_SPACE) of up to 64 GiB is made
++ *     at device creation, NVK's VA ranges are sub-allocated from it with a
++ *     util_vma_heap;
++ *   - a bind is one AS MAP_BUFFER_EX with FIXED_OFFSET inside the reservation;
++ *   - nvgpu unmaps a mapping as a whole through UNMAP_BUFFER(start offset), so
++ *     every mapping is remembered per VA.
++ */
++
++static VkResult MUST_CHECK
++unmap_mapping(struct nvkmd_nvgpu_dev *dev, struct vk_object_base *log_obj,
++              uint64_t gpu_va)
++{
++   struct nvgpu_as_unmap_buffer_args args = { .offset = gpu_va };
++   int err = nvkmd_nvgpu_ioctl(dev->as_fd, NVGPU_AS_IOCTL_UNMAP_BUFFER, &args);
++   if (err) {
++      return vk_errorf(log_obj, VK_ERROR_UNKNOWN,
++                       "nvgpu: UNMAP_BUFFER(0x%" PRIx64 ") failed: %s",
++                       gpu_va, strerror(-err));
++   }
++   return VK_SUCCESS;
++}
++
++VkResult
++nvkmd_nvgpu_alloc_va(struct nvkmd_dev *_dev,
++                     struct vk_object_base *log_obj,
++                     enum nvkmd_va_flags flags, uint8_t pte_kind,
++                     uint64_t size_B, uint64_t align_B,
++                     uint64_t fixed_addr, struct nvkmd_va **va_out)
++{
++   struct nvkmd_nvgpu_dev *dev = nvkmd_nvgpu_dev(_dev);
++
++   if (flags & NVKMD_VA_SPARSE) {
++      /* WP6: reservation with ALLOC_SPACE(SPARSE) + AS REMAP */
++      return nvkmd_nvgpu_unimplemented(log_obj,
++                       "sparse VA ranges are not implemented (WP6)");
++   }
++   if (flags & (NVKMD_VA_REPLAY | NVKMD_VA_ALLOC_FIXED)) {
++      /* WP6: a replay sub-heap in the reservation */
++      return nvkmd_nvgpu_unimplemented(log_obj,
++                       "capture/replay VA ranges are not implemented (WP6)");
++   }
++   assert(fixed_addr == 0);
++
++   struct nvkmd_nvgpu_va *va = CALLOC_STRUCT(nvkmd_nvgpu_va);
++   if (va == NULL)
++      return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   /* Callers may pass align_B == 0 */
++   const uint32_t min_align_B = _dev->pdev->bind_align_B;
++   assert(util_is_power_of_two_or_zero64(align_B));
++   align_B = MAX2(align_B, min_align_B);
++   size_B = align64(size_B, align_B);
++
++   simple_mtx_lock(&dev->heap_mutex);
++   va->base.addr = util_vma_heap_alloc(&dev->heap, size_B, align_B);
++   simple_mtx_unlock(&dev->heap_mutex);
++   if (va->base.addr == 0) {
++      FREE(va);
++      return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                       "Failed to allocate virtual address range of 0x%"
++                       PRIx64 " bytes (window 0x%" PRIx64 ")",
++                       size_B, dev->heap_size);
++   }
++
++   va->base.ops = &nvkmd_nvgpu_va_ops;
++   va->base.dev = _dev;
++   va->base.flags = flags;
++   va->base.pte_kind = pte_kind;
++   va->base.size_B = size_B;
++
++   simple_mtx_init(&va->mutex, mtx_plain);
++   util_dynarray_init(&va->mappings, NULL);
++
++   *va_out = &va->base;
++   return VK_SUCCESS;
++}
++
++static void
++nvkmd_nvgpu_va_free(struct nvkmd_va *_va)
++{
++   struct nvkmd_nvgpu_dev *dev = nvkmd_nvgpu_dev(_va->dev);
++   struct nvkmd_nvgpu_va *va = nvkmd_nvgpu_va(_va);
++   VkResult result = VK_SUCCESS;
++
++   STATIC_ASSERT(VK_SUCCESS == 0);
++
++   util_dynarray_foreach(&va->mappings, struct nvkmd_nvgpu_mapping, m)
++      result |= unmap_mapping(dev, NULL, va->base.addr + m->va_offset_B);
++
++   /* If unmapping fails the kernel still has the range mapped: leak it
++    * rather than hand a live mapping to the next owner.
++    */
++   if (result == VK_SUCCESS) {
++      simple_mtx_lock(&dev->heap_mutex);
++      util_vma_heap_free(&dev->heap, va->base.addr, va->base.size_B);
++      simple_mtx_unlock(&dev->heap_mutex);
++   }
++
++   util_dynarray_fini(&va->mappings);
++   simple_mtx_destroy(&va->mutex);
++   FREE(va);
++}
++
++static bool
++overlaps(uint64_t a_off, uint64_t a_size, uint64_t b_off, uint64_t b_size)
++{
++   return a_off < b_off + b_size && b_off < a_off + a_size;
++}
++
++static VkResult
++nvkmd_nvgpu_va_bind_mem(struct nvkmd_va *_va,
++                        struct vk_object_base *log_obj,
++                        uint64_t va_offset_B,
++                        struct nvkmd_mem *_mem,
++                        uint64_t mem_offset_B,
++                        uint64_t range_B)
++{
++   struct nvkmd_nvgpu_dev *dev = nvkmd_nvgpu_dev(_va->dev);
++   struct nvkmd_nvgpu_va *va = nvkmd_nvgpu_va(_va);
++   struct nvkmd_nvgpu_mem *mem = nvkmd_nvgpu_mem(_mem);
++
++   assert(_mem->dev == _va->dev);
++   assert(va_offset_B + range_B <= va->base.size_B);
++
++   simple_mtx_lock(&va->mutex);
++
++   /* nvgpu rejects overlapping fixed mappings; replacing a mapping in place
++    * is an AS REMAP operation (WP5) and is not implemented.
++    */
++   util_dynarray_foreach(&va->mappings, struct nvkmd_nvgpu_mapping, m) {
++      if (overlaps(m->va_offset_B, m->size_B, va_offset_B, range_B)) {
++         simple_mtx_unlock(&va->mutex);
++         return nvkmd_nvgpu_unimplemented(log_obj,
++                          "binding over an existing mapping "
++                          "([0x%" PRIx64 ", +0x%" PRIx64 ") over [0x%" PRIx64
++                          ", +0x%" PRIx64 ")) needs AS REMAP (WP5)",
++                          va_offset_B, range_B, m->va_offset_B, m->size_B);
++      }
++   }
++
++   struct nvgpu_as_map_buffer_ex_args args = {
++      .flags = mem->gpu_map_flags,
++      .compr_kind = NVGPU_KIND_INVALID,
++      .incompr_kind = va->base.pte_kind,
++      .dmabuf_fd = mem->dmabuf_fd,
++      .page_size = NVKMD_NVGPU_GPU_PAGE_SIZE,
++      .buffer_offset = mem_offset_B,
++      .mapping_size = range_B,
++      .offset = va->base.addr + va_offset_B,
++   };
++   int err = nvkmd_nvgpu_ioctl(dev->as_fd, NVGPU_AS_IOCTL_MAP_BUFFER_EX, &args);
++   if (err) {
++      simple_mtx_unlock(&va->mutex);
++      return vk_errorf(log_obj, VK_ERROR_UNKNOWN,
++                       "nvgpu: MAP_BUFFER_EX(va 0x%" PRIx64 ", size 0x%" PRIx64
++                       ", buffer_offset 0x%" PRIx64 ", flags 0x%x, kind %d) "
++                       "failed: %s", args.offset, range_B, mem_offset_B,
++                       mem->gpu_map_flags, va->base.pte_kind, strerror(-err));
++   }
++   assert(args.offset == va->base.addr + va_offset_B);
++
++   struct nvkmd_nvgpu_mapping *m =
++      util_dynarray_grow(&va->mappings, struct nvkmd_nvgpu_mapping, 1);
++   if (m == NULL) {
++      /* Cannot track it: undo so that nothing is left mapped untracked. */
++      VkResult result = unmap_mapping(dev, log_obj, args.offset);
++      simple_mtx_unlock(&va->mutex);
++      return result != VK_SUCCESS ? result
++                                  : vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
++   }
++   m->va_offset_B = va_offset_B;
++   m->size_B = range_B;
++
++   simple_mtx_unlock(&va->mutex);
++   return VK_SUCCESS;
++}
++
++static VkResult
++nvkmd_nvgpu_va_unbind(struct nvkmd_va *_va,
++                      struct vk_object_base *log_obj,
++                      uint64_t va_offset_B,
++                      uint64_t range_B)
++{
++   struct nvkmd_nvgpu_dev *dev = nvkmd_nvgpu_dev(_va->dev);
++   struct nvkmd_nvgpu_va *va = nvkmd_nvgpu_va(_va);
++   VkResult result = VK_SUCCESS;
++
++   simple_mtx_lock(&va->mutex);
++
++   /* Pass 1: every overlapping mapping must be covered entirely.  nvgpu
++    * cannot unmap part of a buffer mapping without AS REMAP (WP5).
++    */
++   util_dynarray_foreach(&va->mappings, struct nvkmd_nvgpu_mapping, m) {
++      if (!overlaps(m->va_offset_B, m->size_B, va_offset_B, range_B))
++         continue;
++      if (m->va_offset_B < va_offset_B ||
++          m->va_offset_B + m->size_B > va_offset_B + range_B) {
++         simple_mtx_unlock(&va->mutex);
++         return nvkmd_nvgpu_unimplemented(log_obj,
++                          "partial unbind of mapping [0x%" PRIx64
++                          ", +0x%" PRIx64 ") by [0x%" PRIx64 ", +0x%" PRIx64
++                          ") needs AS REMAP (WP5)",
++                          m->va_offset_B, m->size_B, va_offset_B, range_B);
++      }
++   }
++
++   /* Pass 2: unmap and drop (iterate backwards so removal is O(1)). */
++   unsigned count = util_dynarray_num_elements(&va->mappings,
++                                               struct nvkmd_nvgpu_mapping);
++   for (unsigned i = count; i-- > 0;) {
++      struct nvkmd_nvgpu_mapping *m =
++         util_dynarray_element(&va->mappings, struct nvkmd_nvgpu_mapping, i);
++      if (!overlaps(m->va_offset_B, m->size_B, va_offset_B, range_B))
++         continue;
++
++      VkResult r = unmap_mapping(dev, log_obj, va->base.addr + m->va_offset_B);
++      if (r != VK_SUCCESS) {
++         result = r;
++         continue; /* keep the entry: the kernel still has it mapped */
++      }
++      *m = *util_dynarray_pop_ptr(&va->mappings, struct nvkmd_nvgpu_mapping);
++   }
++
++   simple_mtx_unlock(&va->mutex);
++   return result;
++}
++
++const struct nvkmd_va_ops nvkmd_nvgpu_va_ops = {
++   .free = nvkmd_nvgpu_va_free,
++   .bind_mem = nvkmd_nvgpu_va_bind_mem,
++   .unbind = nvkmd_nvgpu_va_unbind,
++};
+diff --git a/src/nouveau/vulkan/nvkmd/nvgpu/test_nvkmd_nvgpu.c b/src/nouveau/vulkan/nvkmd/nvgpu/test_nvkmd_nvgpu.c
+new file mode 100644
+index 00000000000..26a5eb27ca6
+--- /dev/null
++++ b/src/nouveau/vulkan/nvkmd/nvgpu/test_nvkmd_nvgpu.c
+@@ -0,0 +1,162 @@
++/*
++ * Copyright © 2026 The xavier project contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++/* Exercises nvkmd_nvgpu through the generic nvkmd API (pdev -> dev -> mem ->
++ * va) without Vulkan.  It needs a kernel that speaks nvgpu/nvmap: either a
++ * Jetson (/dev/nvgpu/igpu0/ctrl) or the LD_PRELOAD mock in
++ * xavier_os/gpu-open/nvk-nvgpu/test/mock/.  Built only on request
++ * (`ninja src/nouveau/vulkan/test_nvkmd_nvgpu`), not registered as a meson
++ * test for that reason.
++ */
++
++#include "nvkmd/nvkmd.h"
++#include "nvkmd/nvgpu/nvkmd_nvgpu.h"
++
++#include <inttypes.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++static int failures;
++#define CHECK(cond, ...) do { \
++   if (cond) { printf("PASS  "); } else { printf("FAIL  "); failures++; } \
++   printf(__VA_ARGS__); printf("\n"); } while (0)
++
++#define N_MEMS 96
++
++int
++main(void)
++{
++   struct nvkmd_pdev *pdev = NULL;
++   struct nvkmd_dev *dev = NULL;
++   VkResult result;
++
++   result = nvkmd_try_create_pdev_for_nvgpu(NULL, 0, &pdev);
++   CHECK(result == VK_SUCCESS, "pdev created (%d)", result);
++   if (result != VK_SUCCESS)
++      return 1;
++
++   CHECK(pdev->dev_info.type == NV_DEVICE_TYPE_SOC, "type SOC");
++   CHECK(pdev->dev_info.chipset == 0x15b, "chipset 0x%x", pdev->dev_info.chipset);
++   CHECK(pdev->dev_info.sm == 72, "sm %u", pdev->dev_info.sm);
++   CHECK(pdev->dev_info.cls_compute == 0xc3c0 && pdev->dev_info.cls_eng3d == 0xc397 &&
++         pdev->dev_info.cls_copy == 0xc3b5, "classes compute 0x%x 3d 0x%x copy 0x%x",
++         pdev->dev_info.cls_compute, pdev->dev_info.cls_eng3d, pdev->dev_info.cls_copy);
++   CHECK(pdev->dev_info.gpc_count > 0 && pdev->dev_info.tpc_count > 0,
++         "gpc %u tpc %u", pdev->dev_info.gpc_count, pdev->dev_info.tpc_count);
++   CHECK(pdev->dev_info.mp_per_tpc == 2 && pdev->dev_info.max_warps_per_mp == 64,
++         "mp_per_tpc %u, max_warps_per_mp %u", pdev->dev_info.mp_per_tpc,
++         pdev->dev_info.max_warps_per_mp);
++   CHECK(!pdev->kmd_info.has_dma_buf && pdev->kmd_info.has_map_fixed,
++         "kmd_info dma_buf=%d map_fixed=%d", pdev->kmd_info.has_dma_buf,
++         pdev->kmd_info.has_map_fixed);
++
++   result = nvkmd_pdev_create_dev(pdev, NULL, &dev);
++   CHECK(result == VK_SUCCESS, "dev created (%d)", result);
++   if (result != VK_SUCCESS)
++      return 1;
++   CHECK(dev->va_start >= (UINT64_C(1) << 32) && dev->va_end <= (UINT64_C(1) << 40),
++         "VA window [0x%" PRIx64 ", 0x%" PRIx64 ")", dev->va_start, dev->va_end);
++
++   uint64_t t0 = nvkmd_dev_get_gpu_timestamp(dev);
++   uint64_t t1 = nvkmd_dev_get_gpu_timestamp(dev);
++   CHECK(t1 >= t0 && t0 != 0, "gpu timestamp %" PRIu64 " -> %" PRIu64, t0, t1);
++
++   /* -- memory: cached (non-coherent) and coherent, mapped, pattern ---- */
++   struct nvkmd_mem *cached, *coh;
++   result = nvkmd_dev_alloc_mapped_mem(dev, NULL, 1 << 20, 0,
++                                       NVKMD_MEM_LOCAL, NVKMD_MEM_MAP_RDWR, &cached);
++   CHECK(result == VK_SUCCESS, "alloc_mapped_mem cached 1 MiB");
++   result = nvkmd_dev_alloc_mapped_mem(dev, NULL, 1 << 20, 0,
++                                       NVKMD_MEM_LOCAL | NVKMD_MEM_COHERENT,
++                                       NVKMD_MEM_MAP_RDWR, &coh);
++   CHECK(result == VK_SUCCESS, "alloc_mapped_mem coherent 1 MiB");
++   if (cached == NULL || coh == NULL)
++      return 1;
++   CHECK(cached->va != NULL && cached->va->addr >= dev->va_start &&
++         cached->va->addr + cached->size_B <= dev->va_end &&
++         (cached->va->addr & 4095) == 0, "cached VA 0x%" PRIx64, cached->va->addr);
++   CHECK(coh->va->addr != cached->va->addr, "distinct VAs");
++
++   uint64_t *p = cached->map;
++   int zero = 1, bad = 0;
++   for (uint64_t i = 0; i < cached->size_B / 8; i++) zero &= (p[i] == 0);
++   CHECK(zero, "memory is zeroed");
++   for (uint64_t i = 0; i < cached->size_B / 8; i++) p[i] = i * 3 + 1;
++   nvkmd_mem_sync_map_to_gpu(cached, 0, cached->size_B);
++   nvkmd_mem_sync_map_from_gpu(cached, 0, cached->size_B);
++   for (uint64_t i = 0; i < cached->size_B / 8; i++) bad += (p[i] != i * 3 + 1);
++   CHECK(bad == 0, "pattern survives sync_to/from_gpu");
++
++   /* -- VA / bind semantics -------------------------------------------- */
++   struct nvkmd_va *va;
++   result = nvkmd_dev_alloc_va(dev, NULL, 0, 0, 8 << 20, 0, 0, &va);
++   CHECK(result == VK_SUCCESS, "alloc_va 8 MiB at 0x%" PRIx64, va ? va->addr : 0);
++
++   result = nvkmd_va_bind_mem(va, NULL, 0x1000, cached, 0x4000, 0x2000);
++   CHECK(result == VK_SUCCESS, "bind_mem partial (mem_offset 0x4000, 0x2000 bytes)");
++   result = nvkmd_va_bind_mem(va, NULL, 0x100000, coh, 0, 1 << 20);
++   CHECK(result == VK_SUCCESS, "bind_mem full coherent buffer");
++
++   result = nvkmd_va_bind_mem(va, NULL, 0x2000, coh, 0, 0x2000);
++   CHECK(result != VK_SUCCESS, "bind over an existing mapping fails explicitly (%d)", result);
++   result = nvkmd_va_unbind(va, NULL, 0x2000, 0x1000);
++   CHECK(result == VK_ERROR_INITIALIZATION_FAILED,
++         "partial unbind fails explicitly (%d)", result);
++
++   result = nvkmd_va_unbind(va, NULL, 0x1000, 0x2000);
++   CHECK(result == VK_SUCCESS, "unbind exact mapping");
++   result = nvkmd_va_bind_mem(va, NULL, 0x1000, cached, 0x8000, 0x1000);
++   CHECK(result == VK_SUCCESS, "rebind the unbound range");
++   result = nvkmd_va_unbind(va, NULL, 0, 4 << 20);
++   CHECK(result == VK_SUCCESS, "unbind range covering two mappings");
++   result = nvkmd_va_unbind(va, NULL, 0, 4 << 20);
++   CHECK(result == VK_SUCCESS, "unbind of an empty range is a no-op");
++   nvkmd_va_free(va);
++
++   struct nvkmd_va *v2 = NULL;
++   result = nvkmd_dev_alloc_va(dev, NULL, NVKMD_VA_SPARSE, 0, 1 << 20, 0, 0, &v2);
++   CHECK(result == VK_ERROR_INITIALIZATION_FAILED && v2 == NULL, "sparse VA fails explicitly");
++   result = nvkmd_dev_alloc_va(dev, NULL, NVKMD_VA_REPLAY, 0, 1 << 20, 0, 0, &v2);
++   CHECK(result == VK_ERROR_INITIALIZATION_FAILED && v2 == NULL, "replay VA fails explicitly");
++
++   struct nvkmd_ctx *ctx = NULL;
++   result = nvkmd_dev_create_ctx(dev, NULL, NVKMD_ENGINE_COMPUTE, &ctx);
++   CHECK(result == VK_ERROR_INITIALIZATION_FAILED && ctx == NULL, "create_ctx fails explicitly");
++
++   /* -- stress: many allocations of varied size, freed out of order ------ */
++   struct nvkmd_mem *m[N_MEMS] = { NULL };
++   uint32_t seed = 12345;
++   for (int i = 0; i < N_MEMS; i++) {
++      seed = seed * 1103515245u + 12345u;
++      uint64_t size = ((seed >> 8) % 255 + 1) * 4096ull;
++      enum nvkmd_mem_flags f = NVKMD_MEM_LOCAL | ((i & 1) ? NVKMD_MEM_COHERENT : 0) |
++                               ((i & 2) ? NVKMD_MEM_CAN_MAP : 0);
++      result = nvkmd_dev_alloc_mem(dev, NULL, size, (i % 7 == 0) ? 65536 : 0, f, &m[i]);
++      if (result != VK_SUCCESS) { m[i] = NULL; break; }
++      if (m[i]->va->addr & ((i % 7 == 0) ? 65535 : 4095)) { result = VK_ERROR_UNKNOWN; break; }
++   }
++   CHECK(result == VK_SUCCESS, "%d allocations (alignment honoured)", N_MEMS);
++   int overlap = 0;
++   for (int i = 0; i < N_MEMS; i++)
++      for (int j = i + 1; j < N_MEMS; j++)
++         if (m[i] && m[j] && m[i]->va->addr < m[j]->va->addr + m[j]->size_B &&
++             m[j]->va->addr < m[i]->va->addr + m[i]->size_B)
++            overlap++;
++   CHECK(overlap == 0, "no overlapping VAs among the stress allocations");
++   for (int k = 0; k < N_MEMS; k++) {
++      int i = (k * 37) % N_MEMS;
++      if (m[i]) { nvkmd_mem_unref(m[i]); m[i] = NULL; }
++   }
++   for (int i = 0; i < N_MEMS; i++) if (m[i]) nvkmd_mem_unref(m[i]);
++
++   nvkmd_mem_unref(cached);
++   nvkmd_mem_unref(coh);
++   nvkmd_dev_destroy(dev);
++   nvkmd_pdev_destroy(pdev);
++
++   printf("%s: %d failure(s)\n", failures ? "RESULT FAIL" : "RESULT PASS", failures);
++   return failures ? 1 : 0;
++}
+diff --git a/src/nouveau/vulkan/nvkmd/nvkmd.c b/src/nouveau/vulkan/nvkmd/nvkmd.c
+index 3dacb0aeab0..a4c5879d0a5 100644
+--- a/src/nouveau/vulkan/nvkmd/nvkmd.c
++++ b/src/nouveau/vulkan/nvkmd/nvkmd.c
+@@ -5,6 +5,9 @@
+ 
+ #include "nvkmd.h"
+ #include "nouveau/nvkmd_nouveau.h"
++#if NVK_HAS_NVGPU
++#include "nvgpu/nvkmd_nvgpu.h"
++#endif
+ #include "nv_push.h"
+ #include "util/cache_ops.h"
+ #include "util/u_math.h"
+@@ -92,6 +95,18 @@ nvkmd_try_create_pdev_for_drm(struct _drmDevice *drm_device,
+                                         debug_flags, pdev_out);
+ }
+ 
++VkResult
++nvkmd_try_create_pdev_for_nvgpu(struct vk_object_base *log_obj,
++                                enum nvk_debug debug_flags,
++                                struct nvkmd_pdev **pdev_out)
++{
++#if NVK_HAS_NVGPU
++   return nvkmd_nvgpu_try_create_pdev(log_obj, debug_flags, pdev_out);
++#else
++   return VK_ERROR_INCOMPATIBLE_DRIVER;
++#endif
++}
++
+ VkResult MUST_CHECK
+ nvkmd_dev_alloc_mem(struct nvkmd_dev *dev,
+                     struct vk_object_base *log_obj,
+diff --git a/src/nouveau/vulkan/nvkmd/nvkmd.h b/src/nouveau/vulkan/nvkmd/nvkmd.h
+index 06f602f8564..39f953d36fc 100644
+--- a/src/nouveau/vulkan/nvkmd/nvkmd.h
++++ b/src/nouveau/vulkan/nvkmd/nvkmd.h
+@@ -384,6 +384,17 @@ nvkmd_try_create_pdev_for_drm(struct _drmDevice *drm_device,
+                               enum nvk_debug debug_flags,
+                               struct nvkmd_pdev **pdev_out);
+ 
++/** Try to create a pdev for NVIDIA's downstream nvgpu driver (Tegra)
++ *
++ * Returns VK_ERROR_INCOMPATIBLE_DRIVER if nvgpu support is not compiled in
++ * (-Dnvk-nvgpu=true), there is no nvgpu control node or the GPU is not
++ * supported.
++ */
++VkResult MUST_CHECK
++nvkmd_try_create_pdev_for_nvgpu(struct vk_object_base *log_obj,
++                                enum nvk_debug debug_flags,
++                                struct nvkmd_pdev **pdev_out);
++
+ static inline void
+ nvkmd_pdev_destroy(struct nvkmd_pdev *pdev)
+ {

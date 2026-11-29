@@ -1,0 +1,10 @@
+cybrix-0008-arm64-dts-tegra194-relax-eqos-axi-outstanding-limits.patch
+cybrix-0009-memory-tegra186-emc-honor-icc-requests-as-emc-clock-floor.patch
+cybrix-0010-net-stmmac-dwc-qos-request-interconnect-bandwidth-on-tegra.patch
+cybrix-0011-net-stmmac-prevent-indefinite-rx-stall-on-buffer-exhaustion.patch
+cybrix-0012-arm64-dts-tegra194-enable-eqos-multi-queue.patch
+nixos-0002-arm64-dts-tegra194-p2972-kernel-fan-curve.patch
+nixos-0004-net-stmmac-tegra194-match-nvethernet-tx-defaults.patch
+nixos-0005-arm64-dts-tegra194-match-nvethernet-pbl.patch
+nixos-0006-net-stmmac-close-reset-irq-window.patch
+nixos-0007-arm64-dts-tegra194-match-nvethernet-fifo-depths.patch

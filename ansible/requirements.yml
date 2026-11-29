@@ -1,0 +1,18 @@
+# requirements.yml — Galaxy collections and roles for the Xavier stack.
+#
+# Why ansible-core 2.19.11 (not 2.21.2):
+#   2.20+ requires Python 3.9+ on the target. The Jetson has 3.8.10
+#   (Ubuntu 18.04/20.04 ship 3.8). Bump to 2.21.x after the Jetson
+#   moves to Ubuntu 22.04.
+
+roles:
+  - name: geerlingguy.docker
+    version: 8.0.0
+
+collections:
+  - name: community.docker
+    version: 5.2.1
+  - name: community.general
+    version: 13.2.0
+  - name: ansible.posix
+    version: 2.2.2

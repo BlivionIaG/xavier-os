@@ -1,0 +1,2 @@
+gcc warnings: 0
+modpost warnings (unresolved imports; expected without Module.symvers): 11

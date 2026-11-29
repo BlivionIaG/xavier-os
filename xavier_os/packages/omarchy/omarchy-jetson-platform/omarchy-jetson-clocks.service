@@ -1,0 +1,16 @@
+[Unit]
+Description=Pin the Jetson clocks (jetson_clocks) when configured
+Documentation=file:///etc/omarchy-jetson/power.conf
+After=omarchy-jetson-nvpmodel.service
+ConditionVirtualization=!container
+ConditionArchitecture=arm64
+ConditionPathExists=/etc/omarchy-jetson/power.conf
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/omarchy-jetson-power apply clocks
+
+# Not enabled by the package, and a no-op while JETSON_CLOCKS is 0.
+[Install]
+WantedBy=multi-user.target

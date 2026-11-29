@@ -1,0 +1,54 @@
+From 40b01340e5d4909f4369187cc085a118659fa9c0 Mon Sep 17 00:00:00 2001
+From: OmarchyDesktop <omarchydesktop@xavier.local>
+Date: Wed, 11 Nov 2026 17:51:41 +0100
+Subject: [PATCH] Skip the NVIDIA driver step on a Jetson
+
+A Jetson's GPU is a platform device, but its PCIe root ports are NVIDIA PCI
+devices, so the setup script's lspci check matches. Neither driver detector
+finds a GPU there and the step ends with "No compatible driver for your
+NVIDIA GPU", which points at the wiki for a card that is not there. Say what
+the machine is instead, as the N1x branch does; the Jetson's own driver comes
+from its platform package.
+---
+ install/hardware/nvidia.sh                   |  5 +++++
+ test/shell.d/nvidia-install-packages-test.sh | 14 ++++++++++++++
+ 2 files changed, 19 insertions(+)
+
+diff --git a/install/hardware/nvidia.sh b/install/hardware/nvidia.sh
+index 8cb9b428..42defdc5 100644
+--- a/install/hardware/nvidia.sh
++++ b/install/hardware/nvidia.sh
+@@ -5,2 +5,7 @@ if omarchy-hw-aarch64-n1x; then
+   echo "NVIDIA N1x platform detected; GPU driver policy is owned by hardware/n1x.sh"
++elif omarchy-hw-aarch64-jetson; then
++  # A Jetson's GPU is a platform device, not a PCI one, and none of the packages
++  # below drive it. lspci still prints "NVIDIA Corporation" for its PCIe root
++  # ports, which is not a GPU. Its own driver comes with its platform package.
++  echo "NVIDIA Jetson platform detected; there is no desktop GPU driver to install"
+ elif lspci | grep -qi 'nvidia'; then
+diff --git a/test/shell.d/nvidia-install-packages-test.sh b/test/shell.d/nvidia-install-packages-test.sh
+index f44d1260..6c51389d 100755
+--- a/test/shell.d/nvidia-install-packages-test.sh
++++ b/test/shell.d/nvidia-install-packages-test.sh
+@@ -14,2 +14,3 @@ assert_packages() {
+       omarchy-hw-aarch64-n1x() { return 1; }
++      omarchy-hw-aarch64-jetson() { return 1; }
+       omarchy-hw-x86() { [[ $TEST_ARCH == "x86_64" ]]; }
+@@ -35 +36,14 @@ assert_packages "x86 legacy package selection stays unchanged" x86_64 legacy \
+   'nvidia-580xx-dkms nvidia-580xx-utils lib32-nvidia-580xx-utils'
++
++# A Jetson's PCIe root ports are NVIDIA devices too, so lspci matches; it has no
++# PCI GPU, and no driver package is installed.
++jetson=$(bash -euo pipefail -c '
++  lspci() { printf "%s\n" "PCI bridge: NVIDIA Corporation Device 1ad2"; }
++  omarchy-hw-aarch64-n1x() { return 1; }
++  omarchy-hw-aarch64-jetson() { return 0; }
++  omarchy-pkg-add() { echo "pkg-add $*"; }
++  source "$ROOT/install/hardware/nvidia.sh"
++')
++[[ $jetson == "NVIDIA Jetson platform detected; there is no desktop GPU driver to install" ]] ||
++  fail "a Jetson installs no NVIDIA driver package" "$jetson"
++pass "a Jetson installs no NVIDIA driver package, although lspci finds NVIDIA root ports"
+-- 
+2.55.0
+

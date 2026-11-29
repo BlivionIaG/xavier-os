@@ -1,0 +1,48 @@
+---
+# Defaults for xavier_llm_build.
+#
+# Builds llama.cpp on the Jetson (target host) inside the dustynv
+# container (which has cmake 3.30 + nvcc 11.4) and installs the
+# resulting binaries to /usr/local/bin/. The dustynv container ships
+# llama.cpp b4835 (Sep 2024) which predates gemma4 support — the
+# source build replaces it. CUDA runtime libs are also installed on
+# the host so the built binaries can run natively.
+
+# Upstream source.
+llama_cpp_repo: "https://github.com/ggml-org/llama.cpp.git"
+# Default to master for the bleeding edge. Pin to a tag like b5270
+# for reproducible builds. Override with --extra-vars.
+llama_cpp_ref: "master"
+
+# Where the source tree lives on the Jetson.
+llama_cpp_source_dir: "/opt/llama.cpp"
+
+# Where the built binaries get installed. /usr/local/bin/ takes
+# precedence over the dustynv container's /usr/local/bin/ when the
+# user invokes `llama-cli` on the host directly.
+llama_cpp_install_prefix: "/usr/local"
+
+# How many parallel jobs to use. 8 is a safe default for AGX Xavier
+# (8-core CPU). Lower this to 4 if you see OOM during compile.
+llama_cpp_build_jobs: 8
+
+# Whether to install the full set of llama.cpp utilities, or just
+# the inference engine + bench + server. Keep it minimal by default.
+llama_cpp_install_minimal: true
+
+# apt packages required to build (used inside the dustynv container).
+llama_cpp_build_deps:
+  - build-essential
+  - cmake
+  - git
+  - libcurl4-openssl-dev
+
+# apt packages required at RUNTIME on the host so the installed
+# llama.cpp binaries can find CUDA 11.4 shared libs. The build
+# itself runs inside the dustynv container (which has its own CUDA),
+# but once the binaries are copied to /usr/local/bin/ they need the
+# host's libcudart/libcublas/etc. These come from the NVIDIA CUDA
+# apt repo (multiverse on Ubuntu 20.04 aarch64).
+llama_cpp_runtime_deps:
+  - cuda-cudart-11-4
+  - cuda-libraries-11-4

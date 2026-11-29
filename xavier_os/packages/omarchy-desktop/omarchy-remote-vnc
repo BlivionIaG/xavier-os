@@ -1,0 +1,164 @@
+#!/bin/bash
+
+# omarchy:summary=Serve the Hyprland session over VNC (wayvnc), on a private screen when no monitor is attached
+# omarchy:args=run|enable|disable|status|setup-tcp [--output <name>] [--mode <WxH@R>] [--fps <n>] [--listen <address>]
+
+# A VNC path for remote clients that are not Hyprland machines (gliff, in the
+# default set, is Omarchy's own remote desktop and needs Hyprland on both ends).
+# wayvnc captures one Hyprland output and encodes on the CPU, which suits a
+# Jetson whose GPU the compositor cannot use.
+#
+# With no monitor attached, `run` first creates a headless Hyprland output
+# (the recipe of omacom/omarchy discussion #1284) and captures that. The
+# listener is a unix socket in the runtime directory, owned by this user alone:
+# reach it through ssh, which also authenticates and encrypts,
+#   ssh -L 5900:/run/user/$UID/omarchy-vnc.sock user@host     then VNC to localhost:5900
+# A TCP listener needs `setup-tcp` first, which writes a TLS certificate and a
+# password. The headless output is never removed: removing an output under a
+# live cursor-capture session can abort Hyprland (omacom/gliff docs).
+
+set -uo pipefail
+
+output=VNC-1
+mode=1920x1080@30
+fps=30
+listen="unix:${XDG_RUNTIME_DIR:-/run/user/$UID}/omarchy-vnc.sock"
+config_dir=${XDG_CONFIG_HOME:-$HOME/.config}/wayvnc
+service=omarchy-remote-vnc.service
+flag=toggles/remote-vnc
+
+usage() {
+  cat >&2 <<'USAGE'
+Usage: omarchy-remote-vnc run [--output NAME] [--mode WxH@R] [--fps N] [--listen ADDRESS]
+       omarchy-remote-vnc enable | disable | status
+       omarchy-remote-vnc setup-tcp
+USAGE
+  exit 1
+}
+
+die() {
+  echo "omarchy-remote-vnc: $*" >&2
+  exit 1
+}
+
+state_flag() {
+  echo "${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/$flag"
+}
+
+# Apply a monitor rule through Hyprland's Lua API, or the legacy keyword on a
+# Hyprland that still takes one.
+set_monitor() {
+  hyprctl eval "hl.monitor({ output = \"$1\", mode = \"$2\", position = \"auto\", scale = 1 })" >/dev/null 2>&1 ||
+    hyprctl keyword monitor "$1,$2,auto,1" >/dev/null 2>&1
+}
+
+# Names of the outputs Hyprland drives, one per line.
+output_names() {
+  hyprctl -j monitors 2>/dev/null | jq -r '.[].name'
+}
+
+# The Hyprland instance to talk to, when the caller is outside the session
+# (ssh): the newest lock file under the runtime directory.
+find_instance() {
+  [[ -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]] && return 0
+  local runtime=${XDG_RUNTIME_DIR:-/run/user/$UID} lock newest=
+  for lock in "$runtime"/hypr/*/hyprland.lock; do
+    [[ -e $lock ]] || continue
+    [[ -z $newest || $lock -nt $newest ]] && newest=$lock
+  done
+  [[ -n $newest ]] || return 1
+  HYPRLAND_INSTANCE_SIGNATURE=$(basename "$(dirname "$newest")")
+  export HYPRLAND_INSTANCE_SIGNATURE XDG_RUNTIME_DIR=$runtime
+}
+
+run() {
+  while (($#)); do
+    case $1 in
+      --output) output=${2:?--output needs a name}; shift 2 ;;
+      --mode) mode=${2:?--mode needs WxH@R}; shift 2 ;;
+      --fps) fps=${2:?--fps needs a number}; shift 2 ;;
+      --listen) listen=${2:?--listen needs an address}; shift 2 ;;
+      *) usage ;;
+    esac
+  done
+
+  command -v wayvnc >/dev/null || die "wayvnc is not installed"
+  find_instance || die "no running Hyprland session"
+
+  local auth_args=()
+  case $listen in
+    unix:*) rm -f "${listen#unix:}" ;;
+    *)
+      [[ -f $config_dir/config ]] || die "a TCP listener needs authentication: run 'omarchy-remote-vnc setup-tcp' first"
+      auth_args=(-C "$config_dir/config")
+      ;;
+  esac
+
+  # A physical monitor is mirrored as it is; with none, serve a private screen.
+  local physical
+  physical=$(output_names | grep -v '^HEADLESS-' | grep -vxF "$output" | head -n 1)
+  if [[ -n $physical ]]; then
+    output=$physical
+  elif ! output_names | grep -qxF "$output"; then
+    hyprctl output create headless "$output" >/dev/null 2>&1 || die "could not create the headless output $output"
+    set_monitor "$output" "$mode" || die "could not set $output to $mode"
+  fi
+  # built after the output is known: with a physical monitor attached $output is that monitor, not VNC-1
+  local args=(-o "$output" -f "$fps" --render-cursor "${auth_args[@]}")
+
+  echo "omarchy-remote-vnc: capturing $output, listening on $listen" >&2
+  exec wayvnc "${args[@]}" "$listen"
+}
+
+setup_tcp() {
+  command -v openssl >/dev/null || die "openssl is not installed"
+  local password
+  install -d -m 700 "$config_dir"
+  openssl req -x509 -newkey rsa:3072 -nodes -days 3650 -subj "/CN=$(hostname)" \
+    -keyout "$config_dir/key.pem" -out "$config_dir/cert.pem" 2>/dev/null || die "could not create the TLS certificate"
+  password=$(head -c 24 /dev/urandom | base64 | tr -d '/+=' | head -c 20)
+  (
+    umask 077
+    cat >"$config_dir/config" <<CONF
+enable_auth=true
+username=$USER
+password=$password
+private_key_file=$config_dir/key.pem
+certificate_file=$config_dir/cert.pem
+CONF
+  )
+  chmod 600 "$config_dir/key.pem" "$config_dir/config"
+  echo "TLS and password authentication written to $config_dir/config"
+  echo "user: $USER"
+  echo "password: $password"
+  echo "Listen with: omarchy-remote-vnc run --listen 127.0.0.1:5900   (or 0.0.0.0:5900 for the network)"
+}
+
+status() {
+  local state=stopped
+  pgrep -u "$UID" -x wayvnc >/dev/null && state=running
+  echo "wayvnc: $state"
+  if [[ -e $(state_flag) ]]; then echo "service: enabled ($service)"; else echo "service: disabled"; fi
+  if find_instance; then
+    echo "outputs: $(output_names | paste -sd' ')"
+  else
+    echo "outputs: no running Hyprland session"
+  fi
+  echo "ssh -L 5900:${XDG_RUNTIME_DIR:-/run/user/$UID}/omarchy-vnc.sock $USER@$(hostname)   then VNC to localhost:5900"
+  [[ $state == running ]]
+}
+
+case ${1:-} in
+  run) shift; run "$@" ;;
+  enable)
+    mkdir -p "$(dirname "$(state_flag)")" && touch "$(state_flag)"
+    systemctl --user enable --now "$service"
+    ;;
+  disable)
+    rm -f "$(state_flag)"
+    systemctl --user disable --now "$service"
+    ;;
+  status) status ;;
+  setup-tcp) setup_tcp ;;
+  *) usage ;;
+esac

@@ -1,0 +1,81 @@
+From: Xavier OS <noreply@invalid>
+Subject: [PATCH] tegra-drm: VIC/NVDEC/NVENC/NVJPG: fail the probe instead of looping when the clock rate table is bogus
+
+The engines' *_devfreq_init() build an OPP table with
+    while (rate <= max_rate) { dev_pm_opp_add(dev, rate, 0); rate += margin; }
+from three clk_round_rate() calls. clk_round_rate() returns a negative errno (a huge unsigned value) when the
+clock cannot round (power domain off, BPMP refusing, unknown clock on an SoC the code was never run on), and
+margin is 0 when the clock has a single rate. Either way the loop never ends: dev_pm_opp_add() of an existing
+rate just returns -EEXIST, so the modprobe hangs in the kernel with the CPU spinning and the display/render
+node never registers. On T194 with mainline BPMP/clk this code has never run.
+
+Reject min/max errors, max < min, margin 0 and margin > max with -EINVAL and a message. The engine probe then
+fails cleanly and the skip_engines parameter of patch 0300 is the way around it.
+
+See docs/research/omarchy-port/24-display-plus-cuda.md.
+
+---
+--- a/drivers/gpu/drm/tegra/vic.c
++++ b/drivers/gpu/drm/tegra/vic.c
+@@ -205,6 +205,13 @@ static int vic_devfreq_init(struct vic *vic)
+ 	struct devfreq_dev_profile *devfreq_profile;
+ 	struct devfreq *devfreq;
+ 
++	if (IS_ERR_VALUE(max_rate) || IS_ERR_VALUE(min_rate) ||
++	    max_rate < min_rate || margin == 0 || margin > max_rate) {
++		dev_err(vic->dev, "bad clock rate table: min %lu max %lu margin %lu\n",
++			min_rate, max_rate, margin);
++		return -EINVAL;
++	}
++
+ 	while (rate <= max_rate) {
+ 		dev_pm_opp_add(vic->dev, rate, 0);
+ 		rate += margin;
+--- a/drivers/gpu/drm/tegra/nvdec.c
++++ b/drivers/gpu/drm/tegra/nvdec.c
+@@ -295,6 +295,13 @@ static int nvdec_devfreq_init(struct nvdec *nvdec)
+ 	struct devfreq_dev_profile *devfreq_profile;
+ 	struct devfreq *devfreq;
+ 
++	if (IS_ERR_VALUE(max_rate) || IS_ERR_VALUE(min_rate) ||
++	    max_rate < min_rate || margin == 0 || margin > max_rate) {
++		dev_err(nvdec->dev, "bad clock rate table: min %lu max %lu margin %lu\n",
++			min_rate, max_rate, margin);
++		return -EINVAL;
++	}
++
+ 	while (rate <= max_rate) {
+ 		dev_pm_opp_add(nvdec->dev, rate, 0);
+ 		rate += margin;
+--- a/drivers/gpu/drm/tegra/nvenc.c
++++ b/drivers/gpu/drm/tegra/nvenc.c
+@@ -188,6 +188,13 @@ static int nvenc_devfreq_init(struct nvenc *nvenc)
+ 	struct devfreq_dev_profile *devfreq_profile;
+ 	struct devfreq *devfreq;
+ 
++	if (IS_ERR_VALUE(max_rate) || IS_ERR_VALUE(min_rate) ||
++	    max_rate < min_rate || margin == 0 || margin > max_rate) {
++		dev_err(nvenc->dev, "bad clock rate table: min %lu max %lu margin %lu\n",
++			min_rate, max_rate, margin);
++		return -EINVAL;
++	}
++
+ 	while (rate <= max_rate) {
+ 		dev_pm_opp_add(nvenc->dev, rate, 0);
+ 		rate += margin;
+--- a/drivers/gpu/drm/tegra/nvjpg.c
++++ b/drivers/gpu/drm/tegra/nvjpg.c
+@@ -185,6 +185,13 @@ static int nvjpg_devfreq_init(struct nvjpg *nvjpg)
+ 	struct devfreq_dev_profile *devfreq_profile;
+ 	struct devfreq *devfreq;
+ 
++	if (IS_ERR_VALUE(max_rate) || IS_ERR_VALUE(min_rate) ||
++	    max_rate < min_rate || margin == 0 || margin > max_rate) {
++		dev_err(nvjpg->dev, "bad clock rate table: min %lu max %lu margin %lu\n",
++			min_rate, max_rate, margin);
++		return -EINVAL;
++	}
++
+ 	while (rate <= max_rate) {
+ 		dev_pm_opp_add(nvjpg->dev, rate, 0);
+ 		rate += margin;

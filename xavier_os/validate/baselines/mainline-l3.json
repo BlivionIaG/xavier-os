@@ -1,0 +1,17 @@
+{
+  "_comment": "Entry arch-mainline-L3 (planned, E3): gpu-profile kernel 6.18.63-xavier1-gpu + out-of-tree nvgpu/nvmap/host1x (report 16). Only the values already fixed by the build are set; the label does not exist yet, the cmdline is E2's until report 16 section 3 stages it. GPU numbers stay in the stock baseline until E4/E5 measure them.",
+  "kernel.release": "6.18.63-xavier1-gpu",
+  "kernel.taint_allowed_mask": 4096,
+  "kernel.cmdline_expect": "root=PARTUUID=@{boot.app_partuuid} rw rootwait rootfstype=ext4 console=ttyTCU0,115200n8 net.ifnames=0 efi=noruntime",
+  "kernel.cmdline_forbid": "video=efifb:off",
+  "kernel.modules_dirs": "5.10.216-tegra 6.18.63-xavier1 6.18.63-xavier1-gpu",
+  "dt.model": "NVIDIA Jetson AGX Xavier Developer Kit",
+  "boot.root_partuuid": "@{boot.app_partuuid}",
+  "boot.root_dev": "nvme0n1p1",
+  "net.addr_assign_type": "3",
+  "emc.rate_hz": "1331200000",
+  "emc.pin_mhz": 1331,
+  "cpu.online": "0-7",
+  "services.extra": "xavier-emc-pin.service",
+  "services.failed_allowed": "nvpmodel.service"
+}

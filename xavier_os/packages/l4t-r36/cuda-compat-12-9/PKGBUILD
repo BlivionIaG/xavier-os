@@ -1,0 +1,24 @@
+# Maintainer: xavier_os <local>
+#
+# NVIDIA CUDA compat 12.9 (linux-aarch64 redistributable archive, https://developer.download.nvidia.com/compute/cuda/redist/): a user-mode libcuda.so.1
+# 12.9 over the R36.5.2 Jetson driver stack. OPTIONAL A-B variant on E3 (xavier-userland-select: R36_CUDA_COMPAT=12.9); jetson-nixos pairs
+# 12.9 libcuda with R36 on Xavier. Installed under /usr/local/cuda-12.9/compat and NEVER added to /etc/ld.so.conf.d.
+# The archive's LICENSE (NVIDIA CUDA Toolkit EULA) is packaged. redistrib_12.9.1.json (sha256 8335301010b0...) lists this exact archive.
+pkgname=cuda-compat-12-9
+pkgver=12.9.40580548
+pkgrel=1
+pkgdesc='CUDA 12.9 forward-compat driver libs (libcuda 12.9 over the R36.5.2 Jetson driver stack), Jetson aarch64'
+arch=(aarch64)
+url='https://docs.nvidia.com/deploy/cuda-compatibility/'
+license=(LicenseRef-NVIDIA-CUDA)
+depends=(l4t-r36-core glibc)
+options=(!strip !debug !lto !emptydirs)
+_ar=cuda_compat-linux-aarch64-${pkgver}-archive
+source=("https://developer.download.nvidia.com/compute/cuda/redist/cuda_compat/linux-aarch64/$_ar.tar.xz")
+sha256sums=('c03fe18b9d23881f068ac97b45001a47778f83d2361728427a3f92b551b1c898')
+
+package() {
+  install -d "$pkgdir/usr/local/cuda-12.9"
+  cp -a "$srcdir/$_ar/compat" "$pkgdir/usr/local/cuda-12.9/compat"
+  install -Dm644 "$srcdir/$_ar/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

@@ -1,0 +1,37 @@
+SPDX-FileCopyrightText: 2026 xavier-os contributors
+SPDX-License-Identifier: GPL-2.0-only
+
+Subject: [PATCH] drm: allow DRM_IOCTL_MODE_DESTROY_DUMB on render nodes (handle delete only)
+
+Problem (docs/research/omarchy-port/30-stabilization-kernel.md, L5 test boot 2026-11-13): Hyprland/aquamarine hands Mesa's llvmpipe
+(kms_swrast, src/gallium/winsys/sw/kms-dri/kms_dri_sw_winsys.c) a render-node fd (/dev/dri/renderD128). For every scanout buffer Mesa
+imports the dma-buf with PRIME_FD_TO_HANDLE on that fd and, when it is done, deletes the handle with DRM_IOCTL_MODE_DESTROY_DUMB
+(kms_sw_displaytarget_destroy(), unconditionally, also for imported handles). DESTROY_DUMB is not DRM_RENDER_ALLOW, so on a render node
+it fails with EACCES: strace of Hyprland over three 1080p<->720p round trips shows 22 EACCES of 40 imports. The handle stays in the
+file's prime table, which keeps a reference on the dma-buf and the GEM object, so every swapchain buffer is kept alive until the compositor
+exits: -106 MiB of the 512 MiB CMA pool per 3 round trips (-120 MiB per 1080p->4K30->1080p), identical on 6.18.63-xavier1-gpu and
+-xavier2-gpu (which fixed the other, kernel-side half: the OOT gem.c pin reference, patch 0405). Any compositor session exhausts
+cma=512M after ~4 mode changes.
+
+Fix: DRM_IOCTL_MODE_DESTROY_DUMB gets DRM_RENDER_ALLOW. drm_mode_destroy_dumb() only does drm_gem_handle_delete() on a handle the caller's
+own file already owns: exactly what DRM_IOCTL_GEM_CLOSE (already DRM_RENDER_ALLOW) does, so it grants nothing GEM_CLOSE does not. DRM_IOCTL_
+MODE_CREATE_DUMB and MAP_DUMB are NOT changed: render clients still cannot allocate dumb (CMA) memory, which was Daniel Vetter's objection
+to the rejected 2021 proposal that made CREATE and DESTROY render-allowed (dri-devel, "drm: set DRM_RENDER_ALLOW flag on DRM_IOCTL_MODE_
+CREATE/DESTROY_DUMB ioctls", 2021-06-10/11: "dumb buffers are for kms scanout only ... allocate CMA memory"). Android's common kernel carries
+the CREATE+DESTROY variant downstream. drm_mode_destroy_dumb() still returns -ENOSYS for drivers without dumb_create.
+
+The proper fix is in Mesa (use drmCloseBufferHandle()/GEM_CLOSE for imported handles); this patch is the downstream stop-gap until the Mesa
+package carries it. Not upstreamed. Test: tests/disp2x.sh DISP-32 (CmaFree drift <= 16 MiB over 3 round trips) and the strace count of
+DESTROY_DUMB errors (0 expected).
+---
+--- a/drivers/gpu/drm/drm_ioctl.c
++++ b/drivers/gpu/drm/drm_ioctl.c
+@@ -688,7 +688,7 @@ static const struct drm_ioctl_desc drm_ioctls[] = {
+ 	DRM_IOCTL_DEF(DRM_IOCTL_MODE_DIRTYFB, drm_mode_dirtyfb_ioctl, DRM_MASTER),
+ 	DRM_IOCTL_DEF(DRM_IOCTL_MODE_CREATE_DUMB, drm_mode_create_dumb_ioctl, 0),
+ 	DRM_IOCTL_DEF(DRM_IOCTL_MODE_MAP_DUMB, drm_mode_mmap_dumb_ioctl, 0),
+-	DRM_IOCTL_DEF(DRM_IOCTL_MODE_DESTROY_DUMB, drm_mode_destroy_dumb_ioctl, 0),
++	DRM_IOCTL_DEF(DRM_IOCTL_MODE_DESTROY_DUMB, drm_mode_destroy_dumb_ioctl, DRM_RENDER_ALLOW),
+ 	DRM_IOCTL_DEF(DRM_IOCTL_MODE_OBJ_GETPROPERTIES, drm_mode_obj_get_properties_ioctl, 0),
+ 	DRM_IOCTL_DEF(DRM_IOCTL_MODE_OBJ_SETPROPERTY, drm_mode_obj_set_property_ioctl, DRM_MASTER),
+ 	DRM_IOCTL_DEF(DRM_IOCTL_MODE_CURSOR2, drm_mode_cursor2_ioctl, DRM_MASTER),

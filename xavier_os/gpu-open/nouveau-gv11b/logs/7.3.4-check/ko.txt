@@ -1,0 +1,4 @@
+-rw-r--r--. 1 ubuntu ubuntu 23769136 Nov 11 21:43 /work/tree/linux-7.3.4/drivers/gpu/drm/nouveau/nouveau.ko
+   text	   data	    bss	    dec	    hex	filename
+1915568	 111509	    612	2027689	 1ef0a9	/work/tree/linux-7.3.4/drivers/gpu/drm/nouveau/nouveau.ko
+4ecc6cb8c2b0b862645d2c6bd59c10758b10ed629359eeea1d597a1efbe1db41  /work/tree/linux-7.3.4/drivers/gpu/drm/nouveau/nouveau.ko

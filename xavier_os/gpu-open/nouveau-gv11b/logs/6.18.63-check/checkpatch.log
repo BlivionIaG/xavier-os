@@ -1,0 +1,13 @@
+ERROR:MISSING_SIGN_OFF: Missing Signed-off-by: line(s)
+
+total: 1 errors, 0 warnings, 44 lines checked
+ERROR:TRAILING_STATEMENTS: trailing statements should be on next line
+#82: FILE: drivers/gpu/drm/nouveau/nvkm/engine/device/base.c:3269:
++		case 0x150: device->card_type = GV100; break;
+
+ERROR:MISSING_SIGN_OFF: Missing Signed-off-by: line(s)
+
+total: 2 errors, 0 warnings, 57 lines checked
+ERROR:MISSING_SIGN_OFF: Missing Signed-off-by: line(s)
+
+total: 1 errors, 0 warnings, 26 lines checked

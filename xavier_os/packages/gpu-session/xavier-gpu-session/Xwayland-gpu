@@ -1,0 +1,10 @@
+#!/bin/bash
+# Xwayland wrapper for the GPU session (report 33 §14, C1), installed as /opt/xavier-gpu/bin/Xwayland and found by Hyprland through PATH
+# (session/env.sh prepends /opt/xavier-gpu/bin when `touch ~/.local/share/xavier-gpu/xwayland-glamor`).
+# It starts the real Xwayland with NVIDIA's EGL as the only vendor and the patched egl-gbm external platform (variant `gbm`), so glamor
+# runs on the GV11B (EGL_PLATFORM_GBM_KHR on the NVIDIA GBM device). Without it glamor falls back to software ("failed to setup GBM backend").
+# X11 GL clients are NOT affected: GLX stays on Mesa (llvmpipe), EGL-on-X11 does not exist on this driver (report 33 §14).
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "$here/../session/env.sh"
+gpuc_env_client "${GPUC_XWAYLAND_VARIANT:-wayland+gbm}"
+exec /usr/bin/Xwayland "$@"

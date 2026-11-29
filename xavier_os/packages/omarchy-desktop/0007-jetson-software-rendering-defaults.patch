@@ -1,0 +1,108 @@
+From 62a08ff0bfaf0c49f8ec39b307170443cb5081dd Mon Sep 17 00:00:00 2001
+From: OmarchyDesktop <omarchydesktop@xavier.local>
+Date: Wed, 11 Nov 2026 17:30:13 +0100
+Subject: [PATCH] Start a Jetson session without animations, transparency and
+ the screensaver
+
+A Jetson's GPU has no Mesa driver: Hyprland and every OpenGL client render on
+the CPU (llvmpipe). The software-rendering probe added upstream turns
+animations, blur and shadows off once a session is up, but only after a
+reload and with the first config load drawing them; and nothing there
+covers transparency, which on a CPU renderer costs a framebuffer read per
+blended window, or the screensaver, which redraws full screen at 120 fps.
+
+install/user/hardware/jetson-software-rendering.sh does what
+vm-no-animations.sh does for a VM (the no-animations and window-opaque
+toggles, placed before any session exists) and also turns the screensaver
+off. Each is one toggle away from coming back.
+---
+ install/user/all.sh                           |  1 +
+ .../hardware/jetson-software-rendering.sh     | 17 ++++++++
+ .../shell.d/jetson-software-rendering-test.sh | 39 +++++++++++++++++++
+ 3 files changed, 57 insertions(+)
+ create mode 100644 install/user/hardware/jetson-software-rendering.sh
+ create mode 100755 test/shell.d/jetson-software-rendering-test.sh
+
+diff --git a/install/user/all.sh b/install/user/all.sh
+index 20efe55..e98db8e 100644
+--- a/install/user/all.sh
++++ b/install/user/all.sh
+@@ -13,6 +13,7 @@ run_logged "$OMARCHY_INSTALL/user/hardware/qualcomm/video-decode.sh"
+ run_logged "$OMARCHY_INSTALL/user/hardware/qualcomm/camera.sh"
+ run_logged "$OMARCHY_INSTALL/user/hardware/fix-nouveau-cursor.sh"
+ run_logged "$OMARCHY_INSTALL/user/hardware/vm-no-animations.sh"
++run_logged "$OMARCHY_INSTALL/user/hardware/jetson-software-rendering.sh"
+ 
+ run_logged "$OMARCHY_INSTALL/user/default-keyring.sh"
+ run_logged "$OMARCHY_INSTALL/user/mise.sh"
+diff --git a/install/user/hardware/jetson-software-rendering.sh b/install/user/hardware/jetson-software-rendering.sh
+new file mode 100644
+index 0000000..3639ff2
+--- /dev/null
++++ b/install/user/hardware/jetson-software-rendering.sh
+@@ -0,0 +1,17 @@
++# A Jetson's GPU has no Mesa driver, so Hyprland and every client that draws
++# with OpenGL render on the CPU (llvmpipe), and what costs the GPU nothing on
++# other machines costs cores here. Start the session the way a VM install
++# does, without animations and with opaque windows, and without the
++# screensaver, whose terminal animation redraws the whole screen up to 120
++# times a second. omarchy-toggle-animations, Appearance > Windows > Window
++# Opacity and omarchy-toggle-screensaver bring each one back.
++#
++# This runs before any Hyprland session exists, so place the flags directly
++# rather than through the commands, which reload Hyprland.
++if omarchy-hw-aarch64-jetson; then
++  echo "Detected a Jetson, which renders on the CPU. Turning off animations, transparency and the screensaver."
++  mkdir -p "$HOME/.local/state/omarchy/toggles/hypr"
++  cp "$OMARCHY_PATH/default/hypr/toggles/no-animations.lua" "$HOME/.local/state/omarchy/toggles/hypr/"
++  cp "$OMARCHY_PATH/default/hypr/toggles/window-opaque.lua" "$HOME/.local/state/omarchy/toggles/hypr/"
++  touch "$HOME/.local/state/omarchy/toggles/screensaver-off"
++fi
+diff --git a/test/shell.d/jetson-software-rendering-test.sh b/test/shell.d/jetson-software-rendering-test.sh
+new file mode 100755
+index 0000000..4ecd8e9
+--- /dev/null
++++ b/test/shell.d/jetson-software-rendering-test.sh
+@@ -0,0 +1,39 @@
++#!/bin/bash
++
++set -euo pipefail
++
++source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/base-test.sh"
++
++require_platform_fixtures "the Jetson's software-rendering defaults"
++
++tmp=$(mktemp -d)
++trap 'rm -rf "$tmp"' EXIT
++export OMARCHY_PATH="$ROOT"
++export PATH="$ROOT/bin:$PATH"
++
++# A Jetson starts without animations, transparency and the screensaver; any
++# other ARM machine, and a machine that cannot be told, keeps all three.
++toggles=.local/state/omarchy/toggles
++for platform in aarch64-jetson aarch64 x86; do
++  fake_platform "$tmp/$platform" "$platform"
++  mkdir -p "$tmp/home-$platform"
++  OMARCHY_PROC_ROOT="$tmp/$platform/proc" PATH="$tmp/$platform/bin:$ROOT/bin:$PATH" HOME="$tmp/home-$platform" \
++    bash "$ROOT/install/user/hardware/jetson-software-rendering.sh" >/dev/null
++  home=$tmp/home-$platform/$toggles
++  if [[ $platform == "aarch64-jetson" ]]; then
++    [[ -f $home/hypr/no-animations.lua ]] || fail "a Jetson install turns animations off"
++    [[ -f $home/hypr/window-opaque.lua ]] || fail "a Jetson install starts with opaque windows"
++    [[ -f $home/screensaver-off ]] || fail "a Jetson install turns the screensaver off"
++    HOME="$tmp/home-$platform" omarchy-toggle-enabled screensaver-off || fail "omarchy-toggle-enabled sees the Jetson's screensaver flag"
++    HOME="$tmp/home-$platform" omarchy-hyprland-toggle-enabled no-animations || fail "omarchy-hyprland-toggle-enabled sees the Jetson's animation flag"
++  else
++    [[ ! -e $home ]] || fail "$platform keeps its animations, transparency and screensaver"
++  fi
++done
++pass "a Jetson install starts without animations, transparency and the screensaver"
++
++# The leaf is part of the user setup, after the VM one.
++grep -n 'user/hardware/jetson-software-rendering.sh' "$ROOT/install/user/all.sh" >/dev/null || fail "install/user/all.sh runs the Jetson leaf"
++(( $(grep -n 'user/hardware/vm-no-animations.sh' "$ROOT/install/user/all.sh" | cut -d: -f1) < $(grep -n 'user/hardware/jetson-software-rendering.sh' "$ROOT/install/user/all.sh" | cut -d: -f1) )) ||
++  fail "the Jetson leaf runs after the VM one"
++pass "the user setup runs the Jetson software-rendering leaf"
+-- 
+2.55.0
+

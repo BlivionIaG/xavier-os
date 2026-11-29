@@ -1,0 +1,12 @@
+# A clean Arch Linux ARM rootfs for the install test: the same pinned base as
+# Dockerfile.builder, with the sandbox workaround and a full upgrade, and
+# nothing else (no base-devel, no git, no sudo).
+#   docker build --platform linux/arm64 -t xavier-omarchy-clean -f Dockerfile.clean .
+FROM menci/archlinuxarm@sha256:0a3d8d3fd20fac254dca6bfb67be99a74db1743ccbc77503762a8b3f2e2d0c8f
+
+RUN sed -i 's/^#\?\s*DisableSandbox.*//; s/^\[options\]/[options]\nDisableSandbox/' /etc/pacman.conf \
+ && sed -i 's/^DownloadUser.*//' /etc/pacman.conf \
+ && pacman-key --init && pacman-key --populate archlinuxarm \
+ && pacman -Syu --noconfirm \
+ && pacman -Scc --noconfirm \
+ && rm -rf /var/cache/pacman/pkg/*
