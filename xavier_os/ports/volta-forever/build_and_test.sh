@@ -7,7 +7,7 @@ set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 UPSTREAM_URL=${VF_UPSTREAM_URL:-https://github.com/BlivionIaG/volta-forever.git}
-UPSTREAM_COMMIT="e9cb537609fcc820ab04196db0f3ea4cf46de735"
+UPSTREAM_COMMIT="184a917916a72271dc6fb358d9211096e6c4b3bc"
 PATCH_FILE="$SCRIPT_DIR/patches/0001-aarch64-xavier-sm72-cuda126.patch"
 BUILD_DIR=${VF_BUILD_DIR:-/tmp/vf-xavier-build}
 INSTALL_PREFIX=${VF_INSTALL_PREFIX:-/opt/volta-forever}
@@ -44,6 +44,8 @@ fi
 
 cargo test --workspace
 bash scripts/build.sh
+bash scripts/build-forwarders.sh
+install -m 755 "$BUILD_DIR/scripts/vf" "$BUILD_DIR/dist/bin/vf"
 
 VF_DIST="$BUILD_DIR/dist" bash "$SCRIPT_DIR/test_xavier_sm72.sh"
 

@@ -1,0 +1,1250 @@
+diff --git a/docs/KERNEL_COMPAT.md b/docs/KERNEL_COMPAT.md
+index 3bbb38d9..e980a0e9 100644
+--- a/docs/KERNEL_COMPAT.md
++++ b/docs/KERNEL_COMPAT.md
+@@ -21,6 +21,7 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
+ | `fb_is_primary_device()` → `video_is_primary_device()` in `<asm/video.h>` | declaration in `asm/video.h` (**6.9**); before it `vga_default_device()` | `ga10x_adapter.c` (via `NV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE` from `kernel-open/Kbuild`) |
+ | `pci_resize_resource(..., exclude_bars)` | declaration in `pci.h` (6.19, backported to 6.18 stable), else **6.19** / `UTS_UBUNTU_RELEASE_ABI` | `pci_adapter.c` ×2 (via `NV_RS_PCI_RESIZE_EXCLUDE_BARS` from `kernel-open/Kbuild`) |
+ | `drm_driver.date` (field removed) | **6.14** | `nvidia-drm/nvidia_rs_drm.c` |
++| `platform_driver.remove` (`int` → `void`) | **6.11** | `nvidia/platform_driver.c` |
+ 
+ - Host-fixture builds (`NV_RS_*_HOST_FIXTURE`) do not pull `<linux/version.h>`. `tests/irq-mock/irq_mock.h` and `tests/rom-fw-mock/rom_fw_mock.h` define `LINUX_VERSION_CODE 0` and `KERNEL_VERSION(a,b,c)` so the guards preprocess cleanly on the host-fixture side.
+ 
+diff --git a/kernel-open/Kbuild b/kernel-open/Kbuild
+index 25515992..59caeda9 100644
+--- a/kernel-open/Kbuild
++++ b/kernel-open/Kbuild
+@@ -7,7 +7,7 @@ endif
+ nvidia_rs_modeset-y := nvidia-modeset/nvidia_rs_modeset.o
+ nvidia_rs_drm-y := nvidia-drm/nvidia_rs_drm.o
+ nvidia_rs_peermem-y := nvidia-peermem/nvidia_rs_peermem.o
+-nvidia_rs-y := nvidia/diagnostic.o nvidia/rmapi_node.o nvidia/uvm_node.o nvidia/uvm_iface_exports.o nvidia/modeset_iface_exports.o nvidia/pci_driver.o nvidia/gpu_owner.o nvidia/pci_adapter.o nvidia/ga10x_adapter.o nvidia/dma_adapter.o nvidia/dmabuf_p2p.o nvidia/hwmon_adapter.o nvidia/irq_adapter.o nvidia/clock_adapter.o nvidia/clock_store_adapter.o nvidia/registry_adapter.o nvidia/software_manager_adapter.o nvidia/nano_timer_adapter.o nvidia/event_work_adapter.o nvidia/scheduling_adapter.o nvidia/thread_adapter.o nvidia/thread_state_adapter.o nvidia/memory_copy.o nvidia/rom_buffer.o nvidia/rom_fw_adapter.o nvidia/rom_acpi_adapter.o nvidia/rust-core.o
++nvidia_rs-y := nvidia/diagnostic.o nvidia/rmapi_node.o nvidia/uvm_node.o nvidia/uvm_iface_exports.o nvidia/modeset_iface_exports.o nvidia/pci_driver.o nvidia/platform_driver.o nvidia/gpu_owner.o nvidia/pci_adapter.o nvidia/ga10x_adapter.o nvidia/dma_adapter.o nvidia/dmabuf_p2p.o nvidia/hwmon_adapter.o nvidia/irq_adapter.o nvidia/clock_adapter.o nvidia/clock_store_adapter.o nvidia/registry_adapter.o nvidia/software_manager_adapter.o nvidia/nano_timer_adapter.o nvidia/event_work_adapter.o nvidia/scheduling_adapter.o nvidia/thread_adapter.o nvidia/thread_state_adapter.o nvidia/memory_copy.o nvidia/rom_buffer.o nvidia/rom_fw_adapter.o nvidia/rom_acpi_adapter.o nvidia/rust-core.o
+ # Record Kbuild command metadata for modpost, as with shipped binary objects.
+ # Kernels with CONFIG_DEBUG_INFO_BTF encode the linked module with pahole, which
+ # cannot recode rustc's DWARF: it fails with "tag__recode_dwarf_type: couldn't
+diff --git a/kernel-open/nvidia/pci_driver.c b/kernel-open/nvidia/pci_driver.c
+index 2c6a2b59..9d062f60 100644
+--- a/kernel-open/nvidia/pci_driver.c
++++ b/kernel-open/nvidia/pci_driver.c
+@@ -9,6 +9,7 @@
+ #include <linux/string.h>
+ #include "pci_adapter.h"
+ #include "pci_driver.h"
++#include "platform_driver.h"
+ #include "gpu_owner.h"
+ #include "rmapi_node.h"
+ #include "hwmon_adapter.h"
+@@ -429,11 +430,20 @@ int nv_rs_pci_driver_register(void)
+     error = nv_rs_gpu_owner_queue_init();
+     if (error) return error;
+     error = pci_register_driver(&nv_rs_driver);
+-    if (error) nv_rs_gpu_owner_queue_destroy();
++    if (error) {
++        nv_rs_gpu_owner_queue_destroy();
++        return error;
++    }
++    error = nv_rs_platform_driver_register();
++    if (error) {
++        pci_unregister_driver(&nv_rs_driver);
++        nv_rs_gpu_owner_queue_destroy();
++    }
+     return error;
+ }
+ void nv_rs_pci_driver_unregister(void)
+ {
++    nv_rs_platform_driver_unregister();
+     pci_unregister_driver(&nv_rs_driver);
+     /* External GPU leases pin the module. Base-only removal may queue cleanup
+      * during exit; the owner queue waits for every pending timer/worker owner. */
+diff --git a/kernel-open/nvidia/platform_driver.c b/kernel-open/nvidia/platform_driver.c
+new file mode 100644
+index 00000000..46c6dc7e
+--- /dev/null
++++ b/kernel-open/nvidia/platform_driver.c
+@@ -0,0 +1,689 @@
++// SPDX-License-Identifier: MIT
++/* Opt-in Tegra194 internal GV11B (0x15b, nvidia,gv11b) platform driver shim. */
++#ifdef NV_RS_PLATFORM_HOST_FIXTURE
++#include <limits.h>
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++typedef int32_t s32;
++typedef uint32_t u32;
++typedef uint64_t u64;
++typedef uint64_t resource_size_t;
++#define __iomem
++#define __init
++#define __exit
++#ifndef ENOENT
++#define ENOENT 2
++#endif
++#ifndef EIO
++#define EIO 5
++#endif
++#ifndef ENXIO
++#define ENXIO 6
++#endif
++#ifndef ENOMEM
++#define ENOMEM 12
++#endif
++#ifndef ENODEV
++#define ENODEV 19
++#endif
++#ifndef EINVAL
++#define EINVAL 22
++#endif
++#ifndef ERANGE
++#define ERANGE 34
++#endif
++#ifndef U32_MAX
++#define U32_MAX UINT32_MAX
++#endif
++#ifndef GFP_KERNEL
++#define GFP_KERNEL 0
++#endif
++#ifndef IORESOURCE_MEM
++#define IORESOURCE_MEM 0x00000200U
++#endif
++#define DMA_BIT_MASK(bits) ((bits) == 64 ? UINT64_MAX : ((1ULL << (bits)) - 1ULL))
++#define READ_ONCE(v) (v)
++#define WRITE_ONCE(v, n) ((v) = (n))
++#define IS_ERR(ptr) ((uintptr_t)(ptr) >= (uintptr_t)-4095L)
++#define PTR_ERR(ptr) ((int)(intptr_t)(ptr))
++#define ERR_PTR(err) ((void *)(intptr_t)(err))
++#ifndef container_of
++#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
++#endif
++#define of_match_ptr(x) (x)
++#define module_param(name, type, perm)
++#define MODULE_PARM_DESC(name, desc)
++#define dev_info(dev, fmt, ...) ((void)(dev))
++#define dev_warn(dev, fmt, ...) ((void)(dev))
++#define dev_err(dev, fmt, ...) ((void)(dev))
++#define pr_info(fmt, ...) ((void)0)
++#define LINUX_VERSION_CODE 0x070306
++#define KERNEL_VERSION(a, b, c) (((a) << 16) + ((b) << 8) + (c))
++typedef uint8_t u8;
++typedef uint16_t u16;
++#include "platform_driver.h"
++#include "rmapi_node.h"
++
++struct kref { unsigned int count; };
++static inline void kref_init(struct kref *k) { k->count = 1; }
++static inline void kref_get(struct kref *k) { k->count++; }
++static inline int kref_put(struct kref *k, void (*release)(struct kref *))
++{
++    if (k->count > 0 && --k->count == 0) {
++        release(k);
++        return 1;
++    }
++    return 0;
++}
++
++struct mutex { int locked; };
++static inline void mutex_init(struct mutex *m) { m->locked = 0; }
++static inline void mutex_lock(struct mutex *m) { m->locked = 1; }
++static inline void mutex_unlock(struct mutex *m) { m->locked = 0; }
++
++struct of_device_id { const char *compatible; };
++struct resource { resource_size_t start; resource_size_t end; unsigned long flags; };
++static inline resource_size_t resource_size(const struct resource *r)
++{
++    return (r && r->end >= r->start) ? (r->end - r->start + 1) : 0;
++}
++struct device { u64 dma_mask; bool pm_enabled; int pm_usage; };
++struct clk { int enabled; };
++struct reset_control { int deasserted; };
++struct platform_device {
++    const char *name;
++    struct device dev;
++    struct resource res[2];
++    int num_resources;
++    int irqs[2];
++    int num_irqs;
++    void *drvdata;
++    struct clk *clk_gpu;
++    struct clk *clk_pwr;
++    struct clk *clk_fuse;
++    struct reset_control *rst_gpu;
++    void *mmio_bar0;
++    void *mmio_bar1;
++    int fail_dma_bits_gt;
++};
++struct device_driver {
++    const char *name;
++    const struct of_device_id *of_match_table;
++};
++struct platform_driver {
++    int (*probe)(struct platform_device *);
++    void (*remove)(struct platform_device *);
++    struct device_driver driver;
++};
++
++static void *nv_rs_mock_alloc(size_t sz);
++static void nv_rs_mock_free(void *p);
++#define kzalloc(sz, flags) ((void)(flags), nv_rs_mock_alloc(sz))
++#define kfree(p) nv_rs_mock_free(p)
++static inline void *platform_get_drvdata(const struct platform_device *pdev) { return pdev->drvdata; }
++static inline void platform_set_drvdata(struct platform_device *pdev, void *d) { pdev->drvdata = d; }
++static inline struct resource *platform_get_resource(struct platform_device *pdev,
++                                                     unsigned int type, unsigned int num)
++{
++    if ((int)num >= pdev->num_resources)
++        return NULL;
++    if ((pdev->res[num].flags & type) != type)
++        return NULL;
++    return &pdev->res[num];
++}
++static inline void __iomem *devm_ioremap_resource(struct device *dev, const struct resource *r)
++{
++    struct platform_device *pdev = (struct platform_device *)((char *)dev - offsetof(struct platform_device, dev));
++    if (!r)
++        return ERR_PTR(-EINVAL);
++    if (r == &pdev->res[0])
++        return pdev->mmio_bar0 ? pdev->mmio_bar0 : ERR_PTR(-ENOMEM);
++    if (r == &pdev->res[1])
++        return pdev->mmio_bar1 ? pdev->mmio_bar1 : ERR_PTR(-ENOMEM);
++    return ERR_PTR(-EINVAL);
++}
++static inline int dma_set_mask_and_coherent(struct device *dev, u64 mask)
++{
++    struct platform_device *pdev = (struct platform_device *)((char *)dev - offsetof(struct platform_device, dev));
++    if (pdev->fail_dma_bits_gt > 0 && mask > DMA_BIT_MASK(pdev->fail_dma_bits_gt))
++        return -EIO;
++    dev->dma_mask = mask;
++    return 0;
++}
++static inline struct clk *devm_clk_get_optional(struct device *dev, const char *id)
++{
++    struct platform_device *pdev = (struct platform_device *)((char *)dev - offsetof(struct platform_device, dev));
++    if (!id)
++        return NULL;
++    if (id[0] == 'g') return pdev->clk_gpu;
++    if (id[0] == 'p') return pdev->clk_pwr;
++    if (id[0] == 'f') return pdev->clk_fuse;
++    return NULL;
++}
++static inline int clk_prepare_enable(struct clk *c) { if (c) c->enabled++; return 0; }
++static inline void clk_disable_unprepare(struct clk *c) { if (c && c->enabled > 0) c->enabled--; }
++static inline struct reset_control *devm_reset_control_get_optional(struct device *dev, const char *id)
++{
++    struct platform_device *pdev = (struct platform_device *)((char *)dev - offsetof(struct platform_device, dev));
++    (void)id;
++    return pdev->rst_gpu;
++}
++static inline int reset_control_deassert(struct reset_control *r) { if (r) r->deasserted = 1; return 0; }
++static inline int reset_control_assert(struct reset_control *r) { if (r) r->deasserted = 0; return 0; }
++static inline void pm_runtime_enable(struct device *dev) { dev->pm_enabled = true; }
++static inline void pm_runtime_disable(struct device *dev) { dev->pm_enabled = false; }
++static inline int pm_runtime_resume_and_get(struct device *dev) { dev->pm_usage++; return 0; }
++static inline void pm_runtime_put_sync(struct device *dev) { if (dev->pm_usage > 0) dev->pm_usage--; }
++static inline int platform_get_irq(struct platform_device *pdev, unsigned int num)
++{
++    if ((int)num >= pdev->num_irqs) return -ENXIO;
++    return pdev->irqs[num];
++}
++static inline int platform_get_irq_optional(struct platform_device *pdev, unsigned int num)
++{
++    if ((int)num >= pdev->num_irqs) return -ENXIO;
++    return pdev->irqs[num];
++}
++static inline u32 readl(const volatile void __iomem *addr)
++{
++    return *(const volatile u32 *)addr;
++}
++static inline void writel(u32 val, volatile void __iomem *addr)
++{
++    *(volatile u32 *)addr = val;
++}
++static int nv_rs_mock_plat_registered;
++static inline int platform_driver_register(struct platform_driver *drv)
++{
++    (void)drv;
++    nv_rs_mock_plat_registered++;
++    return 0;
++}
++static inline void platform_driver_unregister(struct platform_driver *drv)
++{
++    (void)drv;
++    if (nv_rs_mock_plat_registered > 0)
++        nv_rs_mock_plat_registered--;
++}
++static int nv_rs_mock_rmapi_registered;
++static struct nv_rs_rmapi_gpu_desc nv_rs_mock_rmapi_desc;
++static int (*nv_rs_mock_rmapi_read32)(void *cookie, u64 offset, u32 *value);
++static void (*nv_rs_mock_rmapi_release)(void *cookie);
++static void *nv_rs_mock_rmapi_cookie;
++int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
++{
++    if (!desc)
++        return -EINVAL;
++    nv_rs_mock_rmapi_desc = *desc;
++    nv_rs_mock_rmapi_registered++;
++    return 0;
++}
++int nv_rs_rmapi_node_gpu_reader_by_bdf(u32 domain, u8 bus, u8 slot,
++                                       int (*read32)(void *cookie, u64 offset, u32 *value),
++                                       void (*release)(void *cookie), void *cookie)
++{
++    if (!nv_rs_mock_rmapi_registered || domain != NV_RS_PLAT_DOMAIN ||
++        bus != NV_RS_PLAT_BUS || slot != NV_RS_PLAT_SLOT)
++        return -ENOENT;
++    nv_rs_mock_rmapi_read32 = read32;
++    nv_rs_mock_rmapi_release = release;
++    nv_rs_mock_rmapi_cookie = cookie;
++    return 0;
++}
++void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot)
++{
++    void (*rel)(void *) = nv_rs_mock_rmapi_release;
++    void *cookie = nv_rs_mock_rmapi_cookie;
++    if (domain != NV_RS_PLAT_DOMAIN || bus != NV_RS_PLAT_BUS || slot != NV_RS_PLAT_SLOT)
++        return;
++    nv_rs_mock_rmapi_read32 = NULL;
++    nv_rs_mock_rmapi_release = NULL;
++    nv_rs_mock_rmapi_cookie = NULL;
++    if (nv_rs_mock_rmapi_registered > 0)
++        nv_rs_mock_rmapi_registered--;
++    if (rel)
++        rel(cookie);
++}
++#else
++#include <linux/clk.h>
++#include <linux/dma-mapping.h>
++#include <linux/io.h>
++#include <linux/ioport.h>
++#include <linux/kernel.h>
++#include <linux/kref.h>
++#include <linux/module.h>
++#include <linux/moduleparam.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
++#include <linux/reset.h>
++#include <linux/slab.h>
++#include <linux/version.h>
++#include "platform_driver.h"
++#include "rmapi_node.h"
++#endif
++
++#define NV_RS_PMC_BOOT_0_OFF  0x0U
++#define NV_RS_PMC_BOOT_42_OFF 0xa00U
++#define NV_RS_PLAT_MIN_BAR0   0xa04U
++
++static bool tegra_gv11b = false;
++module_param(tegra_gv11b, bool, 0400);
++MODULE_PARM_DESC(tegra_gv11b,
++                 "Opt-in Tegra194 internal GV11B (nvidia,gv11b) platform device binding (default: 0)");
++
++struct nv_rs_platform_gpu {
++    struct kref refcount;
++    struct platform_device *pdev;
++    void __iomem *bar0;
++    resource_size_t bar0_phys;
++    resource_size_t bar0_len;
++    void __iomem *bar1;
++    resource_size_t bar1_phys;
++    resource_size_t bar1_len;
++    struct clk *clk_gpu;
++    struct clk *clk_pwr;
++    struct clk *clk_fuse;
++    struct reset_control *rst_gpu;
++    int irq_stall;
++    int irq_nonstall;
++    unsigned int dma_bits;
++    u32 boot0;
++    u32 boot42;
++    struct mutex access;
++    bool pm_active;
++    bool clk_gpu_on;
++    bool clk_pwr_on;
++    bool clk_fuse_on;
++    bool reset_deasserted;
++    bool rmapi_registered;
++    bool removed;
++};
++
++#ifdef NV_RS_PLATFORM_HOST_FIXTURE
++static struct nv_rs_platform_gpu nv_rs_mock_gpu_slot;
++static bool nv_rs_mock_gpu_in_use;
++static void *nv_rs_mock_alloc(size_t sz)
++{
++    unsigned char *p = (unsigned char *)&nv_rs_mock_gpu_slot;
++    size_t i;
++
++    if (nv_rs_mock_gpu_in_use || sz > sizeof(nv_rs_mock_gpu_slot))
++        return NULL;
++    for (i = 0; i < sizeof(nv_rs_mock_gpu_slot); i++)
++        p[i] = 0;
++    nv_rs_mock_gpu_in_use = true;
++    return &nv_rs_mock_gpu_slot;
++}
++static void nv_rs_mock_free(void *p)
++{
++    if (p == &nv_rs_mock_gpu_slot)
++        nv_rs_mock_gpu_in_use = false;
++}
++#endif
++
++static bool platform_driver_registered;
++
++static void nv_rs_platform_free(struct kref *ref)
++{
++    struct nv_rs_platform_gpu *g = container_of(ref, struct nv_rs_platform_gpu, refcount);
++    kfree(g);
++}
++
++static int nv_rs_platform_rmapi_read32(void *cookie, u64 offset, u32 *value)
++{
++    return nv_rs_platform_read32((struct nv_rs_platform_gpu *)cookie, offset, value);
++}
++
++static void nv_rs_platform_rmapi_release(void *cookie)
++{
++    struct nv_rs_platform_gpu *g = (struct nv_rs_platform_gpu *)cookie;
++    if (g)
++        kref_put(&g->refcount, nv_rs_platform_free);
++}
++
++static void nv_rs_platform_quiesce(struct nv_rs_platform_gpu *g)
++{
++    struct device *dev;
++
++    if (!g || !g->pdev)
++        return;
++    dev = &g->pdev->dev;
++
++    if (g->reset_deasserted && g->rst_gpu) {
++        reset_control_assert(g->rst_gpu);
++        g->reset_deasserted = false;
++    }
++    if (g->clk_fuse_on) {
++        clk_disable_unprepare(g->clk_fuse);
++        g->clk_fuse_on = false;
++    }
++    if (g->clk_pwr_on) {
++        clk_disable_unprepare(g->clk_pwr);
++        g->clk_pwr_on = false;
++    }
++    if (g->clk_gpu_on) {
++        clk_disable_unprepare(g->clk_gpu);
++        g->clk_gpu_on = false;
++    }
++    if (g->pm_active) {
++        pm_runtime_put_sync(dev);
++        pm_runtime_disable(dev);
++        g->pm_active = false;
++    }
++}
++
++bool nv_rs_platform_is_removed(struct nv_rs_platform_gpu *g)
++{
++    return !g || READ_ONCE(g->removed);
++}
++
++int nv_rs_platform_read32(struct nv_rs_platform_gpu *g, u64 offset, u32 *value)
++{
++    int err = 0;
++
++    if (!g || !value)
++        return -EINVAL;
++    if ((offset & 3ULL) != 0)
++        return -EINVAL;
++    if (g->bar0_len < 4 || offset > (u64)(g->bar0_len - 4))
++        return -ERANGE;
++
++    mutex_lock(&g->access);
++    if (nv_rs_platform_is_removed(g))
++        err = -ENODEV;
++    else
++        *value = readl((const volatile char __iomem *)g->bar0 + offset);
++    mutex_unlock(&g->access);
++    return err;
++}
++
++int nv_rs_platform_write32(struct nv_rs_platform_gpu *g, u64 offset, u32 value)
++{
++    int err = 0;
++
++    if (!g)
++        return -EINVAL;
++    if ((offset & 3ULL) != 0)
++        return -EINVAL;
++    if (g->bar0_len < 4 || offset > (u64)(g->bar0_len - 4))
++        return -ERANGE;
++
++    mutex_lock(&g->access);
++    if (nv_rs_platform_is_removed(g))
++        err = -ENODEV;
++    else
++        writel(value, (volatile char __iomem *)g->bar0 + offset);
++    mutex_unlock(&g->access);
++    return err;
++}
++
++int nv_rs_platform_bar0_info(struct nv_rs_platform_gpu *g, u64 *physical, u64 *bytes)
++{
++    if (!g || !physical || !bytes)
++        return -EINVAL;
++    if (nv_rs_platform_is_removed(g))
++        return -ENODEV;
++    *physical = (u64)g->bar0_phys;
++    *bytes = (u64)g->bar0_len;
++    return 0;
++}
++
++u32 nv_rs_platform_boot0(const struct nv_rs_platform_gpu *g)
++{
++    return g ? g->boot0 : 0U;
++}
++
++u32 nv_rs_platform_boot42(const struct nv_rs_platform_gpu *g)
++{
++    return g ? g->boot42 : 0U;
++}
++
++int nv_rs_platform_irq_stall(const struct nv_rs_platform_gpu *g)
++{
++    return g ? g->irq_stall : -ENODEV;
++}
++
++int nv_rs_platform_irq_nonstall(const struct nv_rs_platform_gpu *g)
++{
++    return g ? g->irq_nonstall : -ENODEV;
++}
++
++unsigned int nv_rs_platform_dma_bits(const struct nv_rs_platform_gpu *g)
++{
++    return g ? g->dma_bits : 0U;
++}
++
++static int nv_rs_platform_probe(struct platform_device *pdev)
++{
++    struct device *dev = &pdev->dev;
++    struct nv_rs_platform_gpu *g;
++    struct resource *res0;
++    struct resource *res1;
++    int err;
++
++    if (!tegra_gv11b)
++        return -ENODEV;
++
++    res0 = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++    if (!res0 || resource_size(res0) < NV_RS_PLAT_MIN_BAR0)
++        return -ENXIO;
++
++    g = kzalloc(sizeof(*g), GFP_KERNEL);
++    if (!g)
++        return -ENOMEM;
++
++    kref_init(&g->refcount);
++    g->pdev = pdev;
++    mutex_init(&g->access);
++    g->bar0_phys = res0->start;
++    g->bar0_len = resource_size(res0);
++    g->bar0 = devm_ioremap_resource(dev, res0);
++    if (IS_ERR(g->bar0)) {
++        err = PTR_ERR(g->bar0);
++        goto fail_alloc;
++    }
++
++    res1 = platform_get_resource(pdev, IORESOURCE_MEM, 1);
++    if (res1 && resource_size(res1) > 0) {
++        g->bar1_phys = res1->start;
++        g->bar1_len = resource_size(res1);
++        g->bar1 = devm_ioremap_resource(dev, res1);
++        if (IS_ERR(g->bar1)) {
++            err = PTR_ERR(g->bar1);
++            goto fail_alloc;
++        }
++    }
++
++    if (!dma_set_mask_and_coherent(dev, DMA_BIT_MASK(40)))
++        g->dma_bits = 40;
++    else if (!dma_set_mask_and_coherent(dev, DMA_BIT_MASK(36)))
++        g->dma_bits = 36;
++    else if (!dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32)))
++        g->dma_bits = 32;
++    else {
++        err = -EIO;
++        goto fail_alloc;
++    }
++
++    g->clk_gpu = devm_clk_get_optional(dev, "gpu");
++    if (IS_ERR(g->clk_gpu)) {
++        err = PTR_ERR(g->clk_gpu);
++        goto fail_alloc;
++    }
++    g->clk_pwr = devm_clk_get_optional(dev, "pwr");
++    if (IS_ERR(g->clk_pwr)) {
++        err = PTR_ERR(g->clk_pwr);
++        goto fail_alloc;
++    }
++    g->clk_fuse = devm_clk_get_optional(dev, "fuse");
++    if (IS_ERR(g->clk_fuse)) {
++        err = PTR_ERR(g->clk_fuse);
++        goto fail_alloc;
++    }
++    g->rst_gpu = devm_reset_control_get_optional(dev, "gpu");
++    if (IS_ERR(g->rst_gpu)) {
++        err = PTR_ERR(g->rst_gpu);
++        goto fail_alloc;
++    }
++
++    pm_runtime_enable(dev);
++    err = pm_runtime_resume_and_get(dev);
++    if (err < 0) {
++        pm_runtime_disable(dev);
++        goto fail_alloc;
++    }
++    g->pm_active = true;
++
++    if (g->clk_gpu) {
++        err = clk_prepare_enable(g->clk_gpu);
++        if (err)
++            goto fail_power;
++        g->clk_gpu_on = true;
++    }
++    if (g->clk_pwr) {
++        err = clk_prepare_enable(g->clk_pwr);
++        if (err)
++            goto fail_power;
++        g->clk_pwr_on = true;
++    }
++    if (g->clk_fuse) {
++        err = clk_prepare_enable(g->clk_fuse);
++        if (err)
++            goto fail_power;
++        g->clk_fuse_on = true;
++    }
++    if (g->rst_gpu) {
++        err = reset_control_deassert(g->rst_gpu);
++        if (err)
++            goto fail_power;
++        g->reset_deasserted = true;
++    }
++
++    g->irq_stall = platform_get_irq(pdev, 0);
++    if (g->irq_stall < 0) {
++        err = g->irq_stall;
++        goto fail_power;
++    }
++    g->irq_nonstall = platform_get_irq_optional(pdev, 1);
++
++    g->boot0 = readl((const volatile char __iomem *)g->bar0 + NV_RS_PMC_BOOT_0_OFF);
++    g->boot42 = readl((const volatile char __iomem *)g->bar0 + NV_RS_PMC_BOOT_42_OFF);
++    if (g->boot0 == U32_MAX || g->boot42 == U32_MAX ||
++        !nv_rs_platform_is_gv11b(g->boot42)) {
++        dev_err(dev, "unexpected platform GPU identity boot0=0x%08x boot42=0x%08x\n",
++                g->boot0, g->boot42);
++        err = -ENODEV;
++        goto fail_power;
++    }
++
++    platform_set_drvdata(pdev, g);
++    {
++        u16 chip_dev = (u16)((g->boot42 >> 20) & NV_RS_GV11B_BOOT42_CHIP_MASK);
++        struct nv_rs_rmapi_gpu_desc rmapi_desc = {
++            .dev = dev,
++            .domain = NV_RS_PLAT_DOMAIN,
++            .bus = NV_RS_PLAT_BUS,
++            .slot = NV_RS_PLAT_SLOT,
++            .function = NV_RS_PLAT_FUNC,
++            .vendor = NV_RS_GV11B_PCI_VENDOR,
++            .device = chip_dev ? chip_dev : NV_RS_GV11B_PCI_DEVICE,
++            .subsystem_vendor = NV_RS_GV11B_PCI_VENDOR,
++            .subsystem = chip_dev ? chip_dev : NV_RS_GV11B_PCI_DEVICE,
++            .revision = (u8)(g->boot0 & 0xffU),
++            .irq = (g->irq_stall > 0) ? (u32)g->irq_stall : 0U,
++            .bar0 = (u64)g->bar0_phys,
++            .bar0_size = (u64)g->bar0_len,
++            .bar1 = (u64)g->bar1_phys,
++            .bar1_size = (u64)g->bar1_len,
++            .boot0 = g->boot0,
++        };
++        int rmapi_err = nv_rs_rmapi_node_gpu_add_desc(&rmapi_desc);
++        if (rmapi_err < 0) {
++            dev_warn(dev, "nvidia_rs: GV11B not listed on RM API control node (%d)\n",
++                     rmapi_err);
++        } else {
++            g->rmapi_registered = true;
++            kref_get(&g->refcount);
++            if (nv_rs_rmapi_node_gpu_reader_by_bdf(NV_RS_PLAT_DOMAIN, NV_RS_PLAT_BUS,
++                                                   NV_RS_PLAT_SLOT,
++                                                   nv_rs_platform_rmapi_read32,
++                                                   nv_rs_platform_rmapi_release, g) != 0) {
++                kref_put(&g->refcount, nv_rs_platform_free);
++            }
++        }
++    }
++    dev_info(dev,
++             "nvidia_rs: GV11B platform probe boot0=0x%08x boot42=0x%08x dma=%u-bit irq=%d\n",
++             g->boot0, g->boot42, g->dma_bits, g->irq_stall);
++    return 0;
++
++fail_power:
++    nv_rs_platform_quiesce(g);
++fail_alloc:
++    kref_put(&g->refcount, nv_rs_platform_free);
++    return err;
++}
++
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0)
++static void nv_rs_platform_remove(struct platform_device *pdev)
++#else
++static int nv_rs_platform_remove(struct platform_device *pdev)
++#endif
++{
++    struct nv_rs_platform_gpu *g = platform_get_drvdata(pdev);
++
++    if (g) {
++        mutex_lock(&g->access);
++        WRITE_ONCE(g->removed, true);
++        mutex_unlock(&g->access);
++        platform_set_drvdata(pdev, NULL);
++        if (g->rmapi_registered)
++            nv_rs_rmapi_node_gpu_remove_by_bdf(NV_RS_PLAT_DOMAIN, NV_RS_PLAT_BUS,
++                                               NV_RS_PLAT_SLOT);
++        nv_rs_platform_quiesce(g);
++        kref_put(&g->refcount, nv_rs_platform_free);
++    }
++#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 11, 0)
++    return 0;
++#endif
++}
++
++static const struct of_device_id nv_rs_platform_of_match[] = {
++    { .compatible = "nvidia,gv11b" },
++    { /* sentinel */ }
++};
++/* No MODULE_DEVICE_TABLE(of, ...): opt-in only (tegra_gv11b=1), never competes with nvgpu. */
++
++static struct platform_driver nv_rs_platform_driver = {
++    .probe = nv_rs_platform_probe,
++    .remove = nv_rs_platform_remove,
++    .driver = {
++        .name = "nvidia_rs_gv11b",
++        .of_match_table = of_match_ptr(nv_rs_platform_of_match),
++    },
++};
++
++int nv_rs_platform_driver_register(void)
++{
++    int err;
++
++    if (!tegra_gv11b)
++        return 0;
++
++    err = platform_driver_register(&nv_rs_platform_driver);
++    if (!err)
++        platform_driver_registered = true;
++    return err;
++}
++
++void nv_rs_platform_driver_unregister(void)
++{
++    if (!platform_driver_registered)
++        return;
++
++    platform_driver_unregister(&nv_rs_platform_driver);
++    platform_driver_registered = false;
++}
+diff --git a/kernel-open/nvidia/platform_driver.h b/kernel-open/nvidia/platform_driver.h
+new file mode 100644
+index 00000000..01e3e466
+--- /dev/null
++++ b/kernel-open/nvidia/platform_driver.h
+@@ -0,0 +1,39 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef NV_RS_PLATFORM_DRIVER_H
++#define NV_RS_PLATFORM_DRIVER_H
++#ifndef NV_RS_PLATFORM_HOST_FIXTURE
++#include <linux/types.h>
++#else
++#include <stdbool.h>
++#include <stdint.h>
++#endif
++
++#define NV_RS_GV11B_BOOT42_CHIP_MASK 0x3ffU
++#define NV_RS_GV11B_BOOT42_CHIP_ID   0x15bU
++#define NV_RS_PLAT_DOMAIN            0xffffU
++#define NV_RS_PLAT_BUS               0U
++#define NV_RS_PLAT_SLOT              0U
++#define NV_RS_PLAT_FUNC              0U
++#define NV_RS_GV11B_PCI_VENDOR       0x10deU
++#define NV_RS_GV11B_PCI_DEVICE       0x015bU
++
++struct nv_rs_platform_gpu;
++
++int nv_rs_platform_driver_register(void);
++void nv_rs_platform_driver_unregister(void);
++
++static inline bool nv_rs_platform_is_gv11b(u32 boot42)
++{
++    return ((boot42 >> 20) & NV_RS_GV11B_BOOT42_CHIP_MASK) == NV_RS_GV11B_BOOT42_CHIP_ID;
++}
++
++bool nv_rs_platform_is_removed(struct nv_rs_platform_gpu *g);
++int nv_rs_platform_read32(struct nv_rs_platform_gpu *g, u64 offset, u32 *value);
++int nv_rs_platform_write32(struct nv_rs_platform_gpu *g, u64 offset, u32 value);
++int nv_rs_platform_bar0_info(struct nv_rs_platform_gpu *g, u64 *physical, u64 *bytes);
++u32 nv_rs_platform_boot0(const struct nv_rs_platform_gpu *g);
++u32 nv_rs_platform_boot42(const struct nv_rs_platform_gpu *g);
++int nv_rs_platform_irq_stall(const struct nv_rs_platform_gpu *g);
++int nv_rs_platform_irq_nonstall(const struct nv_rs_platform_gpu *g);
++unsigned int nv_rs_platform_dma_bits(const struct nv_rs_platform_gpu *g);
++#endif
+diff --git a/kernel-open/nvidia/rmapi_node.c b/kernel-open/nvidia/rmapi_node.c
+index 81d7421f..3d8f08ff 100644
+--- a/kernel-open/nvidia/rmapi_node.c
++++ b/kernel-open/nvidia/rmapi_node.c
+@@ -490,8 +490,12 @@ struct nv_rs_rmapi_gpu_node {
+     void (*release)(void *cookie);
+     void *cookie;
+     struct nv_rs_gpu_owner *owner;
++    struct device *dev;
+     struct pci_dev *pdev;
+     u32 gpu_id;
++    u16 device_id;
++    u32 irq;
++    bool is_platform;
+     atomic_t runtime_start_users;
+     atomic_t idle_pstate_mode;
+     atomic64_t idle_pstate_transitions;
+@@ -843,16 +847,17 @@ static const char *nv_rs_tensor_fp32_rate_str(int rate)
+ static int nv_rs_proc_gpu_info_show(struct seq_file *m, void *v)
+ {
+     struct nv_rs_rmapi_gpu_node *node = m->private;
+-    u16 did = node && node->pdev ? node->pdev->device : 0;
+-    u32 irq = node && node->pdev ? node->pdev->irq : 0;
++    u16 did = node ? (node->pdev ? node->pdev->device : node->device_id) : 0;
++    u32 irq = node ? (node->pdev ? node->pdev->irq : node->irq) : 0;
+     int rate = node ? atomic_read(&node->tensor_fp32_rate) : 0;
++    bool is_platform = node && node->is_platform;
+ 
+     (void)v;
+     seq_printf(m, "Model: \t\t NVIDIA GPU (0x%04x)\n", did);
+     seq_printf(m, "IRQ:   \t\t %u\n", irq);
+     seq_printf(m, "Bus Location: \t %s\n", node ? node->bdf : "unknown");
+     seq_printf(m, "Device Minor: \t %d\n", node ? node->minor_index : -1);
+-    seq_puts(m, "Bus Type: \t PCIe\n");
++    seq_printf(m, "Bus Type: \t %s\n", is_platform ? "Platform" : "PCIe");
+     seq_puts(m, "DMA Size: \t 47 bits\n");
+     seq_puts(m, "DMA Mask: \t 0x7fffffffffff\n");
+     seq_printf(m, "Live PCI IRQ: \t %s\n", nv_rs_live_pci_irq() ? "Enabled" : "Disabled");
+@@ -1539,8 +1544,8 @@ struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id)
+     for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+         if (nv_rs_rmapi_gpu_nodes[i].live &&
+             nv_rs_rmapi_gpu_nodes[i].gpu_id == gpu_id &&
+-            nv_rs_rmapi_gpu_nodes[i].pdev) {
+-            dev = get_device(&nv_rs_rmapi_gpu_nodes[i].pdev->dev);
++            nv_rs_rmapi_gpu_nodes[i].dev) {
++            dev = get_device(nv_rs_rmapi_gpu_nodes[i].dev);
+             break;
+         }
+     }
+@@ -1558,8 +1563,7 @@ static bool nv_rs_rmapi_gpu_device_live(u32 gpu_id, struct device *dev)
+     for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+         if (nv_rs_rmapi_gpu_nodes[i].live &&
+             nv_rs_rmapi_gpu_nodes[i].gpu_id == gpu_id &&
+-            nv_rs_rmapi_gpu_nodes[i].pdev &&
+-            &nv_rs_rmapi_gpu_nodes[i].pdev->dev == dev) {
++            nv_rs_rmapi_gpu_nodes[i].dev == dev) {
+             live = true;
+             break;
+         }
+@@ -3224,22 +3228,25 @@ static struct miscdevice nv_rs_rmapi_device = {
+ 
+ /* Lists the GPU on the control node and creates its device node
+  * /dev/nvidia-rs-rmapi-gpu<minor>. Returns the minor number or a negative errno. */
+-int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
++int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
+ {
+-    struct nv_rs_rmapi_gpu gpu = {
+-        .domain = pci_domain_nr(pdev->bus), .bus = pdev->bus->number,
+-        .slot = PCI_SLOT(pdev->devfn), .function = PCI_FUNC(pdev->devfn),
+-        .vendor = pdev->vendor, .device = pdev->device, .irq = pdev->irq,
+-        .bar0 = pci_resource_start(pdev, 0), .bar0_size = pci_resource_len(pdev, 0),
+-        .bar1 = pci_resource_start(pdev, 1), .bar1_size = pci_resource_len(pdev, 1),
+-        .bar2 = pci_resource_start(pdev, 3), .bar2_size = pci_resource_len(pdev, 3),
+-        .subsystem_vendor = pdev->subsystem_vendor, .subsystem = pdev->subsystem_device,
+-        .revision = pdev->revision, .boot0 = boot0,
+-    };
++    struct nv_rs_rmapi_gpu gpu;
+     struct nv_rs_rmapi_gpu_node *node;
+     int minor, result;
+     if (!nv_rs_rmapi_state)
+         return -ENODEV;
++    if (!desc)
++        return -EINVAL;
++    gpu = (struct nv_rs_rmapi_gpu){
++        .domain = desc->domain, .bus = desc->bus,
++        .slot = desc->slot, .function = desc->function,
++        .vendor = desc->vendor, .device = desc->device, .irq = desc->irq,
++        .bar0 = desc->bar0, .bar0_size = desc->bar0_size,
++        .bar1 = desc->bar1, .bar1_size = desc->bar1_size,
++        .bar2 = desc->bar2, .bar2_size = desc->bar2_size,
++        .subsystem_vendor = desc->subsystem_vendor, .subsystem = desc->subsystem,
++        .revision = desc->revision, .boot0 = desc->boot0,
++    };
+     mutex_lock(&nv_rs_rmapi_lock);
+     minor = nv_rs_rmapi_gpu_add(nv_rs_rmapi_state, &gpu);
+     if (minor >= NV_RS_RMAPI_MAX_GPUS || (minor >= 0 && nv_rs_rmapi_gpu_nodes[minor].live)) {
+@@ -3265,20 +3272,29 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
+     {
+         unsigned long flags;
+         u32 gpu_id = (((u32)gpu.domain & 0xffffU) << 16) | ((u32)gpu.bus << 8) | (u32)gpu.slot;
++#ifdef CONFIG_PCI
++        struct pci_dev *pdev = (desc->dev && dev_is_pci(desc->dev)) ? to_pci_dev(desc->dev) : NULL;
++#else
++        struct pci_dev *pdev = NULL;
++#endif
+         node->generation = nv_rs_gpu_slot_activate((u32)minor, gpu_id,
+                                                    gpu.bar0, gpu.bar0_size,
+                                                    gpu.bar1, gpu.bar1_size);
+         spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
++        node->dev = desc->dev;
+         node->pdev = pdev;
+         node->gpu_id = gpu_id;
++        node->device_id = desc->device;
++        node->irq = desc->irq;
++        node->is_platform = desc->dev && !pdev;
+         atomic_set(&node->idle_pstate_mode, 0);
+         atomic64_set(&node->idle_pstate_transitions, 0);
+         atomic64_set(&node->idle_pstate_total_secs, 0);
+         atomic64_set(&node->power_cap_mw, 0);
+         atomic_set(&node->tensor_fp32_rate, 0);
+         /* GP100/GP104 use a dedicated BAR1 root in the opt-in legacy runtime. */
+-        node->pascal_userd_gpu = (boot0 >> 20 & 0x1ff) == 0x130 ||
+-                                (boot0 >> 20 & 0x1ff) == 0x134;
++        node->pascal_userd_gpu = (desc->boot0 >> 20 & 0x1ff) == 0x130 ||
++                                (desc->boot0 >> 20 & 0x1ff) == 0x134;
+         node->userd_runtime_live = false;
+         node->userd_pm_lost = false;
+         node->live = true;
+@@ -3287,15 +3303,21 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
+     mutex_unlock(&nv_rs_rmapi_lock);
+     result = misc_register(&node->misc);
+     if (result) {
++        unsigned long flags;
+         mutex_lock(&nv_rs_rmapi_lock);
+-        node->generation = nv_rs_gpu_slot_deactivate((u32)minor);
++        spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+         node->live = false;
++        node->userd_runtime_live = false;
++        node->dev = NULL;
++        node->pdev = NULL;
++        spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
++        node->generation = nv_rs_gpu_slot_deactivate((u32)minor);
+         nv_rs_rmapi_gpu_remove(nv_rs_rmapi_state, gpu.domain, gpu.bus, gpu.slot);
+         mutex_unlock(&nv_rs_rmapi_lock);
+         return result;
+     }
+     nv_rs_modeset_register_gpu(((gpu.domain & 0xffffU) << 16) | ((u32)gpu.bus << 8) | (u32)gpu.slot,
+-                               gpu.domain, gpu.bus, gpu.slot, gpu.function, &pdev->dev);
++                               gpu.domain, gpu.bus, gpu.slot, gpu.function, desc->dev);
+ #ifdef CONFIG_PROC_FS
+     if (nv_rs_proc_gpus) {
+         snprintf(node->bdf, sizeof(node->bdf), "%04x:%02x:%02x.%u",
+@@ -3376,16 +3398,40 @@ void nv_rs_rmapi_set_tensor_fp32_rate(u32 gpu_id, u8 rate)
+     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+ }
+ 
+-int nv_rs_rmapi_node_gpu_reader(struct pci_dev *pdev,
+-                                int (*read32)(void *cookie, u64 offset, u32 *value),
+-                                void (*release)(void *cookie), void *cookie)
++int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
++{
++    struct nv_rs_rmapi_gpu_desc desc = {
++        .dev = &pdev->dev,
++        .domain = pci_domain_nr(pdev->bus),
++        .bus = pdev->bus->number,
++        .slot = PCI_SLOT(pdev->devfn),
++        .function = PCI_FUNC(pdev->devfn),
++        .vendor = pdev->vendor,
++        .device = pdev->device,
++        .subsystem_vendor = pdev->subsystem_vendor,
++        .subsystem = pdev->subsystem_device,
++        .revision = pdev->revision,
++        .irq = pdev->irq,
++        .bar0 = pci_resource_start(pdev, 0),
++        .bar0_size = pci_resource_len(pdev, 0),
++        .bar1 = pci_resource_start(pdev, 1),
++        .bar1_size = pci_resource_len(pdev, 1),
++        .bar2 = pci_resource_start(pdev, 3),
++        .bar2_size = pci_resource_len(pdev, 3),
++        .boot0 = boot0,
++    };
++    return nv_rs_rmapi_node_gpu_add_desc(&desc);
++}
++
++int nv_rs_rmapi_node_gpu_reader_by_bdf(u32 domain, u8 bus, u8 slot,
++                                       int (*read32)(void *cookie, u64 offset, u32 *value),
++                                       void (*release)(void *cookie), void *cookie)
+ {
+     int minor;
+     if (!nv_rs_rmapi_state)
+         return -ENODEV;
+     mutex_lock(&nv_rs_rmapi_lock);
+-    minor = nv_rs_rmapi_gpu_minor(nv_rs_rmapi_state, pci_domain_nr(pdev->bus),
+-                                  pdev->bus->number, PCI_SLOT(pdev->devfn));
++    minor = nv_rs_rmapi_gpu_minor(nv_rs_rmapi_state, domain, bus, slot);
+     if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS && nv_rs_rmapi_gpu_nodes[minor].live) {
+         nv_rs_rmapi_gpu_nodes[minor].read32 = read32;
+         nv_rs_rmapi_gpu_nodes[minor].release = release;
+@@ -3398,6 +3444,16 @@ int nv_rs_rmapi_node_gpu_reader(struct pci_dev *pdev,
+     return minor;
+ }
+ 
++int nv_rs_rmapi_node_gpu_reader(struct pci_dev *pdev,
++                                int (*read32)(void *cookie, u64 offset, u32 *value),
++                                void (*release)(void *cookie), void *cookie)
++{
++    return nv_rs_rmapi_node_gpu_reader_by_bdf(pci_domain_nr(pdev->bus),
++                                              pdev->bus->number,
++                                              PCI_SLOT(pdev->devfn),
++                                              read32, release, cookie);
++}
++
+ int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)
+ {
+     int minor;
+@@ -3424,14 +3480,15 @@ static bool nv_rs_rmapi_node_start_idle(int minor)
+     return atomic_read(&nv_rs_rmapi_gpu_nodes[minor].runtime_start_users) == 0;
+ }
+ 
+-/* The PCI function is leaving. Files of its device node may still be open: they keep
++/* The GPU is leaving. Files of its device node may still be open: they keep
+  * working as files (their clients are freed at release), but the GPU is gone from the
+  * table, its devices are freed here and new opens fail. */
+-void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
++void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot)
+ {
+     void (*release)(void *cookie) = NULL;
+     void *cookie = NULL;
+     struct nv_rs_gpu_owner *owner = NULL;
++    struct device *dev = NULL;
+     u32 generation = 0;
+ #ifdef CONFIG_PROC_FS
+     struct proc_dir_entry *caps_dir = NULL;
+@@ -3440,14 +3497,14 @@ void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
+     if (!nv_rs_rmapi_state)
+         return;
+     mutex_lock(&nv_rs_rmapi_lock);
+-    minor = nv_rs_rmapi_gpu_minor(nv_rs_rmapi_state, pci_domain_nr(pdev->bus),
+-                                  pdev->bus->number, PCI_SLOT(pdev->devfn));
+-    nv_rs_rmapi_gpu_remove(nv_rs_rmapi_state, pci_domain_nr(pdev->bus), pdev->bus->number,
+-                           PCI_SLOT(pdev->devfn));
++    minor = nv_rs_rmapi_gpu_minor(nv_rs_rmapi_state, domain, bus, slot);
++    nv_rs_rmapi_gpu_remove(nv_rs_rmapi_state, domain, bus, slot);
+     if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS && nv_rs_rmapi_gpu_nodes[minor].live) {
+         unsigned long flags;
+         spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+         nv_rs_rmapi_gpu_nodes[minor].live = false;
++        dev = nv_rs_rmapi_gpu_nodes[minor].dev ? get_device(nv_rs_rmapi_gpu_nodes[minor].dev) : NULL;
++        nv_rs_rmapi_gpu_nodes[minor].dev = NULL;
+         nv_rs_rmapi_gpu_nodes[minor].pdev = NULL;
+         owner = nv_rs_rmapi_gpu_nodes[minor].owner;
+         nv_rs_rmapi_gpu_nodes[minor].owner = NULL;
+@@ -3475,8 +3532,11 @@ void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
+     }
+     if (owner)
+         nv_rs_gpu_owner_runtime_stop(owner);
+-    nv_rs_rmapi_allocs_unmap_dev(&pdev->dev);
+-    nv_rs_uvm_unmap_gpu_dev(&pdev->dev);
++    if (dev) {
++        nv_rs_rmapi_allocs_unmap_dev(dev);
++        nv_rs_uvm_unmap_gpu_dev(dev);
++        put_device(dev);
++    }
+     if (minor >= 0) {
+ #ifdef CONFIG_PROC_FS
+         if (nv_rs_rmapi_gpu_nodes[minor].proc_dir) {
+@@ -3488,12 +3548,18 @@ void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
+ #endif
+         misc_deregister(&nv_rs_rmapi_gpu_nodes[minor].misc);
+     }
+-    nv_rs_modeset_unregister_gpu((((u32)pci_domain_nr(pdev->bus) & 0xffffU) << 16) |
+-                                 ((u32)pdev->bus->number << 8) | (u32)PCI_SLOT(pdev->devfn));
++    nv_rs_modeset_unregister_gpu(((domain & 0xffffU) << 16) | ((u32)bus << 8) | (u32)slot);
+     if (release)
+         release(cookie);
+ }
+ 
++void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
++{
++    nv_rs_rmapi_node_gpu_remove_by_bdf(pci_domain_nr(pdev->bus),
++                                       pdev->bus->number,
++                                       PCI_SLOT(pdev->devfn));
++}
++
+ int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id)
+ {
+     u32 domain = (gpu_id >> 16) & 0xffffU;
+diff --git a/kernel-open/nvidia/rmapi_node.h b/kernel-open/nvidia/rmapi_node.h
+index 120771b6..2def0031 100644
+--- a/kernel-open/nvidia/rmapi_node.h
++++ b/kernel-open/nvidia/rmapi_node.h
+@@ -4,6 +4,28 @@
+ struct device;
+ struct pci_dev;
+ struct nv_rs_gpu_owner;
++
++/* Bus-agnostic GPU identity and BAR/IRQ descriptor for PCIe or SoC platform GPUs. */
++struct nv_rs_rmapi_gpu_desc {
++    struct device *dev;
++    u32 domain;
++    u8 bus;
++    u8 slot;
++    u8 function;
++    u16 vendor;
++    u16 device;
++    u16 subsystem_vendor;
++    u16 subsystem;
++    u8 revision;
++    u32 irq;
++    u64 bar0;
++    u64 bar0_size;
++    u64 bar1;
++    u64 bar1_size;
++    u64 bar2;
++    u64 bar2_size;
++    u32 boot0;
++};
+ /* RM API nodes of the Rust driver: the control node /dev/nvidia-rs-rmapi-ctl and one device
+  * node /dev/nvidia-rs-rmapi-gpu<minor> per listed GPU. They speak the escape protocol of the
+  * original's nodes as far as the implementation notes say; they do not use the original's
+@@ -22,7 +44,12 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0);
+ int nv_rs_rmapi_node_gpu_reader(struct pci_dev *pdev,
+                                 int (*read32)(void *cookie, u64 offset, u32 *value),
+                                 void (*release)(void *cookie), void *cookie);
++int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc);
++int nv_rs_rmapi_node_gpu_reader_by_bdf(u32 domain, u8 bus, u8 slot,
++                                       int (*read32)(void *cookie, u64 offset, u32 *value),
++                                       void (*release)(void *cookie), void *cookie);
+ int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner);
++void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot);
+ void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev);
+ void nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost);
+ void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume);
+diff --git a/tests/platform-mock/platform_fixture.c b/tests/platform-mock/platform_fixture.c
+new file mode 100644
+index 00000000..3e06b263
+--- /dev/null
++++ b/tests/platform-mock/platform_fixture.c
+@@ -0,0 +1,99 @@
++// SPDX-License-Identifier: MIT
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++
++#define NV_RS_PLATFORM_HOST_FIXTURE 1
++#include "platform_driver.c"
++
++int main(void) {
++    static u32 bar0[0x1000 / 4];
++    struct platform_device pdev;
++    struct clk c_gpu = {0}, c_pwr = {0}, c_fuse = {0};
++    struct reset_control rst = {0};
++    struct nv_rs_platform_gpu *g;
++    u32 val = 0;
++    u64 phys = 0, len = 0;
++
++    memset(&pdev, 0, sizeof(pdev));
++    pdev.name = "17000000.gpu";
++    pdev.res[0].start = 0x17000000ULL;
++    pdev.res[0].end = 0x17000fffULL;
++    pdev.res[0].flags = IORESOURCE_MEM;
++    pdev.num_resources = 1;
++    pdev.irqs[0] = 70;
++    pdev.irqs[1] = 71;
++    pdev.num_irqs = 2;
++    pdev.clk_gpu = &c_gpu;
++    pdev.clk_pwr = &c_pwr;
++    pdev.clk_fuse = &c_fuse;
++    pdev.rst_gpu = &rst;
++    pdev.mmio_bar0 = bar0;
++
++    bar0[0] = 0x15b000a2U;
++    bar0[0xa00 / 4] = 0x15b000a2U;
++
++    /* Default opt-in off: must neither register nor bind. */
++    assert(nv_rs_platform_driver_register() == 0);
++    assert(nv_rs_mock_plat_registered == 0);
++    assert(nv_rs_platform_probe(&pdev) == -ENODEV);
++
++    /* Enable tegra_gv11b=1 and probe GV11B. */
++    tegra_gv11b = true;
++    assert(nv_rs_platform_driver_register() == 0);
++    assert(nv_rs_mock_plat_registered == 1);
++    assert(nv_rs_platform_probe(&pdev) == 0);
++    g = (struct nv_rs_platform_gpu *)platform_get_drvdata(&pdev);
++    assert(g != NULL);
++    assert(nv_rs_platform_boot0(g) == 0x15b000a2U);
++    assert(nv_rs_platform_boot42(g) == 0x15b000a2U);
++    assert(nv_rs_platform_is_gv11b(nv_rs_platform_boot42(g)));
++    assert(nv_rs_platform_dma_bits(g) == 40U);
++    assert(nv_rs_platform_irq_stall(g) == 70);
++    assert(nv_rs_platform_irq_nonstall(g) == 71);
++    assert(c_gpu.enabled == 1 && c_pwr.enabled == 1 && c_fuse.enabled == 1);
++    assert(rst.deasserted == 1);
++    assert(pdev.dev.pm_enabled && pdev.dev.pm_usage == 1);
++    assert(nv_rs_platform_bar0_info(g, &phys, &len) == 0);
++    assert(phys == 0x17000000ULL && len == 0x1000ULL);
++    assert(nv_rs_mock_rmapi_registered == 1);
++    assert(nv_rs_mock_rmapi_desc.domain == NV_RS_PLAT_DOMAIN);
++    assert(nv_rs_mock_rmapi_desc.device == NV_RS_GV11B_PCI_DEVICE);
++    assert(nv_rs_mock_rmapi_desc.boot0 == 0x15b000a2U);
++    assert(nv_rs_mock_rmapi_desc.bar0 == 0x17000000ULL);
++    assert(nv_rs_mock_rmapi_read32 != NULL);
++    assert(nv_rs_mock_rmapi_read32(nv_rs_mock_rmapi_cookie, 0xa00, &val) == 0 && val == 0x15b000a2U);
++    assert(nv_rs_platform_write32(g, 0x100, 0x1234abcdU) == 0);
++    assert(nv_rs_platform_read32(g, 0x100, &val) == 0 && val == 0x1234abcdU);
++    assert(nv_rs_platform_read32(g, 0x101, &val) == -EINVAL);
++    assert(nv_rs_platform_read32(g, 0x1000, &val) == -ERANGE);
++
++    nv_rs_platform_remove(&pdev);
++    assert(nv_rs_mock_rmapi_registered == 0);
++    assert(nv_rs_mock_rmapi_read32 == NULL);
++    assert(!nv_rs_mock_gpu_in_use);
++    assert(c_gpu.enabled == 0 && c_pwr.enabled == 0 && c_fuse.enabled == 0);
++    assert(rst.deasserted == 0);
++    assert(!pdev.dev.pm_enabled && pdev.dev.pm_usage == 0);
++
++    /* All-ones BOOT_0 read must fail probe cleanly even if BOOT_42 looks valid. */
++    bar0[0] = U32_MAX;
++    bar0[0xa00 / 4] = 0x15b000a2U;
++    assert(nv_rs_platform_probe(&pdev) == -ENODEV);
++    assert(nv_rs_mock_rmapi_registered == 0);
++    assert(!nv_rs_mock_gpu_in_use);
++    assert(c_gpu.enabled == 0 && rst.deasserted == 0 && !pdev.dev.pm_enabled);
++
++    /* Non-GV11B chip tuple must fail probe cleanly with full rollback. */
++    bar0[0] = 0x15b000a2U;
++    bar0[0xa00 / 4] = 0x140000a1U;
++    assert(nv_rs_platform_probe(&pdev) == -ENODEV);
++    assert(nv_rs_mock_rmapi_registered == 0);
++    assert(!nv_rs_mock_gpu_in_use);
++    assert(c_gpu.enabled == 0 && rst.deasserted == 0 && !pdev.dev.pm_enabled);
++
++    nv_rs_platform_driver_unregister();
++    assert(nv_rs_mock_plat_registered == 0);
++    printf("platform_driver.c host fixture: PASS\n");
++    return 0;
++}
+diff --git a/tools/test_pci_bridge.sh b/tools/test_pci_bridge.sh
+index 06e7d366..e2f8797e 100755
+--- a/tools/test_pci_bridge.sh
++++ b/tools/test_pci_bridge.sh
+@@ -19,6 +19,8 @@ cc -std=c11 -Wall -Wextra -Werror -DNV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE -DCONFIG_
+ "$TASK_OUT/rebar-fixture-video"
+ cc -std=c11 -Wall -Wextra -Werror -DNV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE -I src/nvidia/kernel tests/pci-mock/rebar_fixture.c -o "$TASK_OUT/rebar-fixture-vga"
+ "$TASK_OUT/rebar-fixture-vga"
++cc -std=c11 -Wall -Wextra -Werror -I kernel-open/nvidia tests/platform-mock/platform_fixture.c -o "$TASK_OUT/platform-fixture"
++"$TASK_OUT/platform-fixture"
+ cc -std=c11 -Wall -Wextra -Werror -I src/nvidia/kernel -c tests/pci-mock/ffi.c -o "$TASK_OUT/c-adapter.o"
+ "$RUSTC" --edition=2024 --crate-name nv_rs_abi --crate-type=rlib src/common/abi/src/lib.rs -o "$TASK_OUT/libnv_rs_abi.rlib"
+ "$RUSTC" --edition=2024 --crate-name nv_rs_core --crate-type=rlib src/nvidia/src/lib.rs --extern nv_rs_abi="$TASK_OUT/libnv_rs_abi.rlib" -o "$TASK_OUT/libnv_rs_core.rlib"

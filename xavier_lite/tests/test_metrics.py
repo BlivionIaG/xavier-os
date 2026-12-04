@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Tests for the metrics module (pure Python, no GPU)."""
 
 import sys

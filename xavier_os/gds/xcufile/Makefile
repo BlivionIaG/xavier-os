@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 # xcufile - cuFile subset over nvidia-fs (Xavier GDS port). Owner: GdsPort.
 # On the board (the 64 KiB L5 boot with nvidia_p2p + nvidia_fs loaded):
 #   make && make apitest && ./tools/../build/xcufile_apitest FILE 1048576

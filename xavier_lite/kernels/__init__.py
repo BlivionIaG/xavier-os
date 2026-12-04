@@ -1,20 +1,17 @@
-"""CUDA kernel bindings for 1Cat-vLLM (Volta, sm_72).
+# SPDX-License-Identifier: Apache-2.0
+"""Native Volta sm_72 CUDA kernel bindings for xavier_lite.
 
-This module wraps the compiled CUDA kernels from 1Cat-vLLM:
-    - awq_gemm: W4A16 GEMM kernel (TurboMind sm70_turbomind)
-    - flash_attn_v100: FlashAttention-2 with paged KV (V100, sm_70)
-    - rms_norm: RMSNorm kernel
-    - rope: Rotary position embedding kernel
+Wraps the native CUDA 12.6 sm_72 shared library (libxavier_lite_kernels.so)
+built from xavier_lite/kernels/xavier_kernels.cu:
+    - awq_gemm: W4A16 dequantize-on-the-fly GEMM/GEMV kernel
+    - flash_attn_v100: Paged GQA FlashAttention kernel with online softmax
 
-Build status (Phase 2.1): NOT YET BUILT
-    The 1Cat-vLLM kernels need to be built for sm_72 (Xavier) before
-    this module can be imported. Build instructions in Phase 2.1:
-        1. Clone 1Cat-vLLM: git clone https://github.com/1CatAI/1Cat-vLLM
-        2. Edit setup.py: change compute_70 → compute_72
-        3. Edit CMakeLists.txt: change "7.0" → "7.2" in SM70_TURBOMIND_ARCHS
-        4. Set TORCH_CUDA_ARCH_LIST="7.2"
-        5. Build: pip install -e flash-attention-v100/
-        6. Build awq_sm70_gemm: cd csrc/sm70_turbomind && python setup.py build_ext
+Build on Xavier:
+    make -C xavier_lite/kernels
+
+When the compiled CUDA library is not present (for example on a CPU host),
+awq_linear falls back transparently to pure PyTorch ops so tests can run
+without a GPU.
 """
 
 import torch
@@ -58,7 +55,7 @@ def awq_linear(
         y = torch.nn.functional.linear(x, w_fp16, bias)
         return y
 
-    # Kernel path: call the compiled 1Cat-vLLM AWQ GEMM
+    # Kernel path: call the native sm_72 AWQ GEMM kernel
     return awq_gemm.linear(x, qweight, scales, qzeros, bias)
 
 

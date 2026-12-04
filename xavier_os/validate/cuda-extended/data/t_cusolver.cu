@@ -1,12 +1,15 @@
-// t_cusolver.cu - CUDX-12: cuSOLVER dense 11.5: LU solve (Sgetrf/Sgetrs, n=512), Cholesky solve (Dpotrf/Dpotrs, n=256), SVD (Sgesvd, 128x128).
-// Purpose: residual / known-singular-value checks, so a library that runs but returns garbage is a FAIL.
-// Build: nvcc -arch=sm_72 -O2 t_cusolver.cu -o t_cusolver -lcusolver -lcublas
+// t_cusolver.cu - CUDX-12: cuSOLVER dense LU, Cholesky and SVD; sparse QR solve.
+// Purpose: residual / known-value checks, so a library that runs but returns garbage is a FAIL.
+// Build: nvcc -arch=sm_72 -O2 t_cusolver.cu -o t_cusolver -lcusolver -lcublas -lcusparse
 #include "cudx.h"
 #include <cusolverDn.h>
+#include <cusolverSp.h>
+#include <cusparse.h>
 #include <cmath>
 #include <vector>
 
 #define CSV(x) do { cusolverStatus_t r_ = (x); if (r_ != CUSOLVER_STATUS_SUCCESS) CUDX_FAIL("%s -> cusolverStatus %d at line %d", #x, (int)r_, __LINE__); } while (0)
+#define CSP(x) do { cusparseStatus_t r_ = (x); if (r_ != CUSPARSE_STATUS_SUCCESS) CUDX_FAIL("%s -> cusparseStatus %d at line %d", #x, (int)r_, __LINE__); } while (0)
 
 int main() {
   cudx_init("cusolver");
@@ -83,7 +86,37 @@ int main() {
     if (info != 0 || !(md < 1e-3)) CUDX_FAIL("cusolverDnSgesvd n=%d info=%d singular-value error=%g", n, info, md);
     cudaFree(dA); cudaFree(dS); cudaFree(dU); cudaFree(dVT); cudaFree(wk);
   }
+  // 4. Sparse QR on a nonsymmetric CSR matrix, with a known nonzero solution.
+  {
+    const int n = 3, nnz = 7;
+    const int rows[] = {0, 2, 5, 7}, cols[] = {0, 1, 0, 1, 2, 1, 2};
+    const double values[] = {4, 1, 2, 3, 1, 1, 2}, rhs[] = {6, 11, 8}, expected[] = {1, 2, 3};
+    double result[n], *dvalues, *drhs, *dresult;
+    int *drows, *dcols, singularity = -2;
+    CK(cudaMalloc(&drows, sizeof(rows))); CK(cudaMalloc(&dcols, sizeof(cols)));
+    CK(cudaMalloc(&dvalues, sizeof(values))); CK(cudaMalloc(&drhs, sizeof(rhs))); CK(cudaMalloc(&dresult, sizeof(result)));
+    CK(cudaMemcpy(drows, rows, sizeof(rows), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dcols, cols, sizeof(cols), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dvalues, values, sizeof(values), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(drhs, rhs, sizeof(rhs), cudaMemcpyHostToDevice));
+    cusolverSpHandle_t sp;
+    cusparseMatDescr_t descr;
+    CSV(cusolverSpCreate(&sp)); CSP(cusparseCreateMatDescr(&descr));
+    CSP(cusparseSetMatType(descr, CUSPARSE_MATRIX_TYPE_GENERAL));
+    CSP(cusparseSetMatIndexBase(descr, CUSPARSE_INDEX_BASE_ZERO));
+    CSV(cusolverSpDcsrlsvqr(sp, n, nnz, descr, dvalues, drows, dcols, drhs, 1e-12, 0, dresult, &singularity));
+    CK(cudaMemcpy(result, dresult, sizeof(result), cudaMemcpyDeviceToHost));
+    double max_error = 0;
+    for (int i = 0; i < n; i++) {
+      if (!std::isfinite(result[i])) CUDX_FAIL("sparse QR produced non-finite x[%d]", i);
+      max_error = fmax(max_error, fabs(result[i] - expected[i]));
+    }
+    cudx_info("sparse_qr_n3_fp64 singularity=%d max_error=%g", singularity, max_error);
+    if (singularity != -1 || !(max_error < 1e-9)) CUDX_FAIL("sparse QR singularity=%d max_error=%g", singularity, max_error);
+    CSP(cusparseDestroyMatDescr(descr)); CSV(cusolverSpDestroy(sp));
+    CK(cudaFree(drows)); CK(cudaFree(dcols)); CK(cudaFree(dvalues)); CK(cudaFree(drhs)); CK(cudaFree(dresult));
+  }
   CSV(cusolverDnDestroy(h));
-  cudx_result("PASS", "cuSOLVER %d.%d.%d: LU n=512 fp32, Cholesky n=256 fp64, SVD n=128 within tolerance", maj, min, pl);
+  cudx_result("PASS", "cuSOLVER %d.%d.%d: dense LU, Cholesky, SVD and sparse QR within tolerance", maj, min, pl);
   return 0;
 }

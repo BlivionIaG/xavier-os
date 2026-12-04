@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
 # Off-board fixture test suite for xavier-power.sh (never touches /sys or any board).
 set -euo pipefail
 
@@ -162,13 +163,65 @@ assert ci[1] == {"state": "state1", "name": "c7", "usage": 45, "time_us": 150000
 ' <<<"$idle_json" || fail "cpuidle json failed: $idle_json"
 ok
 
-# 10. eco convenience alias (maps to MODE_10W + ASPM powersave)
+# 10. eco convenience alias (maps to MODE_10W + ASPM powersave + media low)
 echo default >"$SYS/module/pcie_aspm/parameters/policy"
 bash "$SCRIPT" --sysfs-root "$SYS" eco >/dev/null
 [[ $(cat "$SYS/devices/system/cpu/cpu1/online") == 1 ]] || fail "eco: cpu1 should be online"
 [[ $(cat "$SYS/devices/system/cpu/cpu2/online") == 0 ]] || fail "eco: cpu2 should be offline"
 [[ $(cat "$df/max_freq") == 522750000 ]] || fail "eco: gpu max_freq mismatch"
 [[ $(cat "$SYS/module/pcie_aspm/parameters/policy") == powersave ]] || fail "eco: aspm should default to powersave"
+ok
+
+# 11. media devfreq telemetry & scaling + 15w-perf / 15w-stock + --persist / apply-saved
+for eng in 15480000.nvdec 154c0000.nvenc 15340000.vic; do
+  mdf="$SYS/class/devfreq/$eng"
+  mdev="$SYS/devices/platform/17000000.gpu/../$eng"
+  mkdir -p "$mdf/userspace" "$SYS/devices/platform/$eng/power"
+  ln -s "$SYS/devices/platform/$eng" "$mdf/device"
+  echo "userspace" >"$mdf/governor"
+  echo "userspace simple_ondemand" >"$mdf/available_governors"
+  echo "115200000 537600000 1075200000" >"$mdf/available_frequencies"
+  echo 115200000 >"$mdf/min_freq"
+  echo 1075200000 >"$mdf/max_freq"
+  echo 1075200000 >"$mdf/cur_freq"
+  echo 1075200000 >"$mdf/userspace/set_freq"
+  echo "auto" >"$SYS/devices/platform/$eng/power/control"
+  echo "suspended" >"$SYS/devices/platform/$eng/power/runtime_status"
+done
+
+mjson=$(bash "$SCRIPT" --sysfs-root "$SYS" --debugfs-root "$DBG" status --json)
+python3 -c '
+import json, sys
+d = json.loads(sys.stdin.read())
+assert len(d["media"]) == 3, d["media"]
+assert d["media"][0]["engine"] == "15480000.nvdec"
+assert d["media"][0]["runtime_status"] == "suspended"
+' <<<"$mjson" || fail "media json failed: $mjson"
+
+CONF="$TMP/power.conf"
+bash "$SCRIPT" --sysfs-root "$SYS" --conf "$CONF" -q profile 15w-perf --persist
+[[ $(cat "$SYS/devices/system/cpu/cpu7/online") == 1 ]] || fail "15w-perf: cpu7 should be online"
+[[ $(cat "$df/max_freq") == 675750000 ]] || fail "15w-perf: gpu max_freq should stay 675.75 MHz"
+[[ $(cat "$SYS/class/devfreq/15480000.nvdec/max_freq") == 1075200000 ]] || fail "15w-perf: media max mismatch"
+grep -q '^POWER_PROFILE=MODE_15W_PERF$' "$CONF" || fail "persist missing POWER_PROFILE"
+
+bash "$SCRIPT" --sysfs-root "$SYS" profile 15w-stock -q
+[[ $(cat "$SYS/devices/system/cpu/cpu4/online") == 0 ]] || fail "15w-stock: cpu4 should be offline"
+bash "$SCRIPT" --sysfs-root "$SYS" --conf "$CONF" -q apply-saved
+[[ $(cat "$SYS/devices/system/cpu/cpu7/online") == 1 ]] || fail "apply-saved did not restore MODE_15W_PERF"
+ok
+
+# 12. >15W profile refused without --allow-maxn & direct platform/17000000.gpu fallback
+if bash "$SCRIPT" --sysfs-root "$SYS" profile MODE_30W_ALL >/dev/null 2>&1; then
+  fail "MODE_30W_ALL should be refused without --allow-maxn"
+fi
+mv "$df/device" "$SYS/devices/platform/17000000.gpu"
+fjson=$(bash "$SCRIPT" --sysfs-root "$SYS" --debugfs-root "$DBG" status --json)
+python3 -c '
+import json, sys
+d = json.loads(sys.stdin.read())
+assert d["gpu"]["railgate"] == "1" and d["gpu"]["power_control"] == "auto", d["gpu"]
+' <<<"$fjson" || fail "platform/17000000.gpu fallback failed"
 ok
 
 echo "test_xavier_power.sh: $pass/$pass checks PASS"

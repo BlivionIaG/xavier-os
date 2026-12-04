@@ -1,7 +1,7 @@
 # volta-forever port for Jetson AGX Xavier (`aarch64`, `sm_72`)
 
 Reproducible source port of [`BlivionIaG/volta-forever`](https://github.com/BlivionIaG/volta-forever)
-(pinned commit `e9cb537609fcc820ab04196db0f3ea4cf46de735`) for NVIDIA Jetson AGX Xavier
+(pinned upstream commit `184a917916a72271dc6fb358d9211096e6c4b3bc` on `main`, matching [`nbald/volta-forever`](https://github.com/nbald/volta-forever)) for NVIDIA Jetson AGX Xavier
 (`aarch64`, GV11B `sm_72`, Tegra R36 driver `12060`, CUDA `12.6.85`), plus an opt-in
 CUDA `13.0.2` (`linux-sbsa`) compiler toolchain installer and full 10-library live verification suite.
 

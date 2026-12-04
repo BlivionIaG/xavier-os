@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Forward-pass performance benchmark for xavier_lite.
 
 Measures tokens/sec and latency for the batched_forward path with
@@ -28,8 +29,8 @@ description. End-of-run summary is also written to stdout as plain
 text for CI parsing.
 
 NOTE: On host, the AWQ linear projections go through the PyTorch
-dequantize+matmul fallback (slow). On Xavier after Phase 2.1 they go
-through the 1Cat-VLLM AWQ GEMM kernel (much faster, ~10x). So the
+dequantize+matmul fallback (slow). On Xavier with `HAS_KERNELS=True` they go
+through the native sm_72 AWQ GEMM kernel (~10-19x faster). So the
 host numbers here are a LOWER BOUND, not a prediction of Xavier
 performance.
 """
@@ -254,7 +255,7 @@ def main() -> int:
     print(f"Device: {'cuda' if torch.cuda.is_available() else 'cpu'}")
     if not torch.cuda.is_available():
         print("WARNING: running on CPU with PyTorch fallback (dequantize+matmul).")
-        print("         On Xavier with 1Cat-VLLM AWQ kernel (Phase 2.1), expect ~10x speedup.")
+        print("         On Xavier with native sm_72 AWQ kernel, expect ~10-19x speedup.")
     if args.json:
         Path(args.json).write_text(
             json.dumps(

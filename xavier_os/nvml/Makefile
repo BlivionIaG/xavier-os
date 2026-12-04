@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 CUDA_INC ?= /usr/local/cuda-12.6/targets/aarch64-linux/include
 CC       ?= gcc
 COMMON_FLAGS := -ffile-prefix-map=$(CURDIR)=. -Wl,--build-id=none

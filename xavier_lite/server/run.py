@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """CLI entry point for xavier_lite server.
 
 Wraps xavier_lite.server.app.run() with argparse so the server can be

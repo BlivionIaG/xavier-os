@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Tokenizer wrapper for xavier_lite.
 
 Uses the transformers library to tokenize/detokenize text.

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
 # Off-board fixture test suite for xavier-smi (never touches /sys, /proc, or any board).
 set -euo pipefail
 

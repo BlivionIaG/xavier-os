@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
 # Start the xavier_lite inference server.
 #
 # Handles environment setup (HF cache, CUDA device order), picks the model

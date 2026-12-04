@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
 # xavier-smi - Open-source nvidia-smi replacement for Jetson AGX Xavier (mainline R36).
 # Reads sysfs, debugfs, and procfs telemetry (GPU devfreq, nvgpu power, EMC, INA3221 rails,
 # thermals, pwmfan, memory/CMA, CUDA version, and active /dev/nvgpu* or /dev/nvmap processes).

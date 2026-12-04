@@ -20,7 +20,7 @@ the value is bounded but real, and it is the only way to remove the two-copy fal
 
 ## Decision
 
-Build `xcufile`, an open-source (MIT) userspace library that implements the cuFile API subset our consumers need on
+Build `xcufile`, an open-source (Apache-2.0) userspace library that implements the cuFile API subset our consumers need on
 top of nvfs directly, with no NVIDIA userspace binary:
 
 - API (M2+): `cuFileDriverOpen/Close`, `cuFileDriverGetProperties`, `cuFileGetVersion`,
@@ -34,12 +34,12 @@ top of nvfs directly, with no NVIDIA userspace binary:
 
 ## Consequences
 
-- The library is a client of an ABI we do not control: `nvidia-fs` updates can break it. The ABI structs are
-  copied into `nvfs_abi.h` with provenance and a version check at `cuFileDriverOpen` (`/proc/driver/nvidia-fs/version`
-  and the `nvfs` version reported by the map).
+- The library is a client of an ABI we do not control: `nvidia-fs` updates can break it. The minimal wire ABI
+  definitions live in `nvfs_abi.h` (clean-room interoperability header under Apache-2.0) with a runtime version check at
+  `cuFileDriverOpen` (`/proc/driver/nvidia-fs/version` and the `nvfs` version reported by the map).
 - Host-page buffers (`cuMemAllocHost`, `cuMemAllocManaged`) are the supported buffer kind on Tegra, because
   `nvidia_p2p_get_pages` pins user pages; `cudaMalloc` device buffers are attempted and reported, not assumed.
 - Data-integrity risk is concentrated in the pin/map/IO dance; the test suite therefore compares every byte and
   records the kprobe count per run (`xavier_os/validate/gds/`).
-- Distribution: the library is ours and MIT; the kernel modules remain NVIDIA-derived and stay private per
+- Distribution: the library is ours and Apache-2.0; the kernel modules remain NVIDIA-derived and stay private per
   ADR 0017, so users build/fetch them themselves.

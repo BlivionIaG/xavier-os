@@ -1,4 +1,5 @@
-"""AWQ model loader: HuggingFace safetensors -> packed W4A16 weights for 1Cat-vLLM kernels."""
+# SPDX-License-Identifier: Apache-2.0
+"""AWQ model loader: HuggingFace safetensors -> packed W4A16 weights for native sm_72 kernels."""
 
 import os
 import torch
@@ -241,6 +242,6 @@ class AWQModel:
 # TODO: Replace dequantize() + PyTorch matmul with direct call to:
 #   from xavier_lite.kernels import awq_gemm
 #   output = awq_gemm.linear(x, layer.qweight, layer.scales, layer.qzeros, layer.bias)
-# This calls the 1Cat-vLLM AWQ kernel (built for sm_72 in Phase 2.1).
+# This calls the native sm_72 AWQ GEMM kernel (`xavier_kernels.cu`).
 # The kernel takes int4 qweight + fp16 scales + int4 qzeros and produces
 # fp16 output directly, avoiding the dequantization step.

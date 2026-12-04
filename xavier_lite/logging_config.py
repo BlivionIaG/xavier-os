@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Lightweight logging setup for xavier_lite.
 
 Configures structured logging with timestamps, levels, and optional

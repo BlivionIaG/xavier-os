@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 #define _POSIX_C_SOURCE 200809L
 #include <nvml.h>
 #include <ctype.h>
@@ -139,6 +140,32 @@ static void print_header_field(const char *f, int nounits) {
   }
 }
 
+static unsigned int print_process_group(nvmlDevice_t dev,
+                                        nvmlReturn_t (*query_fn)(nvmlDevice_t, unsigned int *, nvmlProcessInfo_t *),
+                                        const char *type_lbl) {
+  unsigned int pcnt = 0;
+  nvmlReturn_t rc = query_fn(dev, &pcnt, NULL);
+  if ((rc != NVML_SUCCESS && rc != NVML_ERROR_INSUFFICIENT_SIZE) || pcnt == 0) return 0U;
+  nvmlProcessInfo_t *procs = calloc(pcnt + 4U, sizeof(*procs));
+  if (!procs) return 0U;
+  unsigned int cap = pcnt + 4U;
+  unsigned int printed = 0U;
+  if (query_fn(dev, &cap, procs) == NVML_SUCCESS && cap > 0) {
+    for (unsigned int i = 0; i < cap; ++i) {
+      char pname[256] = "unknown";
+      if (nvmlSystemGetProcessName(procs[i].pid, pname, sizeof(pname)) != NVML_SUCCESS) {
+        snprintf(pname, sizeof(pname), "pid-%u", procs[i].pid);
+      }
+      if (strlen(pname) > 44) strcpy(pname + 41, "...");
+      printf("|    0  %8u    %-3s   %-44s   %6lluMiB |\n",
+             procs[i].pid, type_lbl, pname, procs[i].usedGpuMemory / 1048576ULL);
+      printed++;
+    }
+  }
+  free(procs);
+  return printed;
+}
+
 static void print_summary(nvmlDevice_t dev, const char *drv, const char *nvmlv, int cuda_ver) {
   char cu_s[32], name[64] = "", bus[64] = "00000000:00:00.0";
   nvmlMemory_t mem;
@@ -179,26 +206,10 @@ static void print_summary(nvmlDevice_t dev, const char *drv, const char *nvmlv, 
   printf("|  GPU       PID   Type   Process name                                         GPU Memory |\n");
   printf("|=========================================================================================|\n");
 
-  unsigned int pcnt = 0;
-  nvmlReturn_t rc = nvmlDeviceGetComputeRunningProcesses_v3(dev, &pcnt, NULL);
-  if ((rc == NVML_SUCCESS || rc == NVML_ERROR_INSUFFICIENT_SIZE) && pcnt > 0) {
-    nvmlProcessInfo_t *procs = calloc(pcnt + 4U, sizeof(*procs));
-    unsigned int cap = pcnt + 4U;
-    if (procs && nvmlDeviceGetComputeRunningProcesses_v3(dev, &cap, procs) == NVML_SUCCESS && cap > 0) {
-      for (unsigned int i = 0; i < cap; ++i) {
-        char pname[256] = "unknown";
-        if (nvmlSystemGetProcessName(procs[i].pid, pname, sizeof(pname)) != NVML_SUCCESS) {
-          snprintf(pname, sizeof(pname), "pid-%u", procs[i].pid);
-        }
-        if (strlen(pname) > 44) strcpy(pname + 41, "...");
-        printf("|    0  %8u    C+G   %-44s   %6lluMiB |\n",
-               procs[i].pid, pname, procs[i].usedGpuMemory / 1048576ULL);
-      }
-    } else {
-      printf("|  No running processes found                                                             |\n");
-    }
-    free(procs);
-  } else {
+  unsigned int shown = 0U;
+  shown += print_process_group(dev, nvmlDeviceGetGraphicsRunningProcesses_v3, "G");
+  shown += print_process_group(dev, nvmlDeviceGetComputeRunningProcesses_v3, "C");
+  if (shown == 0U) {
     printf("|  No running processes found                                                             |\n");
   }
   printf("+-----------------------------------------------------------------------------------------+\n");

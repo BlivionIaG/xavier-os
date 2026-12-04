@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
  * xcufile.c - cuFile-subset implementation over nvidia-fs (the GDS data path), for the Xavier port.
  *

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """End-to-end stress tests for the xavier_lite scheduler.
 
 Exercises the scheduler + forward + sampling pipeline under concurrent
@@ -12,7 +13,7 @@ complexity that can deadlock in the test runner). Verifies:
 - Throughput is measured and reported
 
 Runs on host (CPU, PyTorch fallback path). The same code path runs
-on Jetson with the 1Cat-VLLM kernel after Phase 2.1.
+on Jetson with the native sm_72 CUDA kernels (`libxavier_lite_kernels.so`).
 """
 
 import sys

@@ -3,8 +3,7 @@
 > Note: reports and snapshots this document refers to (`docs/research/`, `docs/status/`, `docs/projects/`, `docs/upstream/`, `test/evidence/`, `kernel-mainline/results/`, `AGENTS.md`) are the authors' working records and are **not part of the export**; the facts that matter are stated here.
 
 A PagedAttention-lite W4A16 inference server for **Jetson AGX Xavier** (sm_72,
-Volta, 32 GB shared LPDDR4). Built on top of [1CatAI/1Cat-vLLM](https://github.com/1CatAI/1Cat-vLLM)'s
-arch-agnostic Volta kernels.
+Volta, 32 GB shared LPDDR4), powered by native `sm_72` Volta CUDA kernels.
 
 This document explains how the pieces fit together, the data flow for a
 single request, the key design decisions, and where to look for each
@@ -44,7 +43,7 @@ concern. For deployment, see [`DEPLOY.md`](DEPLOY.md). For monitoring, see
                          │              ▼                       ▼    │
                          │  ┌────────────────────┐  ┌──────────────┐ │
                          │  │  AWQ GEMM kernel   │  │  Paged KV    │ │
-                         │  │  (1Cat-vLLM sm70)  │  │  Cache       │ │
+                         │  │  (native sm_72)    │  │  Cache       │ │
                          │  │  W4A16, sm_72      │  │  (paged_kv)  │ │
                          │  │  HAS_KERNELS=True  │  │  block=16    │ │
                          │  └────────────────────┘  └──────────────┘ │
@@ -182,7 +181,7 @@ POST /v1/chat/completions  {messages: [...], max_tokens: 100}
 ```
 
 Total latency: 5-10 s for first request (model load), < 100 ms TTFT for
-subsequent requests on Xavier with the 1Cat-VLLM kernel.
+subsequent requests on Xavier with the native `sm_72` kernel.
 
 ---
 
@@ -330,7 +329,7 @@ quantizes only weights to int4 with per-group scales. Compared to Q4_0
 | Weight precision | 4-bit (int4 packed) | 4-bit (int4 packed) |
 | Activation precision | 4-bit (quantized) | **16-bit (fp16)** |
 | Quality (perplexity) | baseline | **better** (preserves activations) |
-| Kernel support on Volta | llama.cpp custom CUDA | 1Cat-vLLM AWQ GEMM |
+| Kernel support on Volta | llama.cpp custom CUDA | Native `sm_72` AWQ GEMM |
 | Compute intensity | lower (all int) | **higher** (fp16 activations) |
 
 The quality win is the main reason — AWQ preserves model behavior much
@@ -338,17 +337,13 @@ better than Q4_K_M, especially on instruction-following and reasoning
 benchmarks. The compute intensity win is a bonus on memory-bandwidth-
 bound decode.
 
-### 5.4. Why arch-agnostic kernels for Volta?
+### 5.4. Why native `sm_72` kernels for Volta?
 
-[1Cat-vLLM's Volta kernels](https://github.com/1CatAI/1Cat-vLLM) were
-written for sm_70 (V100) but Volta WMMA PTX works identically on sm_70
-and sm_72 (Xavier). The build flag change `compute_70 → compute_72` is
-the **only** modification needed. This was verified by reading the
-kernel source (`arch.h`, `common.h`, and the AWQ GEMM/FlashAttention-2
-PTX).
-
-Alternative: write Volta kernels from scratch (3-6 months). Using
-arch-agnostic kernels gets us 95% of the performance in 1-2 weeks.
+`xavier_lite/kernels/xavier_kernels.cu` targets Volta `sm_72` directly with
+dequantize-on-the-fly W4A16 AWQ GEMM/GEMV and paged GQA FlashAttention
+kernels compiled via `make -C xavier_lite/kernels` (`libxavier_lite_kernels.so`).
+Keeping the CUDA surface focused on two well-tested kernels avoids external
+multi-architecture build trees while running natively on Jetson AGX Xavier.
 
 ### 5.5. Why PyTorch fallback for everything?
 
@@ -359,8 +354,8 @@ The kernel build is Phase 2.1 (after the re-flash). Until then:
 
 This means the **same forward pass code runs on host (for tests) and on
 Jetson (for production)**. The kernel dispatch in `xavier_lite.kernels` is
-transparent — when `HAS_KERNELS` is True, the call goes to the 1Cat-vLLM
-kernel; when False, it falls back to PyTorch.
+transparent — when `HAS_KERNELS` is True, the call goes to the native
+`sm_72` kernel; when False, it falls back to PyTorch.
 
 The host tests run in 6-10 s total and exercise the full forward path
 end-to-end. They catch bugs that would otherwise only show up on the
@@ -431,7 +426,7 @@ We have **20 GB headroom** for:
 | 4-layer, hidden=1024 (PyTorch fallback) | 4 | 223.8 | 55.9 | 4.5 |
 
 These are **lower bounds** (PyTorch dequantize+matmul, no GPU). The
-1Cat-VLLM kernel is ~10× faster for the GEMM.
+native `sm_72` kernel is ~10-19× faster for the GEMM.
 
 ### 7.2. Expected on Xavier (post Phase 2.1)
 
@@ -466,7 +461,7 @@ the same per-slot latency.
 | CUDA OOM during model load | Startup exception | Reduce `XAVIER_LITE_BLOCKS`; use a smaller AWQ model |
 | KV cache exhausted at runtime | `XavierLiteKVCacheExhausted` alert | `systemctl restart xavier-lite`; increase `XAVIER_LITE_BLOCKS` |
 | Scheduler deadlock (slots stuck) | `XavierLiteUptimeAnomaly` + no traffic | `systemctl restart xavier-lite`; check journalctl |
-| Kernel build missing (HAS_KERNELS=False on Jetson) | `ExecStartPre` fails | Run `bash scripts/post-install/build_awq_kernels.sh` |
+| Kernel build missing (HAS_KERNELS=False on Jetson) | `ExecStartPre` fails | Run `make -C xavier_lite/kernels` |
 | Slow first request (model loading from disk) | `time.time` measurement | Normal — 5-10 s for 7B AWQ from NVMe |
 | High p99 latency | `XavierLiteSlowDecoding` alert | `nvpmodel -m 0 && jetson_clocks`; check concurrent slots |
 | Process restart loop | `XavierLiteUptimeAnomaly` alert | Check OOM in dmesg; reduce `XAVIER_LITE_BLOCKS` |
@@ -523,5 +518,5 @@ the same per-slot latency.
 | "Why these design decisions?" | This file, §5 |
 | "What's the expected performance?" | This file, §7 |
 | "How do I run a stress test?" | `tests/test_stress.py` (109 tests) |
-| "How do I build for Xavier?" | `scripts/post-install/build_awq_kernels.sh` |
+| "How do I build for Xavier?" | `make -C xavier_lite/kernels` |
 | "What's the re-flash plan?" | `scripts/flash/reflash_r3561.sh` + `docs/projects/post-recovery-runbook.md` |

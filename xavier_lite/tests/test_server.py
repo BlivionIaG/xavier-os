@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Integration tests for the xavier_lite HTTP server (FastAPI TestClient).
 
 Uses the modern `with TestClient(app) as client:` pattern so FastAPI's

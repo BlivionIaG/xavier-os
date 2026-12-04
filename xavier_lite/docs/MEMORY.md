@@ -144,7 +144,7 @@ The sweet spot for 7B on Xavier (32 GB) with 4 slots is typically
 
 On host with the PyTorch fallback, the delta is ~0 because PyTorch
 reuses buffers and the int4 dequantize is on CPU. On Xavier with the
-1Cat-VLLM kernel, the delta will be more meaningful (int4 activations
+native `sm_72` kernel, the delta will be more meaningful (int4 activations
 are larger than fp16).
 
 ### Capacity planning (Xavier 32 GB)
@@ -177,7 +177,7 @@ have plenty of headroom for more concurrent slots or larger models.
 
 The script runs the same code on host and Xavier. Differences:
 
-| | Host (PyTorch fallback) | Xavier (1Cat-VLLM kernel) |
+| | Host (PyTorch fallback) | Xavier (native sm_72 kernel) |
 |---|---|---|
 | Model memory | Same (weights are identical) | Same |
 | KV cache memory | Same (K/V are fp16) | Same |

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Tests for sampling logic (pure PyTorch, runs on host)."""
 
 import sys

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Token sampling for xavier_lite.
 
 Implements standard sampling strategies: greedy, top-k, top-p (nucleus),

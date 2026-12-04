@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Test suite for xavier_lite skeleton (runnable on host without Jetson).
 
 Tests the non-GPU logic: AWQ dequantize, paged KV cache, scheduler,
@@ -266,7 +267,7 @@ class TestScheduler:
 
 
 class TestKernelFallback:
-    """awq_linear and flash_attn_paged when 1Cat-vLLM kernels are not built."""
+    """awq_linear and flash_attn_paged when native CUDA kernels are not built."""
 
     def test_awq_linear_fallback_shape(self):
         x = torch.randn(2, 64, dtype=torch.float16)

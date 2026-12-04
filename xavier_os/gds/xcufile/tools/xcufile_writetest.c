@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
  * xcufile_writetest.c - M3 gate: cuFileWrite through nvfs, then read it back both ways; plus a map/unmap cycle counter.
  *

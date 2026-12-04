@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Lightweight metrics for xavier_lite.
 
 Tracks inference throughput, latency, scheduler state, and KV cache

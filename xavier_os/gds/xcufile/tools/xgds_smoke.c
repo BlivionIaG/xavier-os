@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
  * xgds_smoke.c - xcufile milestone 1: one cuFile-style read through nvidia-fs, proving the data path reaches nvfs.
  *

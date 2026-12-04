@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 CUDA_HOME ?= /usr/local/cuda-12.6
 NVCC      ?= $(shell if [ -x "$(CUDA_HOME)/bin/nvcc" ]; then echo "$(CUDA_HOME)/bin/nvcc"; else command -v nvcc 2>/dev/null; fi)
 CCBIN     ?= $(shell if [ -x /usr/bin/g++-12 ]; then echo "-ccbin /usr/bin/g++-12"; fi)

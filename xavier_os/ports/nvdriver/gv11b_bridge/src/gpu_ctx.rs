@@ -25,10 +25,29 @@ pub fn cpu_dmb_ld() {
     }
 }
 
+/// Clean and invalidate ARM64 D-cache lines covering `[ptr, ptr + len)` to Point of Coherency.
+#[inline]
+pub fn cpu_dc_civac_range(ptr: *const u8, len: usize) {
+    if len == 0 || ptr.is_null() {
+        return;
+    }
+    fence(Ordering::SeqCst);
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let mut cur = (ptr as usize) & !63usize;
+        let end = (ptr as usize).saturating_add(len);
+        while cur < end {
+            core::arch::asm!("dc civac, {0}", in(reg) cur, options(nostack, preserves_flags));
+            cur += 64;
+        }
+        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+    }
+}
+
 pub fn open_dev(path: &str, flags: i32) -> Result<i32, String> {
     let cpath = CString::new(path).map_err(|e| format!("invalid path {path}: {e}"))?;
     // SAFETY: `cpath` is NUL-terminated and valid for the duration of `open`.
-    let fd = unsafe { open(cpath.as_ptr() as *const u8, flags) };
+    let fd = unsafe { open(cpath.as_ptr(), flags) };
     if fd < 0 {
         let err = last_errno();
         return Err(format!("open({path}) failed: errno={err}"));
@@ -153,9 +172,31 @@ impl NvmapBuffer {
 
     pub fn write_bytes(&self, byte_offset: usize, bytes: &[u8]) {
         assert!(byte_offset + bytes.len() <= self.size);
-        let dst = unsafe { self.cpu.add(byte_offset) };
-        for (i, &b) in bytes.iter().enumerate() {
-            unsafe { write_volatile(dst.add(i), b) };
+        // SAFETY: Bounds asserted above; destination is mapped write-combined nvmap memory.
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.cpu.add(byte_offset), bytes.len());
+        }
+    }
+
+    pub fn write_u16_slice(&self, byte_offset: usize, vals: &[u16]) {
+        let byte_len = vals.len() * 2;
+        assert!(byte_offset + byte_len <= self.size);
+        // SAFETY: Bounds asserted above; source and non-overlapping WC buffer are valid.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                vals.as_ptr() as *const u8,
+                self.cpu.add(byte_offset),
+                byte_len,
+            );
+        }
+    }
+
+    pub fn fill_u32(&self, byte_offset: usize, count: usize, val: u32) {
+        assert!(byte_offset + count * 4 <= self.size);
+        let dst = unsafe { self.cpu.add(byte_offset) as *mut u32 };
+        for i in 0..count {
+            // SAFETY: Bounds asserted above; stride matches u32 elements.
+            unsafe { dst.add(i).write(val) };
         }
     }
 
@@ -173,12 +214,6 @@ impl NvmapBuffer {
     pub fn write_u32(&self, byte_offset: usize, val: u32) {
         assert!(byte_offset + 4 <= self.size);
         unsafe { write_volatile(self.cpu.add(byte_offset) as *mut u32, val) };
-    }
-
-    #[inline]
-    pub fn write_u16(&self, byte_offset: usize, val: u16) {
-        assert!(byte_offset + 2 <= self.size);
-        unsafe { write_volatile(self.cpu.add(byte_offset) as *mut u16, val) };
     }
 
     #[inline]
@@ -267,7 +302,10 @@ fn alloc_handle_with_probe(
                 continue;
             }
             Err(e) => {
-                return Err(format!("NVMAP_IOC_ALLOC({}) failed: errno={e}", cand.label()));
+                return Err(format!(
+                    "NVMAP_IOC_ALLOC({}) failed: errno={e}",
+                    cand.label()
+                ));
             }
         }
     }
@@ -299,7 +337,8 @@ pub fn setup_bind_channel(
     verbose: bool,
 ) -> Result<u32, String> {
     let flags = if usermode {
-        NVGPU_CHANNEL_SETUP_BIND_FLAGS_DETERMINISTIC | NVGPU_CHANNEL_SETUP_BIND_FLAGS_USERMODE_SUPPORT
+        NVGPU_CHANNEL_SETUP_BIND_FLAGS_DETERMINISTIC
+            | NVGPU_CHANNEL_SETUP_BIND_FLAGS_USERMODE_SUPPORT
     } else {
         0
     };
@@ -355,6 +394,7 @@ pub struct GpuSession {
     pub doorbell_len: usize,
     pub space_base: u64,
     pub space_pages: u64,
+    pub owns_static_space: bool,
     pub map_flags: u32,
     pub wc_flags: u32,
     pub dialect: Option<NvmapAllocDialect>,
@@ -364,6 +404,14 @@ pub struct GpuSession {
 
 impl GpuSession {
     pub fn new(chars: &GpuCharsSummary) -> Result<Self, String> {
+        Self::new_inner(chars, true)
+    }
+
+    pub fn new_dynamic(chars: &GpuCharsSummary) -> Result<Self, String> {
+        Self::new_inner(chars, false)
+    }
+
+    fn new_inner(chars: &GpuCharsSummary, reserve_static_space: bool) -> Result<Self, String> {
         let ctrl_fd = open_dev(NVGPU_DEV_CTRL_PATH, O_RDWR | O_CLOEXEC)?;
         let nvmap_fd = match open_dev(NVMAP_DEV_PATH, O_RDWR | O_SYNC | O_CLOEXEC) {
             Ok(fd) => fd,
@@ -396,6 +444,7 @@ impl GpuSession {
             doorbell_len: 0,
             space_base,
             space_pages,
+            owns_static_space: reserve_static_space,
             map_flags,
             wc_flags: NVMAP_HANDLE_WRITE_COMBINE | NVMAP_HANDLE_ZEROED_PAGES,
             dialect: None,
@@ -418,15 +467,17 @@ impl GpuSession {
             .map_err(|e| format!("ALLOC_AS failed: errno={e}"))?;
         sess.as_fd = as_args.as_fd;
 
-        let mut sp_args = NvgpuAsAllocSpaceArgs {
-            pages: space_pages,
-            page_size: 4096,
-            flags: NVGPU_AS_ALLOC_SPACE_FLAGS_FIXED_OFFSET,
-            offset_or_align: space_base,
-            padding: [0; 2],
-        };
-        xioctl(sess.as_fd, NVGPU_AS_IOCTL_ALLOC_SPACE, &mut sp_args)
-            .map_err(|e| format!("ALLOC_SPACE failed: errno={e}"))?;
+        if reserve_static_space {
+            let mut sp_args = NvgpuAsAllocSpaceArgs {
+                pages: space_pages,
+                page_size: 4096,
+                flags: NVGPU_AS_ALLOC_SPACE_FLAGS_FIXED_OFFSET,
+                offset_or_align: space_base,
+                padding: [0; 2],
+            };
+            xioctl(sess.as_fd, NVGPU_AS_IOCTL_ALLOC_SPACE, &mut sp_args)
+                .map_err(|e| format!("ALLOC_SPACE failed: errno={e}"))?;
+        }
 
         Ok(sess)
     }
@@ -440,8 +491,12 @@ impl GpuSession {
                 "GPU AS window exhausted allocating {aligned_size} bytes at 0x{va:x}"
             ));
         }
-        let mut buf =
-            NvmapBuffer::alloc(self.nvmap_fd, aligned_size, self.wc_flags, &mut self.dialect)?;
+        let mut buf = NvmapBuffer::alloc(
+            self.nvmap_fd,
+            aligned_size,
+            self.wc_flags,
+            &mut self.dialect,
+        )?;
         if let Err(e) = buf.map_gpu(self.as_fd, self.map_flags, va) {
             buf.teardown(self.nvmap_fd, self.as_fd);
             return Err(e);
@@ -454,8 +509,12 @@ impl GpuSession {
 
     pub fn alloc_host_only(&mut self, size: usize) -> Result<usize, String> {
         let aligned_size = size.max(4096).next_multiple_of(4096);
-        let buf =
-            NvmapBuffer::alloc(self.nvmap_fd, aligned_size, self.wc_flags, &mut self.dialect)?;
+        let buf = NvmapBuffer::alloc(
+            self.nvmap_fd,
+            aligned_size,
+            self.wc_flags,
+            &mut self.dialect,
+        )?;
         let idx = self.bufs.len();
         self.bufs.push(buf);
         Ok(idx)
@@ -474,7 +533,9 @@ impl GpuSession {
 
         let tsg_fd = open_tsg(self.ctrl_fd)?;
 
-        let mut open_ch = NvgpuGpuOpenChannelArgs { runlist_id_or_fd: -1 };
+        let mut open_ch = NvgpuGpuOpenChannelArgs {
+            runlist_id_or_fd: -1,
+        };
         if let Err(e) = xioctl(self.ctrl_fd, NVGPU_GPU_IOCTL_OPEN_CHANNEL, &mut open_ch) {
             unsafe { close(tsg_fd) };
             return Err(format!("OPEN_CHANNEL failed: errno={e}"));
@@ -532,7 +593,9 @@ impl GpuSession {
             SubmitMode::Auto => supports_usermode,
             SubmitMode::Usermode => {
                 if !supports_usermode {
-                    return Err("USERMODE_SUBMIT not supported by nvgpu characteristics".to_string());
+                    return Err(
+                        "USERMODE_SUBMIT not supported by nvgpu characteristics".to_string()
+                    );
                 }
                 true
             }
@@ -572,7 +635,9 @@ impl GpuSession {
             }
             if self.doorbell.is_null() {
                 let err = last_errno();
-                return Err(format!("mmap(ctrl_fd) for usermode doorbell failed: errno={err}"));
+                return Err(format!(
+                    "mmap(ctrl_fd) for usermode doorbell failed: errno={err}"
+                ));
             }
             ch.doorbell = self.doorbell;
             ch.doorbell_len = self.doorbell_len;
@@ -592,6 +657,8 @@ impl GpuSession {
     }
 }
 
+unsafe impl Send for GpuSession {}
+
 impl Drop for GpuSession {
     fn drop(&mut self) {
         if !self.doorbell.is_null() {
@@ -603,13 +670,15 @@ impl Drop for GpuSession {
             b.teardown(self.nvmap_fd, self.as_fd);
         }
         if self.as_fd >= 0 {
-            let mut fs = NvgpuAsFreeSpaceArgs {
-                offset: self.space_base,
-                pages: self.space_pages,
-                page_size: 4096,
-                padding: [0; 3],
-            };
-            let _ = xioctl(self.as_fd, NVGPU_AS_IOCTL_FREE_SPACE, &mut fs);
+            if self.owns_static_space {
+                let mut fs = NvgpuAsFreeSpaceArgs {
+                    offset: self.space_base,
+                    pages: self.space_pages,
+                    page_size: 4096,
+                    padding: [0; 3],
+                };
+                let _ = xioctl(self.as_fd, NVGPU_AS_IOCTL_FREE_SPACE, &mut fs);
+            }
             unsafe { close(self.as_fd) };
             self.as_fd = -1;
         }
@@ -651,23 +720,41 @@ impl GpuChannel {
     }
 
     pub fn submit(&mut self, sess: &GpuSession, gp_entry: GpEntry) -> Result<(), String> {
+        self.submit_many(sess, &[gp_entry])
+    }
+
+    pub fn submit_many(&mut self, sess: &GpuSession, entries: &[GpEntry]) -> Result<(), String> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        if entries.len() >= self.gpfifo_entries as usize {
+            return Err(format!(
+                "submit_many(batch={}) exceeds GPFIFO ring capacity ({})",
+                entries.len(),
+                self.gpfifo_entries
+            ));
+        }
         if self.active_usermode {
-            self.submit_usermode_hot(
+            self.submit_usermode_batch(
                 &sess.bufs[self.gpfifo_idx],
                 &sess.bufs[self.userd_idx],
-                gp_entry,
+                entries,
             );
             Ok(())
         } else {
-            let mut raw_entry = gp_entry.0;
+            let mut raw_entries: Vec<u64> = entries.iter().map(|e| e.0).collect();
             let mut submit = NvgpuSubmitGpfifoArgs {
-                gpfifo: (&mut raw_entry as *mut u64) as u64,
-                num_entries: 1,
+                gpfifo: raw_entries.as_mut_ptr() as u64,
+                num_entries: raw_entries.len() as u32,
                 flags: NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_GET,
                 fence_out: NvgpuFence::default(),
             };
-            xioctl(self.channel_fd, NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO, &mut submit)
-                .map_err(|e| format!("SUBMIT_GPFIFO failed: errno={e}"))
+            xioctl(
+                self.channel_fd,
+                NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO,
+                &mut submit,
+            )
+            .map_err(|e| format!("SUBMIT_GPFIFO(batch={}) failed: errno={e}", entries.len()))
         }
     }
 
@@ -679,12 +766,25 @@ impl GpuChannel {
         userd_buf: &NvmapBuffer,
         gp_entry: GpEntry,
     ) {
-        let slot = (self.gp_put % self.gpfifo_entries) as usize;
-        gpfifo_buf.write_u64(slot * 8, gp_entry.0);
+        self.submit_usermode_batch(gpfifo_buf, userd_buf, &[gp_entry]);
+    }
+
+    /// Zero-syscall batched usermode submission path (one doorbell for N entries).
+    #[inline]
+    pub fn submit_usermode_batch(
+        &mut self,
+        gpfifo_buf: &NvmapBuffer,
+        userd_buf: &NvmapBuffer,
+        entries: &[GpEntry],
+    ) {
+        for gp_entry in entries {
+            let slot = (self.gp_put % self.gpfifo_entries) as usize;
+            gpfifo_buf.write_u64(slot * 8, gp_entry.0);
+            self.gp_put = (self.gp_put.wrapping_add(1)) % self.gpfifo_entries;
+        }
         cpu_dsb_sy();
 
-        self.gp_put = self.gp_put.wrapping_add(1);
-        userd_buf.write_u32(0x8c, self.gp_put);
+        userd_buf.write_u32(0x8c, self.gp_put % self.gpfifo_entries);
         cpu_dsb_sy();
 
         unsafe {
@@ -739,6 +839,8 @@ impl GpuChannel {
     }
 }
 
+unsafe impl Send for GpuChannel {}
+
 impl Drop for GpuChannel {
     fn drop(&mut self) {
         // Session owns the shared usermode doorbell mmap and unmaps it on GpuSession::drop.
@@ -752,5 +854,417 @@ impl Drop for GpuChannel {
             unsafe { close(self.tsg_fd) };
             self.tsg_fd = -1;
         }
+    }
+}
+
+pub const MANAGED_VA_BASE: u64 = 0x1_0000_0000;
+pub const MANAGED_VA_END: u64 = 0x1e_0000_0000; // 116 GiB inside [0x0400_0000, 0x20_0000_0000)
+const MAX_NVMAP_CHUNK_BYTES: usize = 512 * 1024 * 1024;
+
+/// Quiet characteristics probe for library/shim initialization.
+pub fn probe_gpu_characteristics(ctrl_fd: i32) -> Result<GpuCharsSummary, String> {
+    use core::mem::size_of;
+    let mut raw = [0u8; 512];
+    let mut req = NvgpuGpuGetCharacteristics {
+        buf_size: raw.len() as u64,
+        buf_addr: raw.as_mut_ptr() as u64,
+    };
+    xioctl(ctrl_fd, NVGPU_GPU_IOCTL_GET_CHARACTERISTICS, &mut req)
+        .map_err(|e| format!("GET_CHARACTERISTICS failed: errno={e}"))?;
+
+    let chars = if req.buf_size >= size_of::<NvgpuGpuCharacteristicsR36>() as u64 {
+        let mut c = NvgpuGpuCharacteristicsR36::default();
+        // SAFETY: `raw` holds at least `size_of::<NvgpuGpuCharacteristicsR36>()` bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                raw.as_ptr(),
+                (&mut c as *mut NvgpuGpuCharacteristicsR36) as *mut u8,
+                size_of::<NvgpuGpuCharacteristicsR36>(),
+            );
+        }
+        GpuCharsSummary {
+            kernel_struct_bytes: req.buf_size,
+            arch: c.arch,
+            impl_: c.impl_,
+            rev: c.rev,
+            num_gpc: c.num_gpc,
+            num_tpc_per_gpc: c.num_tpc_per_gpc,
+            flags: c.flags,
+            twod_class: c.twod_class,
+            threed_class: c.threed_class,
+            compute_class: c.compute_class,
+            gpfifo_class: c.gpfifo_class,
+            inline_to_memory_class: c.inline_to_memory_class,
+            dma_copy_class: c.dma_copy_class,
+            gpc_mask: c.gpc_mask,
+            gpu_va_bit_count: c.gpu_va_bit_count,
+            chipname: c.chipname,
+        }
+    } else {
+        let mut c = NvgpuGpuCharacteristics::default();
+        let copy_len = (req.buf_size as usize).min(size_of::<NvgpuGpuCharacteristics>());
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                raw.as_ptr(),
+                (&mut c as *mut NvgpuGpuCharacteristics) as *mut u8,
+                copy_len,
+            );
+        }
+        GpuCharsSummary {
+            kernel_struct_bytes: req.buf_size,
+            arch: c.arch,
+            impl_: c.impl_,
+            rev: c.rev,
+            num_gpc: c.num_gpc,
+            num_tpc_per_gpc: c.num_tpc_per_gpc,
+            flags: c.flags,
+            twod_class: c.twod_class,
+            threed_class: c.threed_class,
+            compute_class: c.compute_class,
+            gpfifo_class: c.gpfifo_class,
+            inline_to_memory_class: c.inline_to_memory_class,
+            dma_copy_class: c.dma_copy_class,
+            gpc_mask: c.gpc_mask,
+            gpu_va_bit_count: c.gpu_va_bit_count,
+            chipname: c.chipname,
+        }
+    };
+    Ok(chars)
+}
+
+/// First-fit coalescing GPU VA interval allocator inside `[MANAGED_VA_BASE, MANAGED_VA_END)`.
+pub struct VaAllocator {
+    free: Vec<(u64, u64)>, // sorted disjoint [start, end) intervals
+}
+
+impl VaAllocator {
+    pub fn new(base: u64, end: u64) -> Self {
+        Self {
+            free: vec![(base, end)],
+        }
+    }
+
+    pub fn alloc(&mut self, size: u64) -> Option<u64> {
+        self.alloc_aligned(size, 4096)
+    }
+
+    pub fn alloc_aligned(&mut self, size: u64, align: u64) -> Option<u64> {
+        let align = align.max(4096);
+        let aligned = size.max(align).next_multiple_of(align);
+        for idx in 0..self.free.len() {
+            let (s, e) = self.free[idx];
+            let cand = s.next_multiple_of(align);
+            if cand <= e && (e - cand) >= aligned {
+                let end = cand + aligned;
+                if cand == s && end == e {
+                    self.free.remove(idx);
+                } else if cand == s {
+                    self.free[idx].0 = end;
+                } else if end == e {
+                    self.free[idx].1 = cand;
+                } else {
+                    self.free[idx].1 = cand;
+                    self.free.insert(idx + 1, (end, e));
+                }
+                return Some(cand);
+            }
+        }
+        None
+    }
+
+    pub fn free(&mut self, va: u64, size: u64) {
+        let aligned = size.max(4096).next_multiple_of(4096);
+        let end = va + aligned;
+        let pos = self
+            .free
+            .binary_search_by_key(&va, |&(s, _)| s)
+            .unwrap_or_else(|p| p);
+        self.free.insert(pos, (va, end));
+        // Coalesce with next
+        if pos + 1 < self.free.len() && self.free[pos].1 == self.free[pos + 1].0 {
+            self.free[pos].1 = self.free[pos + 1].1;
+            self.free.remove(pos + 1);
+        }
+        // Coalesce with prev
+        if pos > 0 && self.free[pos - 1].1 == self.free[pos].0 {
+            self.free[pos - 1].1 = self.free[pos].1;
+            self.free.remove(pos);
+        }
+    }
+}
+
+struct ManagedChunk {
+    handle: u32,
+    dmabuf_fd: i32,
+    _size: usize,
+    gpu_va: Option<u64>,
+}
+
+/// Arbitrarily large (multi-GiB capable) unified-memory `nvmap` + `nvgpu` AS buffer
+/// mapped contiguously into both CPU and GPU virtual address spaces.
+pub struct ManagedBuffer {
+    pub gpu_va: u64,
+    pub requested_size: usize,
+    pub aligned_size: usize,
+    pub page_size: u32,
+    pub cpu: *mut u8,
+    chunks: Vec<ManagedChunk>,
+    allocated_space: bool,
+}
+
+// SAFETY: ManagedBuffer holds mmap'd DMA buffers owned exclusively behind runtime mutex/sync rules.
+unsafe impl Send for ManagedBuffer {}
+unsafe impl Sync for ManagedBuffer {}
+
+impl ManagedBuffer {
+    pub fn alloc(
+        sess: &mut GpuSession,
+        va_alloc: &mut VaAllocator,
+        size: usize,
+        nvmap_flags: u32,
+    ) -> Result<Self, String> {
+        Self::alloc_with_cache(sess, va_alloc, size, nvmap_flags, false)
+    }
+
+    pub fn alloc_with_cache(
+        sess: &mut GpuSession,
+        va_alloc: &mut VaAllocator,
+        size: usize,
+        nvmap_flags: u32,
+        gpu_cacheable: bool,
+    ) -> Result<Self, String> {
+        let map_flags = if gpu_cacheable {
+            // Matches proprietary libcuda 0x805 for CPU-cached + GPU-L2-cached device allocations.
+            NVGPU_AS_MAP_FLAGS_FIXED_OFFSET
+                | (NVGPU_AS_MAP_ACCESS_READ_WRITE << NVGPU_AS_MAP_FLAGS_ACCESS_SHIFT)
+                | NVGPU_AS_MAP_FLAGS_CACHEABLE
+        } else {
+            sess.map_flags
+        };
+        Self::alloc_inner(sess, va_alloc, size, nvmap_flags, map_flags, 4096)
+    }
+
+    fn alloc_inner(
+        sess: &mut GpuSession,
+        va_alloc: &mut VaAllocator,
+        size: usize,
+        nvmap_flags: u32,
+        map_flags: u32,
+        page_size: u32,
+    ) -> Result<Self, String> {
+        let ps = usize::try_from(page_size).unwrap().max(4096);
+        let aligned_size = size.max(ps).next_multiple_of(ps);
+        let gpu_va = va_alloc.alloc_aligned(aligned_size as u64, ps as u64).ok_or_else(|| {
+            format!("GPU VA allocator exhausted allocating {aligned_size} bytes")
+        })?;
+
+        let mut sp_args = NvgpuAsAllocSpaceArgs {
+            pages: (aligned_size / ps) as u64,
+            page_size,
+            flags: NVGPU_AS_ALLOC_SPACE_FLAGS_FIXED_OFFSET,
+            offset_or_align: gpu_va,
+            padding: [0; 2],
+        };
+        if let Err(e) = xioctl(sess.as_fd, NVGPU_AS_IOCTL_ALLOC_SPACE, &mut sp_args) {
+            va_alloc.free(gpu_va, aligned_size as u64);
+            return Err(format!(
+                "ALLOC_SPACE(va=0x{gpu_va:x}, size={aligned_size}, page_size={page_size}) failed: errno={e}"
+            ));
+        }
+
+        // Reserve one contiguous virtual span on CPU so chunks overlay contiguously via MAP_FIXED.
+        let cpu_base = unsafe {
+            mmap(
+                core::ptr::null_mut(),
+                aligned_size,
+                PROT_NONE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if cpu_base == MAP_FAILED {
+            let err = last_errno();
+            let mut fs = NvgpuAsFreeSpaceArgs {
+                offset: gpu_va,
+                pages: (aligned_size / ps) as u64,
+                page_size,
+                padding: [0; 3],
+            };
+            let _ = xioctl(sess.as_fd, NVGPU_AS_IOCTL_FREE_SPACE, &mut fs);
+            va_alloc.free(gpu_va, aligned_size as u64);
+            return Err(format!(
+                "mmap(PROT_NONE, size={aligned_size}) failed: errno={err}"
+            ));
+        }
+
+        let mut mb = Self {
+            gpu_va,
+            requested_size: size,
+            aligned_size,
+            page_size,
+            cpu: cpu_base as *mut u8,
+            chunks: Vec::new(),
+            allocated_space: true,
+        };
+
+        let mut off = 0usize;
+        while off < aligned_size {
+            let chunk_len = (aligned_size - off).min(MAX_NVMAP_CHUNK_BYTES);
+            let mut create = NvmapCreateHandle {
+                size_or_fd: chunk_len as u32,
+                handle: 0,
+            };
+            if let Err(e) = xioctl(sess.nvmap_fd, NVMAP_IOC_CREATE, &mut create) {
+                mb.teardown(sess.nvmap_fd, sess.as_fd, va_alloc);
+                return Err(format!(
+                    "NVMAP_IOC_CREATE({chunk_len}) failed: errno={e}"
+                ));
+            }
+            let handle = create.handle;
+
+            if let Err(e) =
+                alloc_handle_with_probe(sess.nvmap_fd, handle, nvmap_flags, &mut sess.dialect)
+            {
+                let _ = xioctl_val(sess.nvmap_fd, NVMAP_IOC_FREE, handle as u64);
+                mb.teardown(sess.nvmap_fd, sess.as_fd, va_alloc);
+                return Err(e);
+            }
+
+            let mut get_fd = NvmapCreateHandle {
+                size_or_fd: 0,
+                handle,
+            };
+            if let Err(e) = xioctl(sess.nvmap_fd, NVMAP_IOC_GET_FD, &mut get_fd) {
+                let _ = xioctl_val(sess.nvmap_fd, NVMAP_IOC_FREE, handle as u64);
+                mb.teardown(sess.nvmap_fd, sess.as_fd, va_alloc);
+                return Err(format!("NVMAP_IOC_GET_FD failed: errno={e}"));
+            }
+            let dmabuf_fd = get_fd.size_or_fd as i32;
+
+            let chunk_va = gpu_va + (off as u64);
+            let mut map_args = NvgpuAsMapBufferExArgs {
+                flags: map_flags,
+                compr_kind: NVGPU_KIND_INVALID,
+                incompr_kind: 0,
+                dmabuf_fd: dmabuf_fd as u32,
+                page_size,
+                buffer_offset: 0,
+                mapping_size: chunk_len as u64,
+                offset: chunk_va,
+            };
+            if let Err(e) = xioctl(sess.as_fd, NVGPU_AS_IOCTL_MAP_BUFFER_EX, &mut map_args) {
+                unsafe { close(dmabuf_fd) };
+                let _ = xioctl_val(sess.nvmap_fd, NVMAP_IOC_FREE, handle as u64);
+                mb.teardown(sess.nvmap_fd, sess.as_fd, va_alloc);
+                return Err(format!(
+                    "MAP_BUFFER_EX(va=0x{chunk_va:x}, size={chunk_len}, ps={page_size}) failed: errno={e}"
+                ));
+            }
+
+            let mapped = unsafe {
+                mmap(
+                    mb.cpu.add(off) as *mut c_void,
+                    chunk_len,
+                    PROT_READ | PROT_WRITE,
+                    MAP_SHARED | MAP_FIXED,
+                    dmabuf_fd,
+                    0,
+                )
+            };
+            if mapped == MAP_FAILED {
+                let err = last_errno();
+                let mut unmap = NvgpuAsUnmapBufferArgs { offset: chunk_va };
+                let _ = xioctl(sess.as_fd, NVGPU_AS_IOCTL_UNMAP_BUFFER, &mut unmap);
+                unsafe { close(dmabuf_fd) };
+                let _ = xioctl_val(sess.nvmap_fd, NVMAP_IOC_FREE, handle as u64);
+                mb.teardown(sess.nvmap_fd, sess.as_fd, va_alloc);
+                return Err(format!(
+                    "mmap(MAP_FIXED, dmabuf_fd={dmabuf_fd}, len={chunk_len}) failed: errno={err}"
+                ));
+            }
+
+            mb.chunks.push(ManagedChunk {
+                handle,
+                dmabuf_fd,
+                _size: chunk_len,
+                gpu_va: Some(chunk_va),
+            });
+            off += chunk_len;
+        }
+
+        Ok(mb)
+    }
+
+    pub fn teardown(&mut self, nvmap_fd: i32, as_fd: i32, va_alloc: &mut VaAllocator) {
+        for c in self.chunks.iter_mut().rev() {
+            if let Some(va) = c.gpu_va.take() {
+                let mut unmap = NvgpuAsUnmapBufferArgs { offset: va };
+                let _ = xioctl(as_fd, NVGPU_AS_IOCTL_UNMAP_BUFFER, &mut unmap);
+            }
+            if c.dmabuf_fd >= 0 {
+                unsafe { close(c.dmabuf_fd) };
+                c.dmabuf_fd = -1;
+            }
+            if c.handle != 0 {
+                let _ = xioctl_val(nvmap_fd, NVMAP_IOC_FREE, c.handle as u64);
+                c.handle = 0;
+            }
+        }
+        self.chunks.clear();
+        if !self.cpu.is_null() {
+            unsafe { munmap(self.cpu as *mut c_void, self.aligned_size) };
+            self.cpu = core::ptr::null_mut();
+        }
+        if self.allocated_space {
+            let ps = self.page_size.max(4096);
+            let mut fs = NvgpuAsFreeSpaceArgs {
+                offset: self.gpu_va,
+                pages: (self.aligned_size / ps as usize) as u64,
+                page_size: ps,
+                padding: [0; 3],
+            };
+            let _ = xioctl(as_fd, NVGPU_AS_IOCTL_FREE_SPACE, &mut fs);
+            va_alloc.free(self.gpu_va, self.aligned_size as u64);
+            self.allocated_space = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn va_allocator_allocates_and_coalesces() {
+        let mut a = VaAllocator::new(0x1_0000_0000, 0x1_0010_0000);
+        let p1 = a.alloc(4096).unwrap();
+        let p2 = a.alloc(8192).unwrap();
+        let p3 = a.alloc(4096).unwrap();
+        assert_eq!(p1, 0x1_0000_0000);
+        assert_eq!(p2, 0x1_0000_1000);
+        assert_eq!(p3, 0x1_0000_3000);
+
+        a.free(p2, 8192);
+        a.free(p1, 4096);
+        a.free(p3, 4096);
+        assert_eq!(a.free.len(), 1);
+        assert_eq!(a.free[0], (0x1_0000_0000, 0x1_0010_0000));
+    }
+
+    #[test]
+    fn va_allocator_aligns_64k_and_coalesces() {
+        let mut a = VaAllocator::new(0x1_0000_0000, 0x1_0010_0000);
+        let p1 = a.alloc(4096).unwrap();
+        let p2 = a.alloc_aligned(65536, 65536).unwrap();
+        assert_eq!(p1, 0x1_0000_0000);
+        assert_eq!(p2, 0x1_0001_0000);
+        let p3 = a.alloc(4096).unwrap();
+        assert_eq!(p3, 0x1_0000_1000);
+
+        a.free(p1, 4096);
+        a.free(p2, 65536);
+        a.free(p3, 4096);
+        assert_eq!(a.free, vec![(0x1_0000_0000, 0x1_0010_0000)]);
     }
 }

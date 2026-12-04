@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Native CUDA 12.6 sm_72 paged GQA attention kernel wrapper for xavier_lite."""
 
 from __future__ import annotations

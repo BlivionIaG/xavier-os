@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Configuration for xavier_lite inference server."""
 
 from dataclasses import dataclass, field
@@ -37,8 +38,8 @@ class EngineConfig:
     top_k: int = 40
     max_new_tokens: int = 2048
     # Kernel selection
-    use_awq_gemm: bool = True  # Use 1Cat-vLLM AWQ kernel (sm_72 build)
-    use_flash_attn: bool = True  # Use 1Cat-vLLM FlashAttention-2 (sm_72 build)
+    use_awq_gemm: bool = True  # Use native sm_72 AWQ GEMM kernel
+    use_flash_attn: bool = True  # Use native sm_72 paged FlashAttention kernel
     use_paged_kv: bool = True  # Use paged KV cache
     # Fallback: if kernels not built, use PyTorch ops
     fallback_to_pytorch: bool = True

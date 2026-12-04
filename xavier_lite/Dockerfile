@@ -15,55 +15,21 @@
 
 FROM dustynv/l4t-pytorch:r35.6.1-cu124-22.04
 
-LABEL maintainer="BlivionIaG <maintainer@xavier.invalid>" \
+LABEL maintainer="BlivionIaG" \
       description="xavier_lite: PagedAttention-lite W4A16 inference on Xavier" \
       version="0.1.0"
 
-# Build dependencies for 1Cat-vLLM kernels + xavier_lite
+# Build dependencies for native sm_72 kernels + xavier_lite
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        build-essential cmake git ninja-build \
-        libopenblas-dev libopenmpi-dev \
+        build-essential cmake ninja-build \
         huggingface-cli \
     && rm -rf /var/lib/apt/lists/*
 
-# Build 1Cat-vLLM kernels for sm_72 (Xavier)
-# Phase 2.1: Change compute_70 -> compute_72 in setup.py and CMakeLists.txt
-ARG ONECAT_REF=master
-RUN git clone --depth 1 --branch ${ONECAT_REF} https://github.com/1CatAI/1Cat-vLLM.git /opt/1Cat-vLLM
-
-# Patch 1Cat-vLLM to target sm_72 (Volta, Xavier) instead of sm_70 (V100)
-# The kernels are arch-agnostic; just the build flags change.
-RUN cd /opt/1Cat-vLLM && \
-    # FlashAttention-2 V100: change compute_70 to compute_72 in setup.py
-    sed -i 's/arch=compute_70,code=sm_70/arch=compute_72,code=sm_72/g' \
-        flash-attention-v100/setup.py && \
-    # Root setup.py: set default arch list to 7.2
-    sed -i 's/"FLASH_ATTN_V100_CUDA_ARCH_LIST", "7.0"/"FLASH_ATTN_V100_CUDA_ARCH_LIST", "7.2"/' \
-        setup.py && \
-    # Root CMakeLists.txt: change "7.0" to "7.2" in SM70_TURBOMIND_ARCHS and MARLIN_SM70_ARCHS
-    sed -i 's/SM70_TURBOMIND_ARCHS "7.0"/SM70_TURBOMIND_ARCHS "7.2"/' CMakeLists.txt && \
-    sed -i 's/MARLIN_SM70_ARCHS "7.0"/MARLIN_SM70_ARCHS "7.2"/' CMakeLists.txt
-
-# Build flash-attention-v100 for sm_72
-ENV TORCH_CUDA_ARCH_LIST="7.2"
-ENV FLASH_ATTN_V100_CUDA_ARCH_LIST="7.2"
-RUN cd /opt/1Cat-vLLM/flash-attention-v100 && \
-    TORCH_CUDA_ARCH_LIST="7.2" FLASH_ATTN_V100_CUDA_ARCH_LIST="7.2" \
-    pip install -e . --no-build-isolation
-
-# Build awq_sm70_gemm (TurboMind SM70 AWQ kernels)
-# Note: This is a complex build. See scripts/post-install/build_awq_kernels.sh
-# for the full build procedure.
-RUN cd /opt/1Cat-vLLM/csrc/sm70_turbomind && \
-    TORCH_CUDA_ARCH_LIST="7.2" \
-    pip install -e . --no-build-isolation || \
-    echo "WARNING: awq_sm70_gemm build failed, will use PyTorch fallback"
-
-# Install xavier_lite
+# Install xavier_lite and build native sm_72 CUDA kernels
 WORKDIR /opt/xavier
 COPY xavier_lite/ /opt/xavier/xavier_lite/
 COPY pyproject.toml /opt/xavier/
-RUN pip install -e .
+RUN make -C xavier_lite/kernels && pip install -e .
 
 # Pre-download the default AWQ model (Qwen2.5-7B-Instruct-AWQ, ~4 GB)
 # Uses HF cache, no --local-dir (matches repo convention)

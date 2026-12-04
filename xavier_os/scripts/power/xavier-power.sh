@@ -1,24 +1,39 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
 # xavier-power.sh - Mainline power telemetry (INA3221/hwmon/thermal/CPU/GPU/EMC/ASPM)
 # and T194 power-profile manager (mirroring nvpmodel_t194.conf) for Jetson AGX Xavier.
 #
 # Usage:
-#   xavier-power.sh [--sysfs-root DIR] [--debugfs-root DIR] status [--json]
-#   xavier-power.sh [--sysfs-root DIR] [--debugfs-root DIR] watch [SECONDS] [INTERVAL]
+#   xavier-power.sh [--sysfs-root DIR] [--debugfs-root DIR] [--conf FILE] [-q|--quiet] status [--json]
+#   xavier-power.sh [--sysfs-root DIR] [--debugfs-root DIR] [-q|--quiet] watch [SECONDS] [INTERVAL]
 #   xavier-power.sh list
-#   xavier-power.sh [--sysfs-root DIR] profile <NAME|ID|eco> [--dry-run] [--allow-maxn] [--aspm POLICY]
-#   xavier-power.sh [--sysfs-root DIR] eco [--dry-run] [--aspm POLICY]
+#   xavier-power.sh [--sysfs-root DIR] [--conf FILE] [-q|--quiet] profile <NAME|ID|eco|15w-perf|15w-stock> [--dry-run] [--allow-maxn] [--aspm POLICY] [-m|--media max|mid|low|ondemand|keep] [--persist]
+#   xavier-power.sh [--sysfs-root DIR] [--conf FILE] [-q|--quiet] eco [--dry-run] [--aspm POLICY] [-m|--media ...] [--persist]
+#   xavier-power.sh [--sysfs-root DIR] [--conf FILE] [-q|--quiet] apply-saved [--dry-run]
 set -euo pipefail
+
+export PATH="$PATH:/usr/local/sbin:/usr/local/bin"
 
 PROG=$(basename "$0")
 SYSFS_ROOT=/sys
 DEBUGFS_ROOT=
+POWER_CONF=${XAVIER_POWER_CONF:-/etc/xavier/power.conf}
+QUIET=0
+
+MEDIA_ENGINES=(
+  15140000.nvdec
+  15480000.nvdec
+  154c0000.nvenc
+  15a80000.nvenc
+  15340000.vic
+  15380000.nvjpg
+)
 
 die() { echo "$PROG: $*" >&2; exit 1; }
-say() { echo "$PROG: $*"; }
+say() { ((QUIET)) || echo "$PROG: $*"; }
 
 usage() {
-  sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 # Parse global options before subcommand
@@ -26,6 +41,8 @@ while (($#)); do
   case $1 in
     --sysfs-root) (($# >= 2)) || die "--sysfs-root needs a path"; SYSFS_ROOT=${2%/}; shift 2 ;;
     --debugfs-root) (($# >= 2)) || die "--debugfs-root needs a path"; DEBUGFS_ROOT=${2%/}; shift 2 ;;
+    --conf) (($# >= 2)) || die "--conf needs a path"; POWER_CONF=$2; shift 2 ;;
+    -q | --quiet) QUIET=1; shift ;;
     -h | --help) usage; exit 0 ;;
     *) break ;;
   esac
@@ -68,7 +85,47 @@ find_gpu_device_dir() {
     echo "$SYSFS_ROOT/devices/platform/bus@0/17000000.gpu"
     return 0
   fi
+  if [[ -d $SYSFS_ROOT/devices/platform/17000000.gpu ]]; then
+    echo "$SYSFS_ROOT/devices/platform/17000000.gpu"
+    return 0
+  fi
   return 1
+}
+
+find_media_device_dir() {
+  local eng=$1 df="$SYSFS_ROOT/class/devfreq/$1"
+  if [[ -d $df/device ]]; then
+    echo "$df/device"
+    return 0
+  fi
+  if [[ -d $SYSFS_ROOT/devices/platform/bus@0/$eng ]]; then
+    echo "$SYSFS_ROOT/devices/platform/bus@0/$eng"
+    return 0
+  fi
+  if [[ -d $SYSFS_ROOT/devices/platform/$eng ]]; then
+    echo "$SYSFS_ROOT/devices/platform/$eng"
+    return 0
+  fi
+  return 1
+}
+
+collect_media_engines() {
+  local eng df dev gov cur mn mx pctrl pstat
+  for eng in "${MEDIA_ENGINES[@]}"; do
+    df="$SYSFS_ROOT/class/devfreq/$eng"
+    [[ -d $df ]] || continue
+    gov=$(rd "$df/governor")
+    cur=$(rd "$df/cur_freq")
+    mn=$(rd "$df/min_freq")
+    mx=$(rd "$df/max_freq")
+    pctrl="unknown"; pstat="unknown"
+    if dev=$(find_media_device_dir "$eng"); then
+      [[ -r $dev/power/control ]] && pctrl=$(rd "$dev/power/control")
+      [[ -r $dev/power/runtime_status ]] && pstat=$(rd "$dev/power/runtime_status")
+    fi
+    printf '%s|%s|%s|%s|%s|%s|%s\n' \
+      "$eng" "${gov:-?}" "${cur:-0}" "${mn:-0}" "${mx:-0}" "${pctrl:-?}" "${pstat:-?}"
+  done
 }
 
 # Collect INA3221 rails as lines: "<hwmon>|<label>|<mv>|<ma>|<mw>"
@@ -217,6 +274,16 @@ cmd_status() {
       ((ti++)) && printf ','
       printf '{"zone":"%s","type":"%s","mc":%s}' "$(basename "$tz")" "$(json_escape "$tt")" "$tv"
     done
+    printf '],"media":['
+    local mi=0 mline meng mgov mcur mmin mmax mpctrl mpstat
+    while IFS= read -r mline; do
+      [[ -n $mline ]] || continue
+      IFS='|' read -r meng mgov mcur mmin mmax mpctrl mpstat <<<"$mline"
+      ((mi++)) && printf ','
+      printf '{"engine":"%s","governor":"%s","cur_hz":%s,"min_hz":%s,"max_hz":%s,"power_control":"%s","runtime_status":"%s"}' \
+        "$(json_escape "$meng")" "$(json_escape "$mgov")" "$mcur" "$mmin" "$mmax" \
+        "$(json_escape "$mpctrl")" "$(json_escape "$mpstat")"
+    done < <(collect_media_engines)
     printf ']}\n'
     return 0
   fi
@@ -275,6 +342,17 @@ cmd_status() {
   fi
   echo "  EMC rate       : $emc"
   echo "  PCIe ASPM      : $aspm"
+
+  echo "=== Media Engines (devfreq) ==="
+  local mline meng mgov mcur mmin mmax mpctrl mpstat mfound=0
+  while IFS= read -r mline; do
+    [[ -n $mline ]] || continue
+    mfound=1
+    IFS='|' read -r meng mgov mcur mmin mmax mpctrl mpstat <<<"$mline"
+    printf '  %-16s gov=%-14s cur=%-10s range=%s..%s Hz (pm=%s/%s)\n' \
+      "$meng" "$mgov" "$mcur" "$mmin" "$mmax" "$mpctrl" "$mpstat"
+  done < <(collect_media_engines)
+  ((mfound)) || echo "  (no media devfreq nodes found)"
 
   echo "=== Thermal & Fan ==="
   local tz tt tv
@@ -354,6 +432,7 @@ PROFILES=(
   "5|MODE_30W_4CORE|4|1804800|0|905250000|1600"
   "6|MODE_30W_2CORE|2|2112000|0|905250000|1600"
   "7|MODE_15W_DESKTOP|4|2188800|318750000|675750000|1331"
+  "8|MODE_15W_PERF|8|2265600|318750000|675750000|1331"
 )
 
 cmd_list() {
@@ -362,8 +441,9 @@ cmd_list() {
   for p in "${PROFILES[@]}"; do
     IFS='|' read -r id name cpus cmax gmin gmax emc <<<"$p"
     note=""
-    [[ $id == 7 ]] && note="default (15W desktop)"
-    [[ $id == 0 ]] && note="requires --allow-maxn"
+    [[ $id == 7 ]] && note="default (15W desktop, alias: 15w-stock)"
+    [[ $id == 8 ]] && note="15W perf (8 cores + max media, alias: 15w-perf)"
+    [[ $id == 0 || $id == 3 || $id == 4 || $id == 5 || $id == 6 ]] && note="requires --allow-maxn (>15W)"
     printf '%-3s %-18s %-6s %-13s %-21s %-8s %s\n' "$id" "$name" "$cpus" "$cmax" "${gmin}..${gmax}" "$emc" "$note"
   done
 }
@@ -390,23 +470,118 @@ write_val() {
   printf '%s\n' "$val" >"$path" || die "failed writing '$val' to $path"
 }
 
+write_if_diff() {
+  local path=$1 val=$2 dry=$3 cur
+  cur=$(rd "$path")
+  [[ $cur == "$val" ]] && return 0
+  write_val "$path" "$val" "$dry"
+}
+
+apply_media_clocks() { # $1=max|mid|low|ondemand|keep  $2=dry
+  local mode=${1:-keep} dry=$2 eng df avail first last target cur_min cur_max govs want_gov dev
+  [[ $mode == keep ]] && return 0
+  for eng in "${MEDIA_ENGINES[@]}"; do
+    df="$SYSFS_ROOT/class/devfreq/$eng"
+    [[ -d $df ]] || continue
+    avail=$(rd "$df/available_frequencies")
+    [[ -n $avail ]] || continue
+    first=$(awk '{ n=1e18; for(i=1;i<=NF;i++) if($i~/^[0-9]+$/ && $i+0<n) n=$i+0; if(n<1e18) print n }' <<<"$avail")
+    last=$(awk '{ x=0; for(i=1;i<=NF;i++) if($i~/^[0-9]+$/ && $i+0>x) x=$i+0; if(x>0) print x }' <<<"$avail")
+    [[ -n $first && -n $last ]] || continue
+    want_gov="userspace"
+    case $mode in
+      max) target=$last ;;
+      mid) target=$(pick_nearest_table_val "$((last * 3 / 4))" "$avail") ;;
+      low) target=$(pick_nearest_table_val "$((last / 2))" "$avail") ;;
+      ondemand)
+        target=$last
+        govs=$(rd "$df/available_governors")
+        grep -qw simple_ondemand <<<"$govs" && want_gov="simple_ondemand"
+        ;;
+      *) die "media mode must be max|mid|low|ondemand|keep (got '$mode')" ;;
+    esac
+
+    cur_min=$(rd "$df/min_freq")
+    cur_max=$(rd "$df/max_freq")
+    if [[ $want_gov == simple_ondemand ]]; then
+      [[ -w $df/min_freq && $cur_max =~ ^[0-9]+$ ]] && ((first <= cur_max)) && write_val "$df/min_freq" "$first" "$dry"
+      [[ -w $df/max_freq ]] && write_val "$df/max_freq" "$last" "$dry"
+      [[ -w $df/min_freq ]] && write_val "$df/min_freq" "$first" "$dry"
+      [[ -w $df/governor ]] && write_val "$df/governor" "simple_ondemand" "$dry"
+    else
+      [[ -w $df/governor ]] && write_val "$df/governor" "userspace" "$dry"
+      if [[ $cur_min =~ ^[0-9]+$ ]] && ((cur_min > target)) && [[ -w $df/min_freq ]]; then
+        write_val "$df/min_freq" "$first" "$dry"
+      fi
+      [[ -w $df/max_freq ]] && write_val "$df/max_freq" "$target" "$dry"
+      [[ -w $df/min_freq ]] && write_val "$df/min_freq" "$first" "$dry"
+      if [[ -w $df/userspace/set_freq ]]; then
+        write_val "$df/userspace/set_freq" "$target" "$dry"
+      fi
+    fi
+    if dev=$(find_media_device_dir "$eng") && [[ -w $dev/power/control ]]; then
+      write_if_diff "$dev/power/control" "auto" "$dry"
+    fi
+  done
+}
+
+persist_power_conf() { # $1=profile $2=aspm $3=media $4=allow_maxn
+  local prof=$1 aspm=$2 media=$3 allow=$4 dir tmp
+  dir=$(dirname "$POWER_CONF")
+  mkdir -p "$dir"
+  tmp=$(mktemp "$dir/.power.conf.XXXXXX")
+  local fan_mode="auto" emc_dyn="0"
+  if [[ -r $POWER_CONF ]]; then
+    fan_mode=$(awk -F= '/^FAN_MODE=/{print $2; exit}' "$POWER_CONF" || true)
+    emc_dyn=$(awk -F= '/^EMC_DYNAMIC=/{print $2; exit}' "$POWER_CONF" || true)
+    [[ -n $fan_mode ]] || fan_mode="auto"
+    [[ -n $emc_dyn ]] || emc_dyn="0"
+  fi
+  {
+    printf '# Managed by xavier-power\n'
+    printf 'POWER_PROFILE=%s\n' "$prof"
+    printf 'POWER_ASPM=%s\n' "${aspm:-default}"
+    printf 'POWER_MEDIA=%s\n' "${media:-max}"
+    printf 'POWER_ALLOW_MAXN=%s\n' "${allow:-0}"
+    printf 'FAN_MODE=%s\n' "$fan_mode"
+    printf 'EMC_DYNAMIC=%s\n' "$emc_dyn"
+  } >"$tmp"
+  chmod 0644 "$tmp"
+  mv -f "$tmp" "$POWER_CONF"
+  say "saved power config -> $POWER_CONF"
+}
+
 cmd_profile() {
-  local target="" dry=0 allow_maxn=0 aspm=""
+  local target="" dry=0 allow_maxn=0 aspm="" media_mode="" persist=0
   while (($#)); do
     case $1 in
       --dry-run) dry=1; shift ;;
       --allow-maxn) allow_maxn=1; shift ;;
       --aspm) (($# >= 2)) || die "--aspm needs a policy"; aspm=$2; shift 2 ;;
+      -m | --media) (($# >= 2)) || die "--media needs a mode"; media_mode=$2; shift 2 ;;
+      --persist) persist=1; shift ;;
+      -q | --quiet) QUIET=1; shift ;;
       -*) die "profile: unknown option '$1'" ;;
       *) [[ -z $target ]] || die "profile: unexpected extra argument '$1'"; target=$1; shift ;;
     esac
   done
   [[ -n $target ]] || die "profile: specify a profile name or ID (see '$PROG list')"
 
-  if [[ $target == eco || $target == ECO ]]; then
-    target=MODE_10W
-    [[ -n $aspm ]] || aspm=powersave
-  fi
+  case ${target,,} in
+    eco)
+      target=MODE_10W
+      [[ -n $aspm ]] || aspm=powersave
+      [[ -n $media_mode ]] || media_mode=low
+      ;;
+    15w-stock | stock)
+      target=MODE_15W_DESKTOP
+      [[ -n $media_mode ]] || media_mode=max
+      ;;
+    15w-perf)
+      target=MODE_15W_PERF
+      [[ -n $media_mode ]] || media_mode=max
+      ;;
+  esac
 
   local p id name cpus cmax gmin gmax emc found=""
   for p in "${PROFILES[@]}"; do
@@ -419,9 +594,15 @@ cmd_profile() {
   [[ -n $found ]] || die "unknown profile '$target' (see '$PROG list')"
   IFS='|' read -r id name cpus cmax gmin gmax emc <<<"$found"
 
-  if [[ $id == 0 && $allow_maxn -eq 0 ]]; then
-    die "refusing MAXN (ID 0) without --allow-maxn"
+  if ((id == 0 || id == 3 || id == 4 || id == 5 || id == 6)) && ((allow_maxn == 0)); then
+    die "refusing >15W/MAXN profile $name (ID $id) without --allow-maxn"
   fi
+
+  [[ -n $media_mode ]] || media_mode=max
+  case $media_mode in
+    max | mid | low | ondemand | keep) ;;
+    *) die "--media must be max|mid|low|ondemand|keep" ;;
+  esac
 
   if [[ -n $aspm ]]; then
     case $aspm in
@@ -434,7 +615,7 @@ cmd_profile() {
     die "profile changes require root (use --dry-run to preview)"
   fi
 
-  say "applying profile $id ($name): cpus=$cpus cpu_max=${cmax}kHz gpu=${gmin}..${gmax}Hz emc=${emc}MHz"
+  say "applying profile $id ($name): cpus=$cpus cpu_max=${cmax}kHz gpu=${gmin}..${gmax}Hz emc=${emc}MHz media=${media_mode}"
 
   local cpu on_val
   for cpu in 1 2 3 4 5 6 7; do
@@ -475,10 +656,12 @@ cmd_profile() {
   fi
 
   if gpu_dev=$(find_gpu_device_dir "$gpu_df"); then
-    [[ -e $gpu_dev/power/control ]] && write_val "$gpu_dev/power/control" "auto" "$dry"
-    [[ -e $gpu_dev/railgate_enable ]] && write_val "$gpu_dev/railgate_enable" "1" "$dry"
-    [[ -e $gpu_dev/elpg_enable ]] && write_val "$gpu_dev/elpg_enable" "1" "$dry"
+    [[ -e $gpu_dev/power/control ]] && write_if_diff "$gpu_dev/power/control" "auto" "$dry"
+    [[ -e $gpu_dev/railgate_enable ]] && write_if_diff "$gpu_dev/railgate_enable" "1" "$dry"
+    [[ -e $gpu_dev/elpg_enable ]] && write_if_diff "$gpu_dev/elpg_enable" "1" "$dry"
   fi
+
+  apply_media_clocks "$media_mode" "$dry"
 
   if [[ $SYSFS_ROOT == /sys ]] && command -v xavier-emc-pin >/dev/null 2>&1; then
     if ((dry)); then
@@ -498,6 +681,42 @@ cmd_profile() {
       say "note: PCIe ASPM policy node $ap absent"
     fi
   fi
+
+  if ((persist)); then
+    if ((dry)); then
+      say "[dry-run] persist POWER_PROFILE=$name to $POWER_CONF"
+    else
+      persist_power_conf "$name" "$aspm" "$media_mode" "$allow_maxn"
+    fi
+  fi
+}
+
+cmd_apply_saved() {
+  local dry=0
+  while (($#)); do
+    case $1 in
+      --dry-run) dry=1; shift ;;
+      -q | --quiet) QUIET=1; shift ;;
+      *) die "apply-saved: unknown option '$1'" ;;
+    esac
+  done
+  local prof="MODE_15W_DESKTOP" aspm="" media="max" allow=0 k v
+  if [[ -r $POWER_CONF ]]; then
+    while IFS='=' read -r k v; do
+      v=${v%%#*}; v=${v//[[:space:]]/}
+      case $k in
+        POWER_PROFILE) [[ -n $v ]] && prof=$v ;;
+        POWER_ASPM) aspm=$v ;;
+        POWER_MEDIA) [[ -n $v ]] && media=$v ;;
+        POWER_ALLOW_MAXN) [[ $v == 1 ]] && allow=1 ;;
+      esac
+    done <"$POWER_CONF"
+  fi
+  local args=("$prof" -m "$media")
+  [[ -n $aspm ]] && args+=(--aspm "$aspm")
+  ((allow)) && args+=(--allow-maxn)
+  ((dry)) && args+=(--dry-run)
+  cmd_profile "${args[@]}"
 }
 
 case $cmd in
@@ -506,5 +725,6 @@ case $cmd in
   list) cmd_list "$@" ;;
   profile) cmd_profile "$@" ;;
   eco) cmd_profile eco "$@" ;;
-  *) die "unknown command '$cmd' (expected status|watch|list|profile|eco)" ;;
+  apply-saved) cmd_apply_saved "$@" ;;
+  *) die "unknown command '$cmd' (expected status|watch|list|profile|eco|apply-saved)" ;;
 esac

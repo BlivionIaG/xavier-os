@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 #define _GNU_SOURCE
 #define NVML_NO_UNVERSIONED_FUNC_DEFS
 
@@ -214,16 +215,35 @@ nvmlReturn_t nvmlSystemGetCudaDriverVersion_v2(int *cudaDriverVersion) {
   if (!cudaDriverVersion) return NVML_ERROR_INVALID_ARGUMENT;
 
   int ver = XAVIER_DEFAULT_CUDA_DRV;
+  int found = 0;
   pthread_mutex_lock(&g_lock);
-  if (!g_libcuda) {
-    g_libcuda = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
-    if (!g_libcuda) g_libcuda = dlopen("/usr/lib/aarch64-linux-gnu/nvidia/libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
-  }
-  if (g_libcuda) {
+  void *nvdrv_loaded = dlopen("libnvdriver_cuda.so", RTLD_LAZY | RTLD_NOLOAD);
+  if (nvdrv_loaded) {
     typedef int (*cu_drv_ver_fn)(int *);
-    cu_drv_ver_fn fn = (cu_drv_ver_fn)dlsym(g_libcuda, "cuDriverGetVersion");
+    cu_drv_ver_fn fn = (cu_drv_ver_fn)dlsym(nvdrv_loaded, "cuDriverGetVersion");
     int probed = 0;
-    if (fn && fn(&probed) == 0 && probed > 0) ver = probed;
+    if (fn && fn(&probed) == 0 && probed > 0) {
+      ver = probed;
+      found = 1;
+    }
+    dlclose(nvdrv_loaded);
+  }
+  if (!found) {
+    if (!g_libcuda) {
+      if (access("/dev/nvidia-rs-rmapi-gpu0", F_OK) == 0 &&
+          access("/dev/nvgpu/igpu0/ctrl", F_OK) != 0) {
+        g_libcuda = dlopen("/opt/nvdriver-gv11b/cuda-shim/libnvdriver_cuda.so", RTLD_LAZY | RTLD_LOCAL);
+        if (!g_libcuda) g_libcuda = dlopen("libnvdriver_cuda.so", RTLD_LAZY | RTLD_LOCAL);
+      }
+      if (!g_libcuda) g_libcuda = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+      if (!g_libcuda) g_libcuda = dlopen("/usr/lib/aarch64-linux-gnu/nvidia/libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+    }
+    if (g_libcuda) {
+      typedef int (*cu_drv_ver_fn)(int *);
+      cu_drv_ver_fn fn = (cu_drv_ver_fn)dlsym(g_libcuda, "cuDriverGetVersion");
+      int probed = 0;
+      if (fn && fn(&probed) == 0 && probed > 0) ver = probed;
+    }
   }
   pthread_mutex_unlock(&g_lock);
   *cudaDriverVersion = ver;
@@ -238,7 +258,12 @@ nvmlReturn_t nvmlDeviceGetCount_v2(unsigned int *deviceCount) {
   nvmlReturn_t rc = check_init();
   if (rc != NVML_SUCCESS) return rc;
   if (!deviceCount) return NVML_ERROR_INVALID_ARGUMENT;
-  *deviceCount = (access("/dev/nvgpu/igpu0/ctrl", F_OK) == 0 || access("/dev/nvmap", F_OK) == 0) ? 1U : 0U;
+  int present = (access("/dev/nvgpu/igpu0/ctrl", F_OK) == 0 ||
+                 access("/dev/nvmap", F_OK) == 0 ||
+                 access("/dev/nvidia-rs-rmapi-gpu0", F_OK) == 0 ||
+                 access("/dev/nvidia-rs-rmapi-ctl", F_OK) == 0 ||
+                 access("/sys/devices/platform/bus@0/17000000.gpu", F_OK) == 0);
+  *deviceCount = present ? 1U : 0U;
   return NVML_SUCCESS;
 }
 
@@ -455,7 +480,12 @@ nvmlReturn_t nvmlDeviceGetPowerManagementLimit(nvmlDevice_t device, unsigned int
   nvmlReturn_t rc = check_dev(device);
   if (rc != NVML_SUCCESS) return rc;
   if (!limit) return NVML_ERROR_INVALID_ARGUMENT;
-  *limit = XAVIER_PWR_DEFAULT_MW;
+  unsigned long long hz = 0;
+  if (read_ull_file("/sys/class/devfreq/17000000.gpu/max_freq", &hz) == 0 && hz > 700000000ULL) {
+    *limit = XAVIER_PWR_MAX_MW;
+  } else {
+    *limit = XAVIER_PWR_DEFAULT_MW;
+  }
   return NVML_SUCCESS;
 }
 
@@ -564,6 +594,10 @@ nvmlReturn_t nvmlDeviceGetClockInfo(nvmlDevice_t device, nvmlClockType_t type, u
   unsigned long long hz = 0;
   if (type == NVML_CLOCK_GRAPHICS || type == NVML_CLOCK_SM) {
     if (read_ull_file("/sys/class/devfreq/17000000.gpu/cur_freq", &hz) == 0) {
+      *clock = (unsigned int)(hz / 1000000ULL);
+      return NVML_SUCCESS;
+    }
+    if (read_ull_file("/sys/kernel/debug/clk/gpcclk/clk_rate", &hz) == 0 && hz > 0) {
       *clock = (unsigned int)(hz / 1000000ULL);
       return NVML_SUCCESS;
     }
@@ -733,7 +767,26 @@ static unsigned long long read_pid_rss_bytes(const char *pid_str) {
   return kb * 1024ULL;
 }
 
-static nvmlReturn_t scan_gpu_processes(unsigned int *infoCount, void *infos, int abi_ver) {
+nvmlReturn_t nvmlDeviceGetEncoderUtilization(nvmlDevice_t device, unsigned int *utilization, unsigned int *samplingPeriodUs) {
+  nvmlReturn_t rc = check_dev(device);
+  if (rc != NVML_SUCCESS) return rc;
+  if (!utilization || !samplingPeriodUs) return NVML_ERROR_INVALID_ARGUMENT;
+  return NVML_ERROR_NOT_SUPPORTED;
+}
+
+nvmlReturn_t nvmlDeviceGetDecoderUtilization(nvmlDevice_t device, unsigned int *utilization, unsigned int *samplingPeriodUs) {
+  nvmlReturn_t rc = check_dev(device);
+  if (rc != NVML_SUCCESS) return rc;
+  if (!utilization || !samplingPeriodUs) return NVML_ERROR_INVALID_ARGUMENT;
+  return NVML_ERROR_NOT_SUPPORTED;
+}
+
+enum xavier_proc_kind {
+  XAVIER_PROC_COMPUTE = 0,
+  XAVIER_PROC_GRAPHICS = 1,
+};
+
+static nvmlReturn_t scan_gpu_processes(unsigned int *infoCount, void *infos, int abi_ver, enum xavier_proc_kind kind) {
   if (!infoCount) return NVML_ERROR_INVALID_ARGUMENT;
   unsigned int cap = *infoCount;
   if (cap > 0 && !infos) return NVML_ERROR_INVALID_ARGUMENT;
@@ -756,7 +809,9 @@ static nvmlReturn_t scan_gpu_processes(unsigned int *infoCount, void *infos, int
     DIR *fdd = opendir(fd_dir);
     if (!fdd) continue;
 
-    int is_gpu_proc = 0;
+    int has_dri_card = 0;
+    int has_compute = 0;
+    int has_gfx = 0;
     int dfd = dirfd(fdd);
     struct dirent *fde;
     while ((fde = readdir(fdd)) != NULL) {
@@ -765,14 +820,29 @@ static nvmlReturn_t scan_gpu_processes(unsigned int *infoCount, void *infos, int
       ssize_t ln = readlinkat(dfd, fde->d_name, link_buf, sizeof(link_buf) - 1);
       if (ln <= 0) continue;
       link_buf[ln] = '\0';
-      if (strncmp(link_buf, "/dev/nvgpu", 10) == 0 || strncmp(link_buf, "/dev/nvmap", 10) == 0) {
-        is_gpu_proc = 1;
-        break;
+      if (strncmp(link_buf, "/dev/dri/card", 13) == 0) {
+        has_dri_card = 1;
+      } else if (strncmp(link_buf, "/dev/nvgpu", 10) == 0 ||
+                 strncmp(link_buf, "/dev/nvhost-gpu", 15) == 0 ||
+                 strncmp(link_buf, "/dev/nvhost-as-gpu", 18) == 0 ||
+                 strncmp(link_buf, "/dev/nvidia-rs-rmapi", 20) == 0 ||
+                 strncmp(link_buf, "anon_inode:nvgpu-", 17) == 0) {
+        has_compute = 1;
+      } else if (strncmp(link_buf, "/dev/dri/renderD", 16) == 0 ||
+                 strncmp(link_buf, "/dev/nvmap", 10) == 0) {
+        has_gfx = 1;
       }
     }
     closedir(fdd);
 
-    if (!is_gpu_proc) continue;
+    int matched = 0;
+    if (kind == XAVIER_PROC_GRAPHICS) {
+      matched = has_dri_card || (!has_compute && has_gfx);
+    } else {
+      matched = !has_dri_card && has_compute;
+    }
+    if (!matched) continue;
+
     if (found < cap) {
       unsigned long long pid_u64 = 0;
       if (parse_u64_str(pde->d_name, &pid_u64, 0) != 0) continue;
@@ -800,24 +870,27 @@ static nvmlReturn_t scan_gpu_processes(unsigned int *infoCount, void *infos, int
 
 nvmlReturn_t nvmlDeviceGetComputeRunningProcesses(nvmlDevice_t device, unsigned int *infoCount, nvmlProcessInfo_v1_t *infos) {
   nvmlReturn_t rc = check_dev(device);
-  return rc != NVML_SUCCESS ? rc : scan_gpu_processes(infoCount, infos, 1);
+  return rc != NVML_SUCCESS ? rc : scan_gpu_processes(infoCount, infos, 1, XAVIER_PROC_COMPUTE);
 }
 nvmlReturn_t nvmlDeviceGetComputeRunningProcesses_v2(nvmlDevice_t device, unsigned int *infoCount, nvmlProcessInfo_v2_t *infos) {
   nvmlReturn_t rc = check_dev(device);
-  return rc != NVML_SUCCESS ? rc : scan_gpu_processes(infoCount, infos, 2);
+  return rc != NVML_SUCCESS ? rc : scan_gpu_processes(infoCount, infos, 2, XAVIER_PROC_COMPUTE);
 }
 nvmlReturn_t nvmlDeviceGetComputeRunningProcesses_v3(nvmlDevice_t device, unsigned int *infoCount, nvmlProcessInfo_t *infos) {
   nvmlReturn_t rc = check_dev(device);
-  return rc != NVML_SUCCESS ? rc : scan_gpu_processes(infoCount, infos, 3);
+  return rc != NVML_SUCCESS ? rc : scan_gpu_processes(infoCount, infos, 3, XAVIER_PROC_COMPUTE);
 }
 nvmlReturn_t nvmlDeviceGetGraphicsRunningProcesses(nvmlDevice_t device, unsigned int *infoCount, nvmlProcessInfo_v1_t *infos) {
-  return nvmlDeviceGetComputeRunningProcesses(device, infoCount, infos);
+  nvmlReturn_t rc = check_dev(device);
+  return rc != NVML_SUCCESS ? rc : scan_gpu_processes(infoCount, infos, 1, XAVIER_PROC_GRAPHICS);
 }
 nvmlReturn_t nvmlDeviceGetGraphicsRunningProcesses_v2(nvmlDevice_t device, unsigned int *infoCount, nvmlProcessInfo_v2_t *infos) {
-  return nvmlDeviceGetComputeRunningProcesses_v2(device, infoCount, infos);
+  nvmlReturn_t rc = check_dev(device);
+  return rc != NVML_SUCCESS ? rc : scan_gpu_processes(infoCount, infos, 2, XAVIER_PROC_GRAPHICS);
 }
 nvmlReturn_t nvmlDeviceGetGraphicsRunningProcesses_v3(nvmlDevice_t device, unsigned int *infoCount, nvmlProcessInfo_t *infos) {
-  return nvmlDeviceGetComputeRunningProcesses_v3(device, infoCount, infos);
+  nvmlReturn_t rc = check_dev(device);
+  return rc != NVML_SUCCESS ? rc : scan_gpu_processes(infoCount, infos, 3, XAVIER_PROC_GRAPHICS);
 }
 
 nvmlReturn_t nvmlDeviceGetProcessUtilization(nvmlDevice_t device, nvmlProcessUtilizationSample_t *utilization, unsigned int *processSamplesCount, unsigned long long lastSeenTimeStamp) {

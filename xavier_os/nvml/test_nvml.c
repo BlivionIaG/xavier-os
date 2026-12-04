@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 #define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <dirent.h>
@@ -87,15 +88,31 @@ int main(void) {
   nvmlUtilization_t util;
   assert(nvmlDeviceGetUtilizationRates(dev, &util) == NVML_SUCCESS && util.gpu <= 100);
 
-  unsigned int pcnt = 0;
-  nvmlReturn_t prc = nvmlDeviceGetComputeRunningProcesses(dev, &pcnt, NULL);
+  unsigned int enc_u = 0, enc_sp = 0, dec_u = 0, dec_sp = 0;
+  assert(nvmlDeviceGetEncoderUtilization(dev, NULL, &enc_sp) == NVML_ERROR_INVALID_ARGUMENT);
+  assert(nvmlDeviceGetEncoderUtilization(dev, &enc_u, NULL) == NVML_ERROR_INVALID_ARGUMENT);
+  assert(nvmlDeviceGetEncoderUtilization(dev, &enc_u, &enc_sp) == NVML_ERROR_NOT_SUPPORTED);
+  assert(nvmlDeviceGetDecoderUtilization(dev, NULL, &dec_sp) == NVML_ERROR_INVALID_ARGUMENT);
+  assert(nvmlDeviceGetDecoderUtilization(dev, &dec_u, NULL) == NVML_ERROR_INVALID_ARGUMENT);
+  assert(nvmlDeviceGetDecoderUtilization(dev, &dec_u, &dec_sp) == NVML_ERROR_NOT_SUPPORTED);
+
+  unsigned int pcnt = 0, gcnt = 0;
+  nvmlReturn_t prc = nvmlDeviceGetComputeRunningProcesses_v3(dev, &pcnt, NULL);
+  nvmlReturn_t grc = nvmlDeviceGetGraphicsRunningProcesses_v3(dev, &gcnt, NULL);
   assert(prc == NVML_SUCCESS || prc == NVML_ERROR_INSUFFICIENT_SIZE);
-  if (pcnt > 0) {
-    nvmlProcessInfo_t *pinfo = calloc(pcnt + 4, sizeof(*pinfo));
-    unsigned int cap = pcnt + 4;
-    assert(nvmlDeviceGetComputeRunningProcesses(dev, &cap, pinfo) == NVML_SUCCESS);
-    free(pinfo);
+  assert(grc == NVML_SUCCESS || grc == NVML_ERROR_INSUFFICIENT_SIZE);
+  nvmlProcessInfo_t *pinfo = calloc(pcnt + 4, sizeof(*pinfo));
+  nvmlProcessInfo_t *ginfo = calloc(gcnt + 4, sizeof(*ginfo));
+  unsigned int pcap = pcnt + 4, gcap = gcnt + 4;
+  assert(nvmlDeviceGetComputeRunningProcesses_v3(dev, &pcap, pinfo) == NVML_SUCCESS);
+  assert(nvmlDeviceGetGraphicsRunningProcesses_v3(dev, &gcap, ginfo) == NVML_SUCCESS);
+  for (unsigned int i = 0; i < pcap; ++i) {
+    for (unsigned int j = 0; j < gcap; ++j) {
+      assert(pinfo[i].pid != ginfo[j].pid);
+    }
   }
+  free(pinfo);
+  free(ginfo);
 
   unsigned int fcnt = 0;
   assert(nvmlDeviceGetSupportedGraphicsClocks(dev, 1331, &fcnt, NULL) == NVML_ERROR_INSUFFICIENT_SIZE && fcnt > 0);

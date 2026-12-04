@@ -2,7 +2,7 @@
 
 The reproducible port layer (CUDA 12.6 stack, OpenCV, the cuDSS-compatible solver, GPU storage and the validation suites) is described in [PORT-LAYER.md](./PORT-LAYER.md).
 
-**Status: private, unreleased, one board (v0.2.0).** This is a recipe, a fetcher and a validation suite for turning an NVIDIA Jetson AGX Xavier Developer Kit into an Arch Linux ARM machine with the Omarchy desktop (Hyprland), a mainline Linux 7.3.6 kernel (`7.3.6-xavier1-gpu` + `tegra194-p2972-0000-dla.dtb`; `6.18.63-xavier3-gpu` kept as `arch-mainline-L4-prev`) with NVIDIA's out-of-tree R36.5 GPU stack, pure CUDA 12.6.85, open-source NVML, Docker + rootless Podman 6.2.1 (CDI), isolated R36 Vulkan 1.3.251 compute, and a firewall. It runs on the maintainers' board. **It has never been run by anyone else, on any other board, with any other disk, display, network, key or user name.** Nothing in it has been published, pushed, uploaded or sent anywhere, and nothing is public; going public needs a new explicit decision by the owner (`docs/decisions/0017-distribution-model.md`).
+**Status: public community release, single-board verified (v0.2.5).** This is a recipe, a fetcher and a validation suite for turning an NVIDIA Jetson AGX Xavier Developer Kit into an Arch Linux ARM machine with the Omarchy desktop (Hyprland), a mainline Linux 7.3.6 kernel (`7.3.6-xavier1-gpu` + `tegra194-p2972-0000-dla.dtb`; `6.18.63-xavier3-gpu` kept as `arch-mainline-L4-prev`) with NVIDIA's out-of-tree R36.5 GPU stack, pure CUDA 12.6.85, open-source NVML, Docker + rootless Podman 6.2.1 (CDI), isolated R36 Vulkan 1.3.251 compute, and a firewall. It runs on the maintainers' board. **It has never been run by anyone else, on any other board, with any other disk, display, network, key or user name.** It is provided as an experimental community distribution recipe with no warranty (`LICENSES.md`).
 
 Not affiliated with Omarchy, NVIDIA or Arch Linux ARM. "Omarchy" is a registered mark of its owner; this is an unofficial downstream layer (ADR 0015). NVIDIA's software is **not** part of this tree: your machine downloads it from NVIDIA with your own licence acceptance ([LICENSES.md](LICENSES.md)).
 
@@ -69,4 +69,4 @@ Claims cite the maintainers' repository: `docs/status/{CURRENT,FEATURES}.md`, `d
 
 ## Where to send results
 
-`<REPORT-DESTINATION: not decided>`: there is no public place. Keep your serial logs and validation output (FIRST-HOUR section 5) and scrub anything personal before sharing it with anyone.
+Open an issue on https://github.com/BlivionIaG/xavier-os or https://github.com/BlivionIaG/xavier-forall. Keep your serial logs and validation output (FIRST-HOUR section 5) and scrub anything personal before sharing it with anyone.

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
 # Health check for xavier_lite.
 #
 # Exits 0 if /health returns 200 and /metrics reports a scheduler has been

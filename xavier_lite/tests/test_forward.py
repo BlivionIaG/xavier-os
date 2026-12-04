@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Tests for the batched forward pass and its building blocks.
 
 Covers:

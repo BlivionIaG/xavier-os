@@ -2,17 +2,17 @@
 set -euo pipefail
 
 # Reproducible build & hygiene gate for QuixiAI/nvdriver ARM64 dual-bus port.
-# Clones pinned upstream commit 4e77c1b9a13a581e73143428e0cca0369beca0b1 (or
-# uses --src DIR), applies 0001-arm64-pcie-xavier-support.patch and
-# 0002-tegra194-gv11b-igpu-platform.patch, runs unit tests and host fixtures,
-# builds the aarch64-unknown-none kernel Rust staticlib/object, runs binary
-# hygiene checks, and optionally runs Linux Kbuild if KERNEL_SRC is set.
+# Clones pinned upstream commit f983e916f70311a1de6dcc215885957e5dcf1b07 (or
+# uses --src DIR), applies 0001-tegra194-gv11b-igpu-platform.patch (ARM64/Linux
+# 7.3 Kbuild & GV11B chip_arch/mmu/fw upstreamed in PRs #224/#355/#356), runs
+# unit tests and host fixtures, builds the aarch64-unknown-none kernel Rust
+# staticlib/object, runs binary hygiene checks, and optionally runs Linux
+# Kbuild if KERNEL_SRC is set.
 
-UPSTREAM_URL="https://github.com/QuixiAI/nvdriver.git"
-PINNED_COMMIT="4e77c1b9a13a581e73143428e0cca0369beca0b1"
+UPSTREAM_URL="https://github.com/BlivionIaG/nvdriver.git"
+PINNED_COMMIT="f983e916f70311a1de6dcc215885957e5dcf1b07"
 PORT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PATCH_0001="${PORT_DIR}/patches/0001-arm64-pcie-xavier-support.patch"
-PATCH_0002="${PORT_DIR}/patches/0002-tegra194-gv11b-igpu-platform.patch"
+PATCH_0001="${PORT_DIR}/patches/0001-tegra194-gv11b-igpu-platform.patch"
 
 SRC_DIR=""
 KEEP_TMP=0
@@ -84,11 +84,9 @@ if [[ "$HEAD_SHA" != "$PINNED_COMMIT" ]]; then
     echo "Warning: HEAD is ${HEAD_SHA}, expected ${PINNED_COMMIT}" >&2
 fi
 
-echo "[2/6] Applying ARM64 PCIe (0001) and Tegra194 GV11B platform (0002) patches..."
+echo "[2/6] Applying Tegra194 GV11B platform patch (0001)..."
 git -C "$SRC_DIR" apply --check "$PATCH_0001"
 git -C "$SRC_DIR" apply "$PATCH_0001"
-git -C "$SRC_DIR" apply --check "$PATCH_0002"
-git -C "$SRC_DIR" apply "$PATCH_0002"
 
 CARGO_BIN="${CARGO:-}"
 if [[ -z "$CARGO_BIN" ]]; then
@@ -144,140 +142,14 @@ else
 fi
 
 RUST_TARGET="${RUST_KERNEL_TARGET:-aarch64-unknown-none}"
-SYSROOT="$("$RUSTC_BIN" --print sysroot)"
-EXTRA_RUST_FLAGS=""
-NEED_BOOTSTRAP=0
-
-if [[ ! -d "${SYSROOT}/lib/rustlib/${RUST_TARGET}/lib" ]]; then
-    CORE_SRC="${SYSROOT}/lib/rustlib/src/rust/library/core/src/lib.rs"
-    CB_SRC="${SYSROOT}/lib/rustlib/src/rust/library/compiler-builtins/compiler-builtins/src/lib.rs"
-    if [[ -f "$CORE_SRC" && -f "$CB_SRC" ]]; then
-        echo "[3/6] Precompiled ${RUST_TARGET} sysroot absent; building core + compiler_builtins from rust-src..."
-        CORE_DIR="${TMP_ROOT}/rust-core-${RUST_TARGET}"
-        mkdir -p "$CORE_DIR"
-        if [[ "$RUST_TARGET" == "aarch64-unknown-none-softfloat" ]]; then
-            CORE_FEAT_FLAGS=()
-        else
-            CORE_FEAT_FLAGS=(-C "target-feature=-fp-armv8,-neon,+strict-align")
-        fi
-        RUSTC_BOOTSTRAP=1 "$RUSTC_BIN" --edition=2024 --crate-type=rlib --crate-name=core \
-            --target="$RUST_TARGET" -C opt-level=2 -C panic=abort -C debuginfo=1 \
-            "${CORE_FEAT_FLAGS[@]}" "$CORE_SRC" -o "${CORE_DIR}/libcore.rlib"
-        RUSTC_BOOTSTRAP=1 "$RUSTC_BIN" --edition=2024 --crate-type=rlib --crate-name=compiler_builtins \
-            --cfg 'feature="compiler-builtins"' --cfg 'feature="mem"' \
-            --target="$RUST_TARGET" -C opt-level=2 -C panic=abort -C debuginfo=1 \
-            "${CORE_FEAT_FLAGS[@]}" --extern "core=${CORE_DIR}/libcore.rlib" \
-            "$CB_SRC" -o "${CORE_DIR}/libcompiler_builtins.rlib"
-        EXTRA_RUST_FLAGS="-L ${CORE_DIR}"
-        NEED_BOOTSTRAP=1
-    else
-        echo "Error: ${RUST_TARGET} target not installed and rust-src not found in ${SYSROOT}" >&2
-        echo "Install with: rustup target add ${RUST_TARGET}" >&2
-        exit 1
-    fi
-else
-    echo "[3/6] Using installed ${RUST_TARGET} sysroot target."
-fi
+# shellcheck source=bootstrap_rust_core.sh
+source "${PORT_DIR}/bootstrap_rust_core.sh"
+resolve_or_bootstrap_rust_core "$RUSTC_BIN" "$RUST_TARGET" "$TMP_ROOT" "[3/6]"
 
 if [[ "$SKIP_TESTS" -eq 0 ]]; then
-    echo "[4/6] Running cargo test --workspace, PCI bridge, and GV11B platform host fixtures..."
+    echo "[4/6] Running cargo test --workspace and tools/test_pci_bridge.sh (incl. platform_fixture.c)..."
     (cd "$SRC_DIR" && "$CARGO_BIN" test --workspace -- --quiet)
     (cd "$SRC_DIR" && RUSTC="$RUSTC_BIN" sh tools/test_pci_bridge.sh)
-    HOST_CC="${CC:-cc}"
-    cat > "${TMP_ROOT}/platform_fixture_test.c" <<'EOF'
-#include <assert.h>
-#include <stdio.h>
-#include <string.h>
-#define NV_RS_PLATFORM_HOST_FIXTURE
-#include "platform_driver.c"
-
-int main(void) {
-    static u32 bar0[0x1000 / 4];
-    struct platform_device pdev;
-    struct clk c_gpu = {0}, c_pwr = {0}, c_fuse = {0};
-    struct reset_control rst = {0};
-    struct nv_rs_platform_gpu *g;
-    u32 val = 0;
-    u64 phys = 0, len = 0;
-
-    memset(&pdev, 0, sizeof(pdev));
-    pdev.name = "17000000.gpu";
-    pdev.res[0].start = 0x17000000ULL;
-    pdev.res[0].end = 0x17000fffULL;
-    pdev.res[0].flags = IORESOURCE_MEM;
-    pdev.num_resources = 1;
-    pdev.irqs[0] = 70;
-    pdev.irqs[1] = 71;
-    pdev.num_irqs = 2;
-    pdev.clk_gpu = &c_gpu;
-    pdev.clk_pwr = &c_pwr;
-    pdev.clk_fuse = &c_fuse;
-    pdev.rst_gpu = &rst;
-    pdev.mmio_bar0 = bar0;
-
-    bar0[0] = 0x15b000a2U;
-    bar0[0xa00 / 4] = 0x15b000a2U;
-
-    /* Default opt-in off: must neither register nor bind. */
-    assert(nv_rs_platform_driver_register() == 0);
-    assert(nv_rs_mock_plat_registered == 0);
-    assert(nv_rs_platform_probe(&pdev) == -ENODEV);
-
-    /* Enable tegra_gv11b=1 and probe GV11B. */
-    tegra_gv11b = true;
-    assert(nv_rs_platform_driver_register() == 0);
-    assert(nv_rs_mock_plat_registered == 1);
-    assert(nv_rs_platform_probe(&pdev) == 0);
-    g = (struct nv_rs_platform_gpu *)platform_get_drvdata(&pdev);
-    assert(g != NULL);
-    assert(nv_rs_platform_boot0(g) == 0x15b000a2U);
-    assert(nv_rs_platform_boot42(g) == 0x15b000a2U);
-    assert(nv_rs_platform_is_gv11b(nv_rs_platform_boot42(g)));
-    assert(nv_rs_platform_dma_bits(g) == 40U);
-    assert(nv_rs_platform_irq_stall(g) == 70);
-    assert(nv_rs_platform_irq_nonstall(g) == 71);
-    assert(c_gpu.enabled == 1 && c_pwr.enabled == 1 && c_fuse.enabled == 1);
-    assert(rst.deasserted == 1);
-    assert(pdev.dev.pm_enabled && pdev.dev.pm_usage == 1);
-    assert(nv_rs_platform_bar0_info(g, &phys, &len) == 0);
-    assert(phys == 0x17000000ULL && len == 0x1000ULL);
-    assert(nv_rs_mock_rmapi_registered == 1);
-    assert(nv_rs_mock_rmapi_desc.domain == NV_RS_PLAT_DOMAIN);
-    assert(nv_rs_mock_rmapi_desc.device == NV_RS_GV11B_PCI_DEVICE);
-    assert(nv_rs_mock_rmapi_desc.boot0 == 0x15b000a2U);
-    assert(nv_rs_mock_rmapi_desc.bar0 == 0x17000000ULL);
-    assert(nv_rs_mock_rmapi_read32 != NULL);
-    assert(nv_rs_mock_rmapi_read32(nv_rs_mock_rmapi_cookie, 0xa00, &val) == 0 && val == 0x15b000a2U);
-    assert(nv_rs_platform_write32(g, 0x100, 0x1234abcdU) == 0);
-    assert(nv_rs_platform_read32(g, 0x100, &val) == 0 && val == 0x1234abcdU);
-    assert(nv_rs_platform_read32(g, 0x101, &val) == -EINVAL);
-    assert(nv_rs_platform_read32(g, 0x1000, &val) == -ERANGE);
-
-    nv_rs_platform_remove(&pdev);
-    assert(nv_rs_mock_rmapi_registered == 0);
-    assert(nv_rs_mock_rmapi_read32 == NULL);
-    assert(!nv_rs_mock_gpu_in_use);
-    assert(c_gpu.enabled == 0 && c_pwr.enabled == 0 && c_fuse.enabled == 0);
-    assert(rst.deasserted == 0);
-    assert(!pdev.dev.pm_enabled && pdev.dev.pm_usage == 0);
-
-    /* Non-GV11B chip tuple must fail probe cleanly with full rollback. */
-    bar0[0xa00 / 4] = 0x140000a1U;
-    assert(nv_rs_platform_probe(&pdev) == -ENODEV);
-    assert(nv_rs_mock_rmapi_registered == 0);
-    assert(!nv_rs_mock_gpu_in_use);
-    assert(c_gpu.enabled == 0 && rst.deasserted == 0 && !pdev.dev.pm_enabled);
-
-    nv_rs_platform_driver_unregister();
-    assert(nv_rs_mock_plat_registered == 0);
-    printf("platform_driver.c host fixture: PASS\n");
-    return 0;
-}
-EOF
-    "$HOST_CC" -std=gnu11 -Wall -Wextra -Werror \
-        -I "${SRC_DIR}/kernel-open/nvidia" \
-        "${TMP_ROOT}/platform_fixture_test.c" -o "${TMP_ROOT}/platform_fixture_test"
-    "${TMP_ROOT}/platform_fixture_test"
 else
     echo "[4/6] Skipping unit tests (--skip-tests)."
 fi
@@ -303,7 +175,7 @@ echo "[6/6] Running ARM64 binary hygiene check & ioctl_policy LP64 ABI check..."
 (
     cd "$SRC_DIR" && \
     OBJDUMP="$OBJDUMP_BIN" READELF="$READELF_BIN" NM="$NM_BIN" \
-        python3 tools/check_kernel_module.py --object-only
+        python3 tools/check_kernel_module.py kernel-open/nvidia/nv-rust.o_binary kernel-open/nvidia_rs.ko --object-only
 )
 
 if [[ -n "$CC_AARCH64" ]]; then
@@ -353,7 +225,7 @@ if [[ -n "${KERNEL_SRC:-}" ]]; then
         cd "$SRC_DIR" && \
         env "${MAKE_ENV[@]}" make modules \
             ARCH=arm64 \
-            KERNEL_SRC="$KERNEL_SRC" \
+            KDIR="$KERNEL_SRC" \
             RUSTC="$RUSTC_BIN" \
             RUST_KERNEL_TARGET="$RUST_TARGET" \
             RUST_KERNEL_EXTRA_FLAGS="$EXTRA_RUST_FLAGS" \

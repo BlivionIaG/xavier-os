@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Continuous batching scheduler.
 
 Manages multiple concurrent request slots, each with its own generation state.

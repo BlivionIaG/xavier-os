@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 .PHONY: help test lint format all run bench clean
 
 help:  ## Show this help message.

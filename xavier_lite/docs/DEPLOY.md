@@ -95,8 +95,8 @@ Common knobs:
 | `CUDA_VISIBLE_DEVICES` | `0` | GPU index; AGX Xavier has 0 only |
 | `HF_HOME` | `/home/<USER>/.cache/huggingface` | Where HF downloads land |
 
-The `ExecStartPre=` line fails the start if the 1Cat-VLLM kernels are not
-built — run `scripts/post-install/build_awq_kernels.sh` first.
+The `ExecStartPre=` line fails the start if the native `sm_72` kernels are not
+built — run `make -C xavier_lite/kernels` first.
 
 ---
 
@@ -114,8 +114,8 @@ docker run --rm --runtime nvidia --network host \
 ```
 
 The `Dockerfile` is based on `dustynv/l4t-pytorch:r35.6.1-cu124-22.04` (the
-Jetson-specific PyTorch container) and auto-patches the 1Cat-VLLM build for
-`sm_72`. The container reads models from the host's HF cache (read-only mount
+Jetson-specific PyTorch container) and compiles the native `sm_72` CUDA
+kernels (`make -C xavier_lite/kernels`). The container reads models from the host's HF cache (read-only mount
 is safe — the server only loads, doesn't write).
 
 ---
@@ -201,4 +201,4 @@ batching should give **2-3× effective throughput per user** at 4-slot load.
 | `RuntimeError: CUDA driver version is insufficient` | You skipped Phase 1 re-flash. Driver must be r535+ (CUDA 12.x). |
 | `Out of KV cache blocks` at high concurrency | Increase `XAVIER_LITE_BLOCKS` (each block = 16 tokens) |
 | Slow first request, fast subsequent | Normal — first request loads the model into VRAM. ~5-10 s for 7B AWQ. |
-| `RuntimeError: HAS_KERNELS is False` | Run `bash scripts/post-install/build_awq_kernels.sh` to build 1Cat-VLLM for sm_72 |
+| `RuntimeError: HAS_KERNELS is False` | Run `make -C xavier_lite/kernels` to build native `libxavier_lite_kernels.so` for `sm_72` |

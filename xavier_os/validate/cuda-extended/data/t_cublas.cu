@@ -1,7 +1,7 @@
 // t_cublas.cu - CUDX-13: cuBLAS 12.2.5.6 beyond SGEMM: cublasHgemm, cublasGemmEx fp16 with tensor-op compute, strided-batched SGEMM, cuBLASLt fp16 matmul.
 // Purpose: SGEMM is already GPU-05 (data/cuda_sanity.cu); here the tensor-core paths (fp16 in, fp32 accumulate) and cuBLASLt (the library llama.cpp
 //   and PyTorch use) are verified against a CPU reference and timed (informational TFLOPS at the current, capped GPU clock).
-// Why: cuBLAS 12.6/12.9 return CUBLAS_STATUS_ARCH_MISMATCH on Volta; 12.2.5.6 is the only Jetson build with sm_72 kernels (xavier-cuda-env header).
+// Why: later Jetson cuBLAS 12.6 builds lack sm_72; numerical checks detect regressions beyond successful initialization.
 // Build: nvcc -arch=sm_72 -O2 t_cublas.cu -o t_cublas -lcublas -lcublasLt
 #include "cudx.h"
 #include <cublas_v2.h>

@@ -2,6 +2,9 @@
 # Host-side driver (run on the build host from this directory). Politeness: nice 19, container capped (CPUS/MEM), all state under $WORK.
 #   KVER=7.3.4 ./build.sh image|fetch
 #   KVER=7.3.4 PROFILE=boot|gpu [VARIANT=e2 XAVIER_LOCALVERSION=-xavier2] ./build.sh prep|config|dtb|kernel|package|all|oot|ootpackage     (CONFIG_ONLY=1 ./build.sh all : stop after config check)
+#
+#   KVER=6.18.63 PROFILE=gpu XAVIER_LOCALVERSION=-xavier3 ./build.sh dla-dtb
+#     Build an experimental DLA DTB separately from the existing configured tree and baseline DTB; does not install or boot it.
 #   VARIANT=e2 ... OBJS="drivers/x/y.o" ./build.sh objects   compile only those objects (patch compile check, ~2 min instead of the full build)
 #   ./build.sh keygen                one-time: module signing key (never commit); MODULE_SIG_FORCE=0 builds without force
 #   ./build.sh shell                 interactive container (debugging)
@@ -30,7 +33,7 @@ run() {
 case ${1:-} in
   image)  nice -n 19 docker build --platform linux/amd64 -t "$IMG" "$HERE" ;;
   fetch)  "$HERE/fetch.sh" ;;
-  prep|config|prepare|dtb|objects|kernel|package|all|oot|ootpackage) run "$IMG" /kernel-mainline/container-build.sh "$1" ;;
+  prep|config|prepare|dtb|dla-dtb|objects|kernel|package|all|oot|ootpackage) run "$IMG" /kernel-mainline/container-build.sh "$1" ;;
   keygen) # persistent module-signing key+cert (PEM, 0600) outside git; the public cert is baked into every kernel by CONFIG_MODULE_SIG_KEY
           k=$WORK/keys/modsign/xavier-module-signing.pem
           [ -e "$k" ] && { echo "exists: $k"; exit 0; }

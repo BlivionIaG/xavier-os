@@ -3,9 +3,8 @@
 > Note: reports and snapshots this document refers to (`docs/research/`, `docs/status/`, `docs/projects/`, `docs/upstream/`, `test/evidence/`, `kernel-mainline/results/`, `AGENTS.md`) are the authors' working records and are **not part of the export**; the facts that matter are stated here.
 
 PagedAttention-lite W4A16 inference server for **Jetson AGX Xavier**
-(sm_72, Volta, 32 GB shared LPDDR4). Built on top of
-[1CatAI/1Cat-vLLM](https://github.com/1CatAI/1Cat-vLLM)'s arch-agnostic
-Volta kernels (TurboMind SM70 AWQ GEMM + FlashAttention-2 V100).
+(sm_72, Volta, 32 GB shared LPDDR4). Uses native Volta `sm_72` CUDA kernels
+(`xavier_kernels.cu`: W4A16 AWQ GEMM + paged GQA FlashAttention).
 
 Targets **2-4× [llama.cpp](https://github.com/ggerganov/llama.cpp) Q4_0
 per-user throughput** at 4-slot concurrent batching, with full OpenAI API
@@ -47,7 +46,8 @@ pytest xavier_lite/tests/ -v -W ignore
 ```
 
 The tests run on host CPU using the **PyTorch fallback path** (dequantize
-+ matmul). The same code path runs on Jetson with the 1Cat-VLLM kernel
++ matmul). The same code path runs on Jetson with the native `sm_72` kernel
+when `HAS_KERNELS=True`.
 for ~10× speedup — no code changes needed.
 
 ### Run the server (foreground, dev)
@@ -150,24 +150,17 @@ xavier_lite/
 
 ---
 
-## Key insight: arch-agnostic kernels for Volta
+## Native CUDA kernels for Volta (`sm_72`)
 
-The 1Cat-vLLM kernels are **arch-agnostic for Volta** (sm_70 / sm_72):
+`xavier_lite/kernels/xavier_kernels.cu` provides native CUDA 12.6 `sm_72` kernels
+compiled directly into `libxavier_lite_kernels.so` (`make -C xavier_lite/kernels`):
 
-- `arch.h` dispatch: `Sm70: Arch<700, 750>` includes sm_72 (720)
-- `common.h` auto-defines `TURBOMIND_ARCH_SM70` when `__CUDA_ARCH__ >= 700`
-- Volta WMMA PTX `mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32` works
-  identically on both
-- **Only build flag change needed**: `-gencode arch=compute_70,code=sm_70`
-  → `arch=compute_72,code=sm_72`
+- `awq_gemm_f16`: W4A16 dequantize-on-the-fly GEMM/GEMV with shared input tile
+- `flash_attn_paged_f16`: GQA paged KV-cache scaled dot-product attention with online softmax
 
-This was verified by reading the kernel source
-(`1Cat-vLLM/csrc/sm70_turbomind/`, `flash-attention-v100/kernel/`). No
-source changes required, no Volta-specific fork. Phase 2.1 build is
-flag-only (5 minutes to patch, 30-60 minutes to compile).
-
-See [`../../docs/projects/phase2-paged-attention-lite.md`](../../docs/projects/phase2-paged-attention-lite.md)
-for the full design rationale.
+(Initially scoped around arch-agnostic Volta `sm_70`/`sm_72` experiments, the
+project now ships completely native `sm_72` kernels with zero external kernel
+dependencies.)
 
 ---
 
@@ -192,9 +185,8 @@ Building blocks (all in `engine/forward.py`):
 - `batched_forward` — the LLaMA-style decoder block
 
 All linear projections go through `xavier_lite.kernels.awq_linear()`,
-which dispatches to the 1Cat-VLLM AWQ GEMM kernel when `HAS_KERNELS=True`
-(post Phase 2.1 build) and falls back to PyTorch dequantize+matmul
-otherwise.
+which dispatches to the native `sm_72` AWQ GEMM kernel when `HAS_KERNELS=True`
+and falls back to PyTorch dequantize+matmul otherwise.
 
 ---
 
@@ -209,9 +201,8 @@ otherwise.
 Sources:
 - llama.cpp numbers: measured on Xavier with `nvpmodel -m 0` (see
   [`../../docs/research/llm-inference.md`](../../docs/research/llm-inference.md))
-- xavier_lite projections: based on
-  [1CatAI/1Cat-vLLM benchmarks](https://github.com/1CatAI/1Cat-vLLM) on
-  V100 + Volta arch-agnostic kernel equivalence
+- xavier_lite projections: Volta `sm_72` W4A16 execution targets
+  (`libxavier_lite_kernels.so`)
 
 Wins come from two sources:
 1. **W4A16 vs Q4_0**: AWQ preserves activations in fp16, better quality
@@ -428,9 +419,10 @@ common alert scenarios).
 
 ## Phase 1: what's blocking
 
-The board is flashed to JetPack 5.1.7 (L4T r35.6.5) which ships the
-**R525 driver (CUDA 11.4)**. The 1Cat-vLLM AWQ kernel requires
-**CUDA 12.x** (R535+), available in **L4T r35.6.1** (JetPack 5.1.5).
+The historical JetPack 5.1.7 (L4T r35.6.5) CUDA 11.4 limitation was superseded
+by our native `sm_72` CUDA 12.6 stack (`libxavier_lite_kernels.so` on L4T R36.5.2 +
+mainline Linux `7.3.6-xavier1-gpu`). Legacy flash references below apply only if
+re-flashing an unprovisioned board via JetPack:
 
 The re-flash to r35.6.1 is ready to run but **requires physical access
 to the board** (hold the recovery button during power-on). Every remote
@@ -454,9 +446,7 @@ When you're ready, the full runbook is at
 3. Hold the **middle button** (recovery), press power, hold 2 s, release
 4. Plug USB-C back into the host
 5. Verify APX: `lsusb | grep NVIDIA`
-6. From the host: `bash scripts/flash/reflash_r3561.sh` (15-30 min)
-7. After reboot: `bash scripts/post-install/post_flash_r3561.sh` (20-30 min)
-8. Continue with PyTorch build, AWQ kernel build, model download
+6. Follow the repository's flash / provisioning pipeline (`xavier_os/Makefile`).
 
 The BSP (`~/l4t-r3561/Linux_for_Tegra/`) and all post-flash scripts are
 ready. Phase 1 is one physical action away from starting.

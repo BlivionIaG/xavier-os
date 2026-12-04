@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Paged KV cache for memory-efficient continuous batching.
 
 Block-based KV cache: each slot has a page table mapping logical blocks to
@@ -172,5 +173,5 @@ class PagedKVCache:
 #       page_table=self.paged_kv.page_tables[slot_id],
 #       block_size=self.paged_kv.block_size,
 #   )
-# This calls the 1Cat-vLLM FlashAttention-2 V100 kernel with paged KV support
-# (built for sm_72 in Phase 2.3). Avoids gathering blocks into contiguous tensors.
+# This calls the native sm_72 paged GQA attention kernel (`xavier_kernels.cu`)
+# with paged KV support. Avoids gathering blocks into contiguous tensors.

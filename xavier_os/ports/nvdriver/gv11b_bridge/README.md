@@ -87,14 +87,19 @@ modules directly to the live `nvgpu` UAPI on Xavier without modifying `nv_rs_cor
 ## Files
 
 - `Cargo.toml`: Standalone pure-Rust crate depending only on `nv-rs-core` and `nv-rs-abi`
-  (pinned commit `4e77c1b9a13a581e73143428e0cca0369beca0b1`, zero crates.io dependencies).
+  (pinned fork commit `5bef734b08d4d752fba52a2c259ba859d750cc0f` on `BlivionIaG/nvdriver` `feat/arm64-xavier-gv11b`, rebased on `f983e916f70311a1de6dcc215885957e5dcf1b07`, zero crates.io dependencies).
 - `src/nvgpu_abi.rs`: Hand-written MIT ABI structs, ioctl encodings, Volta CE/compute method
   constants, compile-time size/request assertions, and minimal libc FFI bindings.
-- `src/gpu_ctx.rs`: Shared RAII `/dev/nvgpu/igpu0/ctrl` + `/dev/nvmap` session, buffer mapping,
-  channel setup, and zero-syscall usermode doorbell submission helpers.
+- `src/gpu_ctx.rs`: Shared RAII `/dev/nvgpu/igpu0/ctrl` + `/dev/nvmap` session, bulk WC writes, buffer mapping,
+  channel setup, and capacity-guarded batched/zero-syscall usermode doorbell submission helpers.
 - `src/qmd.rs`: Parameterized Volta QMD 2.2 (`NVC3C0_QMDV02_02`) and pushbuffer encoder + unit tests.
 - `src/cubin.rs`: Zero-dependency 64-bit CUDA ELF cubin parser and CB0 packer + unit tests.
-- `src/main.rs`: Gate 1–8 runner (`nvdriver-gv11b-runner`).
+- `src/util.rs`: FP16 conversion, FD/CmaFree helpers, and unit tests.
+- `src/dispatch.rs`: Single-page DMA control slot packing and batched/single cubin submission + layout tests.
+- `src/pipelines.rs`: Gate 5 `sm_72` cubin, GEMM, SwiGLU MLP, and Causal Self-Attention pipelines.
+- `src/gates.rs`: Hardware gates 1–4, 6, and 8.
+- `src/rmapi_gate.rs`: Gate 7 `nv_rs_core::rmapi` unified system-memory USERD & channel lifecycle checks.
+- `src/main.rs`: CLI entry point (`nvdriver-gv11b-runner`).
 - `run_live_gv11b.sh`: Board verification script (`ldd`, live gates 1–8, offline `nvcc -arch=sm_72 -cubin`
   fixture builds including `wmma_gemm_256`, `wmma_gemm_smem_512`, `wmma_gemm_smem_1024`,
   `wmma_gemm_opt_1024`, `--swiglu-pipeline`, and `--attention-pipeline`, `dmesg` check, `--rebuild`).

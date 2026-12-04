@@ -302,11 +302,21 @@ case "\$cmd" in
 # Sorts after /etc/profile.d/xavier-userland.sh so login shells pick CUDA 13.0 + volta-forever.
 export CUDA_HOME=/opt/cuda-13.0
 export CUDA_PATH=/opt/cuda-13.0
-export PATH="/opt/cuda-13.0/bin-wrap:/opt/cuda-13.0/bin:\${PATH}"
+case ":\${PATH}:" in *":/opt/cuda-13.0/bin-wrap:"*) ;; *) PATH="/opt/cuda-13.0/bin-wrap:/opt/cuda-13.0/bin:\${PATH}" ;; esac
+export PATH
 unset NVCC_PREPEND_FLAGS
 export CUDAHOSTCXX=/usr/bin/g++-12
 export CUDAARCHS=75
-export LD_LIBRARY_PATH="/opt/volta-forever/lib:/opt/volta-forever/forward/bf16tc:/opt/volta-forever/forward:/usr/local/cuda-12.6/lib64\${LD_LIBRARY_PATH:+:\${LD_LIBRARY_PATH}}"
+_vf_prefix="/opt/volta-forever/lib:/opt/volta-forever/forward/bf16tc:/opt/volta-forever/forward:/usr/local/cuda-12.6/lib64:/usr/lib/aarch64-linux-gnu/nvidia"
+_vf_rest="\${LD_LIBRARY_PATH:-}"
+_vf_out="\$_vf_prefix"
+while [ -n "\$_vf_rest" ]; do
+    _vf_e="\${_vf_rest%%:*}"
+    case "\$_vf_rest" in *:*) _vf_rest="\${_vf_rest#*:}" ;; *) _vf_rest="" ;; esac
+    case ":\$_vf_out:" in *":\$_vf_e:"* | *"::"*) ;; *) [ -n "\$_vf_e" ] && _vf_out="\${_vf_out}:\${_vf_e}" ;; esac
+done
+export LD_LIBRARY_PATH="\$_vf_out"
+unset _vf_prefix _vf_rest _vf_out _vf_e
 export VF_CUBLAS_BF16_TC="\${VF_CUBLAS_BF16_TC:-1}"
 export VF_CUBLAS_BF16_SKINNY="\${VF_CUBLAS_BF16_SKINNY:-1}"
 PROFILE_EOF

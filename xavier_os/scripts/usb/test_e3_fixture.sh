@@ -99,7 +99,7 @@ loader_tests() {
 # ---------------------------------------------------------------- 3. userland selector with a stub ldconfig
 selector_tests() {
   local E=$T/sel/etc L=$T/sel/lib36 R=$T/sel/run calls=$T/sel/ldcalls K=$T/sel/cache_r36 B=$T/sel/bin
-  mkdir -p "$E/ld.so.conf.d" "$E/xavier" "$T/sel/share" "$L" "$R" "$B"
+  mkdir -p "$E/ld.so.conf.d" "$E/xavier" "$T/sel/share" "$L" "$R" "$B" "$T/sel/cuda126" "$T/sel/cuda122"
   printf '/usr/lib/aarch64-linux-gnu/nvidia\n' >"$T/sel/share/r36.conf"
   : >"$L/libnvrm_gpu.so"
   # a fake ldconfig: `-p` lists the R36 libnvrm_gpu.so only while the cache flag exists; a real run (re)builds the flag from the conf symlink
@@ -115,7 +115,7 @@ EOS
   chmod +x "$T/sel/ldconfig"
   : >"$calls"
   # sel KERNEL-RELEASE ARGS...: the selector with every path redirected into the fixture
-  sel() { local k=$1; shift; env XAVIER_UNAME_R="$k" XAVIER_ETC="$E" XAVIER_SHARE="$T/sel/share" XAVIER_RUN="$R" XAVIER_R36_LIBDIR="${LIBD:-$L}" XAVIER_LDCONFIG="$T/sel/ldconfig" XAVIER_CMDLINE="${CMDF:-/dev/null}" sh "$SELECT" "$@"; }
+  sel() { local k=$1; shift; env XAVIER_UNAME_R="$k" XAVIER_ETC="$E" XAVIER_SHARE="$T/sel/share" XAVIER_RUN="$R" XAVIER_R36_LIBDIR="${LIBD:-$L}" XAVIER_LDCONFIG="$T/sel/ldconfig" XAVIER_CMDLINE="${CMDF:-/dev/null}" XAVIER_CUDA_LINK="$T/sel/cuda" XAVIER_CUDA_126="$T/sel/cuda126" XAVIER_CUDA_122="$T/sel/cuda122" sh "$SELECT" "$@"; }
   [[ $(sel 5.10.216-tegra print) == r35 ]] && ok "print on the stock kernel = r35" || bad "stock kernel is not r35"
   [[ $(sel 6.18.63-xavier1 print) == r35 ]] && ok "print on the 6.18.63-xavier1 display kernel (L1/L2) = r35" || bad "display kernel is not r35"
   [[ $(sel $KREL print) == r36 ]] && ok "print on $KREL = r36" || bad "$KREL is not r36"
@@ -123,10 +123,12 @@ EOS
   check "apply on the stock kernel, clean system" sel 5.10.216-tegra apply
   [[ ! -s $calls && ! -e $E/ld.so.conf.d/00-xavier-userland.conf ]] && ok "  nothing changed (no link, no ldconfig run)" || bad "  the stock boot changed ld.so state"
   [[ $(cat "$R/userland") == r35 ]] && ok "  /run/xavier/userland = r35" || bad "  wrong run state"
+  [[ $(readlink "$T/sel/cuda") == "$T/sel/cuda122" ]] && ok "  /usr/local/cuda -> cuda-12.2 on the stock boot" || bad "  cuda symlink is not cuda-12.2"
   check "apply on $KREL" sel "$KREL" apply
   [[ -L $E/ld.so.conf.d/00-xavier-userland.conf && $(readlink "$E/ld.so.conf.d/00-xavier-userland.conf") == "$T/sel/share/r36.conf" ]] && ok "  link 00-xavier-userland.conf -> r36.conf" || bad "  link missing/wrong"
   [[ $(wc -l <"$calls") == 1 ]] && ok "  ldconfig ran once" || bad "  ldconfig ran $(wc -l <"$calls") times"
   [[ $(cat "$R/userland") == r36 ]] && ok "  /run/xavier/userland = r36" || bad "  wrong run state"
+  [[ $(readlink "$T/sel/cuda") == "$T/sel/cuda126" ]] && ok "  /usr/local/cuda -> cuda-12.6 on the R36 boot" || bad "  cuda symlink is not cuda-12.6"
   : >"$calls"
   check "apply on $KREL again" sel "$KREL" apply
   [[ ! -s $calls ]] && ok "  nothing to change: no second ldconfig run" || bad "  ldconfig ran again"
@@ -152,27 +154,44 @@ EOS
 
   # xavier-cuda-env and the profile.d snippet
   printf '#!/bin/sh\necho "R35 cuda-12.2-env: $*"\n' >"$B/cuda-12.2-env"; chmod +x "$B/cuda-12.2-env"
+  local N126=$T/sel/nope126 F126=$T/sel/fake126 FH=$T/sel/fakeheaders H126=$HERE/../../packages/cuda/cuda-toolkit-12-6/xavier-cuda-12.6-env
+  mkdir -p "$F126/bin" "$FH"
+  : >"$F126/bin/nvcc"; chmod +x "$F126/bin/nvcc"; : >"$FH/features.h"
+  cp "$H126" "$B/xavier-cuda-12.6-env"; chmod +x "$B/xavier-cuda-12.6-env"
   printf 'r35\n' >"$R/userland"
   [[ $(env -u LD_LIBRARY_PATH PATH="$B:$PATH" XAVIER_RUN="$R" sh "$ENVW" ./x a) == 'R35 cuda-12.2-env: ./x a' ]] && ok "xavier-cuda-env on r35 delegates to cuda-12.2-env" || bad "r35 delegation broken"
   printf 'r36\n' >"$R/userland"
-  [[ $(env PATH="$B:$PATH" XAVIER_RUN="$R" XAVIER_ETC="$E" LD_LIBRARY_PATH=/usr/local/cuda-12.2/compat:/opt/x sh "$ENVW" --print | grep LD_LIBRARY_PATH) == 'export LD_LIBRARY_PATH=/usr/local/cuda-12.2/lib64:/opt/x' ]] \
-    && ok "xavier-cuda-env on r36 (native): the R35-paired 12.2 compat dir is dropped, the rest kept" || bad "r36 native LD_LIBRARY_PATH wrong"
+  # 12.6 absent: the old 12.2-on-R36 behaviour
+  [[ $(env PATH="$B:$PATH" XAVIER_RUN="$R" XAVIER_ETC="$E" XAVIER_CUDA_126="$N126" LD_LIBRARY_PATH=/usr/local/cuda-12.2/compat:/opt/x sh "$ENVW" --print | grep LD_LIBRARY_PATH) == 'export LD_LIBRARY_PATH=/usr/local/cuda-12.2/lib64:/opt/x' ]] \
+    && ok "xavier-cuda-env on r36 without 12.6: the R35-paired 12.2 compat dir is dropped, the rest kept" || bad "r36 fallback LD_LIBRARY_PATH wrong"
   printf 'R36_CUDA_COMPAT=12.9\n' >"$E/xavier/userland.conf"
-  [[ $(env -u LD_LIBRARY_PATH PATH="$B:$PATH" XAVIER_RUN="$R" XAVIER_ETC="$E" sh "$ENVW" --print | grep LD_LIBRARY_PATH) == 'export LD_LIBRARY_PATH=/usr/local/cuda-12.9/compat:/usr/local/cuda-12.2/lib64' ]] \
-    && ok "xavier-cuda-env on r36 with R36_CUDA_COMPAT=12.9: 12.9 compat first" || bad "r36 12.9 LD_LIBRARY_PATH wrong"
+  [[ $(env -u LD_LIBRARY_PATH PATH="$B:$PATH" XAVIER_RUN="$R" XAVIER_ETC="$E" XAVIER_CUDA_126="$N126" sh "$ENVW" --print | grep LD_LIBRARY_PATH) == 'export LD_LIBRARY_PATH=/usr/local/cuda-12.9/compat:/usr/local/cuda-12.2/lib64' ]] \
+    && ok "xavier-cuda-env on r36 without 12.6 with R36_CUDA_COMPAT=12.9: 12.9 compat first" || bad "r36 fallback 12.9 LD_LIBRARY_PATH wrong"
   printf 'R36_CUDA_COMPAT=13.1\n' >"$E/xavier/userland.conf"
-  check_fail "xavier-cuda-env refuses an unknown R36_CUDA_COMPAT" env -u LD_LIBRARY_PATH PATH="$B:$PATH" XAVIER_RUN="$R" XAVIER_ETC="$E" sh "$ENVW" --print
+  check_fail "xavier-cuda-env refuses an unknown R36_CUDA_COMPAT" env -u LD_LIBRARY_PATH PATH="$B:$PATH" XAVIER_RUN="$R" XAVIER_ETC="$E" XAVIER_CUDA_126="$N126" sh "$ENVW" --print
   rm -f "$E/xavier/userland.conf"
+  # 12.6 present: the default on an R36 boot
+  [[ $(env PATH="$B:$PATH" XAVIER_RUN="$R" XAVIER_ETC="$E" XAVIER_CUDA_126="$F126" XAVIER_CUDA_HEADERS="$FH" LD_LIBRARY_PATH=/usr/local/cuda-12.2/compat:/usr/local/cuda-12.2/lib64:/opt/x sh "$ENVW" --print | grep CUDA_HOME) == "export CUDA_HOME=$F126 CUDA_PATH=$F126" ]] \
+    && ok "xavier-cuda-env on r36 with 12.6: CUDA_HOME is the 12.6 toolkit" || bad "r36 12.6 CUDA_HOME wrong"
+  [[ $(env PATH="$B:$PATH" XAVIER_RUN="$R" XAVIER_ETC="$E" XAVIER_CUDA_126="$F126" XAVIER_CUDA_HEADERS="$FH" LD_LIBRARY_PATH=/usr/local/cuda-12.2/compat:/usr/local/cuda-12.2/lib64:/opt/x sh "$ENVW" --print | grep LD_LIBRARY_PATH) == "export LD_LIBRARY_PATH=$F126/lib64:/usr/lib/aarch64-linux-gnu/nvidia:/opt/x" ]] \
+    && ok "xavier-cuda-env on r36 with 12.6: 12.6 lib64 and the R36 driver dir, 12.2 entries dropped" || bad "r36 12.6 LD_LIBRARY_PATH wrong"
+  [[ $(env PATH="$B:$PATH" XAVIER_RUN="$R" XAVIER_ETC="$E" XAVIER_CUDA_126="$F126" XAVIER_CUDA_HEADERS="$FH" sh "$ENVW" --cuda 12.2 --print | grep CUDA_HOME) == 'export CUDA_HOME=/usr/local/cuda-12.2 CUDA_PATH=/usr/local/cuda-12.2' ]] \
+    && ok "xavier-cuda-env --cuda 12.2 on r36: explicit 12.2 escape hatch" || bad "12.2 escape hatch broken"
   # the login-shell snippet: sourced, then LD_LIBRARY_PATH printed
-  prof() { env XAVIER_RUN="$R" XAVIER_ETC="$E" LD_LIBRARY_PATH="$1" sh -c ". '$PROFILE'; printf '%s' \"\${LD_LIBRARY_PATH-UNSET}\""; }
+  prof() { env XAVIER_RUN="$R" XAVIER_ETC="$E" XAVIER_CUDA_126="${C126:-$N126}" XAVIER_CUDA_HEADERS="$FH" LD_LIBRARY_PATH="$1" sh -c ". '$PROFILE'; printf '%s' \"\${LD_LIBRARY_PATH-UNSET}\""; }
   printf 'r35\n' >"$R/userland"
   [[ $(prof /usr/local/cuda-12.2/compat:/usr/local/cuda-12.2/lib64) == /usr/local/cuda-12.2/compat:/usr/local/cuda-12.2/lib64 ]] && ok "profile.d on r35: LD_LIBRARY_PATH untouched (primary keeps the 12.2 compat first)" || bad "profile.d changed the r35 environment"
   printf 'r36\n' >"$R/userland"
-  [[ $(prof /usr/local/cuda-12.2/compat:/usr/local/cuda-12.2/lib64:/opt/x) == /usr/local/cuda-12.2/lib64:/opt/x ]] && ok "profile.d on r36: the 12.2 compat dir is removed" || bad "profile.d r36 result: $(prof /usr/local/cuda-12.2/compat:/usr/local/cuda-12.2/lib64:/opt/x)"
-  [[ $(prof /usr/local/cuda-12.2/compat) == UNSET ]] && ok "profile.d on r36: an LD_LIBRARY_PATH that held only the compat dir is unset" || bad "profile.d left an empty LD_LIBRARY_PATH"
+  [[ $(prof /usr/local/cuda-12.2/compat:/usr/local/cuda-12.2/lib64:/opt/x) == /usr/local/cuda-12.2/lib64:/opt/x ]] && ok "profile.d on r36 without 12.6: the 12.2 compat dir is removed" || bad "profile.d r36 fallback result: $(prof /usr/local/cuda-12.2/compat:/usr/local/cuda-12.2/lib64:/opt/x)"
+  [[ $(prof /usr/local/cuda-12.2/compat) == UNSET ]] && ok "profile.d on r36 without 12.6: an LD_LIBRARY_PATH that held only the compat dir is unset" || bad "profile.d left an empty LD_LIBRARY_PATH"
   printf 'R36_CUDA_COMPAT=12.6\n' >"$E/xavier/userland.conf"
-  [[ $(prof /usr/local/cuda-12.2/compat:/usr/local/cuda-12.2/lib64) == /usr/local/cuda-12.6/compat:/usr/local/cuda-12.2/lib64 ]] && ok "profile.d on r36 with R36_CUDA_COMPAT=12.6: 12.6 compat first" || bad "profile.d 12.6 result wrong"
-  rm -f "$E/xavier/userland.conf" "$R/userland"
+  [[ $(prof /usr/local/cuda-12.2/compat:/usr/local/cuda-12.2/lib64) == /usr/local/cuda-12.6/compat:/usr/local/cuda-12.2/lib64 ]] && ok "profile.d on r36 without 12.6 with R36_CUDA_COMPAT=12.6: 12.6 compat first" || bad "profile.d 12.6 fallback result wrong"
+  rm -f "$E/xavier/userland.conf"
+  C126=$F126
+  [[ $(prof /usr/local/cuda-12.2/compat:/usr/local/cuda-12.2/lib64:/opt/x) == "$F126/lib64:/usr/lib/aarch64-linux-gnu/nvidia:/opt/x" ]] && ok "profile.d on r36 with 12.6: 12.6 lib64 and the R36 driver dir, 12.2 entries dropped" || bad "profile.d r36 12.6 result: $(prof /usr/local/cuda-12.2/compat:/usr/local/cuda-12.2/lib64:/opt/x)"
+  [[ $(prof /usr/local/cuda-12.2/compat) == "$F126/lib64:/usr/lib/aarch64-linux-gnu/nvidia" ]] && ok "profile.d on r36 with 12.6: a compat-only LD_LIBRARY_PATH is replaced" || bad "profile.d 12.6 replacement wrong"
+  unset C126
+  rm -f "$R/userland"
   [[ $(prof /usr/local/cuda-12.2/compat) == /usr/local/cuda-12.2/compat ]] && ok "profile.d without the run state file: untouched" || bad "profile.d acted without the run state"
 }
 

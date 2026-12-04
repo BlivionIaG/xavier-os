@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """FastAPI server: OpenAI-compatible HTTP API for xavier_lite.
 
 Endpoints:

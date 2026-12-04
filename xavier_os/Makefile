@@ -74,7 +74,7 @@ LOCALVERSION := $(LOCALVERSION)
 KREL    := $(KVER)$(LOCALVERSION)$(if $(filter gpu,$(PROFILE)),-gpu)
 # PKGBUILD directories below packages/, in build order (l4t first: later ones may pacman -S earlier results as makedepends)
 PKGS    ?= l4t cuda/gcc12 cuda/cuda-host-headers-2-35 cuda/cuda-toolkit-12-6 cuda/cuda-toolkit-12-6-extra cuda/cudnn-9-cuda-12-6 cuda/cuda-debugger-12-6 cuda/nsight-compute-12-6 cuda/nsight-systems-12-6 omarchy/mise-bin omarchy/omarchy-jetson-platform omarchy/omarchy-lite omarchy-desktop \
-           l4t-r36/l4t-r36 l4t-r36/xavier-userland-select l4t-r36/cuda-compat-12-6 l4t-r36/cuda-compat-12-9 \
+           l4t-r36/l4t-r36 l4t-r36/l4t-r36-vulkan l4t-r36/l4t-r36-multimedia xavier-media xavier-power l4t-r36/xavier-userland-select l4t-r36/cuda-compat-12-6 l4t-r36/cuda-compat-12-9 \
            gpu-session/egl-wayland-xavier gpu-session/egl-gbm-xavier gpu-session/xavier-gpu-session
 DRY_RUN ?= 0
 SNAPSHOT ?= 1

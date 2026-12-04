@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
  * xcufile.h - a small, source-compatible subset of NVIDIA's cuFile API for the Xavier GDS port.
  *

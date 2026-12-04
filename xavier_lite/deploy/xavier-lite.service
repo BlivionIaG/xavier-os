@@ -1,7 +1,6 @@
 # TEMPLATE: replace <USER> (the account that runs the server) and <REPO> (the path of this checkout) before installing; see docs/DEPLOY.md.
 [Unit]
 Description=xavier_lite — PagedAttention-lite W4A16 inference server
-Documentation=https://github.com/1CatAI/1Cat-vLLM
 After=network-online.target nvidia-persistenced.service
 Wants=network-online.target
 StartLimitIntervalSec=300
@@ -25,8 +24,8 @@ Environment="XAVIER_LITE_SLOTS=4"
 Environment="XAVIER_LITE_BLOCKS=2048"
 Environment="XAVIER_LITE_API_KEY="
 
-# Pre-start: verify 1Cat-vLLM kernels built (fail fast if not)
-ExecStartPre=/bin/bash -c 'python3 -c "from xavier_lite.kernels import HAS_KERNELS, awq_gemm; assert HAS_KERNELS, \"1Cat-VLLM kernels not built; run scripts/post-install/build_awq_kernels.sh\"" || exit 1'
+# Pre-start: verify native sm_72 kernels built (fail fast if not)
+ExecStartPre=/bin/bash -c 'python3 -c "from xavier_lite.kernels import HAS_KERNELS, awq_gemm; assert HAS_KERNELS, \"Native sm_72 kernels not built; run make -C xavier_lite/kernels\"" || exit 1'
 
 # Main command — uses the CLI entry point for arg/env separation
 ExecStart=<REPO>/xavier_lite/deploy/start.sh

@@ -8,8 +8,8 @@ set -euo pipefail
 
 INSTALL_DIR="/opt/nvdriver-gv11b"
 RUNNER="${INSTALL_DIR}/bin/nvdriver-gv11b-runner"
-UPSTREAM_URL="https://github.com/QuixiAI/nvdriver.git"
-PINNED_COMMIT="4e77c1b9a13a581e73143428e0cca0369beca0b1"
+UPSTREAM_URL="https://github.com/BlivionIaG/nvdriver.git"
+PINNED_COMMIT="f983e916f70311a1de6dcc215885957e5dcf1b07"
 SCRATCH="/tmp/nvdriver-gv11b-live"
 CUBIN_TMP=""
 
@@ -98,7 +98,7 @@ if [[ "$REBUILD" -eq 1 ]]; then
         echo "[rebuild] Cloning ${UPSTREAM_URL} at ${PINNED_COMMIT}..."
         git clone --quiet "$UPSTREAM_URL" "$UPSTREAM_SRC"
         git -C "$UPSTREAM_SRC" checkout --quiet "$PINNED_COMMIT"
-        for p in 0001-arm64-pcie-xavier-support.patch 0002-tegra194-gv11b-igpu-platform.patch; do
+        for p in 0001-tegra194-gv11b-igpu-platform.patch; do
             PATCH_CANDIDATE=""
             if [[ -f "${SRC_DIR}/../patches/${p}" ]]; then
                 PATCH_CANDIDATE="${SRC_DIR}/../patches/${p}"
@@ -130,7 +130,7 @@ if [[ "$REBUILD" -eq 1 ]]; then
     echo "[rebuild] Installing binary to ${RUNNER}..."
     run_as_priv mkdir -p "${INSTALL_DIR}/bin" "${INSTALL_DIR}/src/src" "${INSTALL_DIR}/patches"
     run_as_priv install -m 0755 "${BUILD_DIR}/target/release/nvdriver-gv11b-runner" "$RUNNER"
-    for p in 0001-arm64-pcie-xavier-support.patch 0002-tegra194-gv11b-igpu-platform.patch; do
+    for p in 0001-tegra194-gv11b-igpu-platform.patch; do
         if [[ -f "${SRC_DIR}/../patches/${p}" ]]; then
             run_as_priv install -m 0644 "${SRC_DIR}/../patches/${p}" "${INSTALL_DIR}/patches/${p}"
         fi
@@ -406,6 +406,88 @@ extern "C" __global__ void wmma_gemm_opt_1024(const half *a, const half *b, floa
 }
 EOF
 
+    cat > "${CUBIN_TMP}/wmma_gemm_128x128_2048.cu" <<'EOF'
+#include <mma.h>
+using namespace nvcuda;
+
+extern "C" __global__ void wmma_gemm_128x128_2048(const half *a, const half *b, float *c, int n) {
+    __shared__ half As[2][128][24];
+    __shared__ half Bs[2][16][136];
+
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int warp_row = (warp_id >> 1) * 32;
+    const int warp_col = (warp_id & 1) * 64;
+    const int cta_row = blockIdx.y * 128;
+    const int cta_col = blockIdx.x * 128;
+
+    const int ar = tid >> 1;
+    const int ac = (tid & 1) * 8;
+    const int br = tid >> 4;
+    const int bc = (tid & 15) * 8;
+
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a_frag[2];
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> b_frag[4];
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> c_frag[2][4];
+    #pragma unroll
+    for (int mi = 0; mi < 2; mi++) {
+        #pragma unroll
+        for (int nj = 0; nj < 4; nj++) {
+            wmma::fill_fragment(c_frag[mi][nj], 0.0f);
+        }
+    }
+
+    *(uint4 *)&As[0][ar][ac] = *(const uint4 *)&a[(cta_row + ar) * n + ac];
+    *(uint4 *)&Bs[0][br][bc] = *(const uint4 *)&b[br * n + (cta_col + bc)];
+    __syncthreads();
+
+    const int stages = n / 16;
+    for (int stage = 0; stage < stages; stage++) {
+        const int cur = stage & 1;
+        const int nxt = cur ^ 1;
+        uint4 ra, rb;
+        if (stage + 1 < stages) {
+            const int kt_next = (stage + 1) * 16;
+            ra = *(const uint4 *)&a[(cta_row + ar) * n + (kt_next + ac)];
+            rb = *(const uint4 *)&b[(kt_next + br) * n + (cta_col + bc)];
+        }
+
+        wmma::load_matrix_sync(a_frag[0], &As[cur][warp_row][0], 24);
+        wmma::load_matrix_sync(a_frag[1], &As[cur][warp_row + 16][0], 24);
+        #pragma unroll
+        for (int nj = 0; nj < 4; nj++) {
+            wmma::load_matrix_sync(b_frag[nj], &Bs[cur][0][warp_col + nj * 16], 136);
+        }
+        #pragma unroll
+        for (int mi = 0; mi < 2; mi++) {
+            #pragma unroll
+            for (int nj = 0; nj < 4; nj++) {
+                wmma::mma_sync(c_frag[mi][nj], a_frag[mi], b_frag[nj], c_frag[mi][nj]);
+            }
+        }
+
+        if (stage + 1 < stages) {
+            *(uint4 *)&As[nxt][ar][ac] = ra;
+            *(uint4 *)&Bs[nxt][br][bc] = rb;
+            __syncthreads();
+        }
+    }
+
+    #pragma unroll
+    for (int mi = 0; mi < 2; mi++) {
+        #pragma unroll
+        for (int nj = 0; nj < 4; nj++) {
+            wmma::store_matrix_sync(
+                c + (cta_row + warp_row + mi * 16) * n + (cta_col + warp_col + nj * 16),
+                c_frag[mi][nj],
+                n,
+                wmma::mem_row_major
+            );
+        }
+    }
+}
+EOF
+
     cat > "${CUBIN_TMP}/attn_qk_scores.cu" <<'EOF'
 extern "C" __global__ void attn_qk_scores(
     const float *Q, const float *K, float *Scores, int S, int D, float scale
@@ -492,6 +574,7 @@ EOF
     "$NVCC_BIN" "${NVCC_EXTRA[@]}" -arch=sm_72 -cubin "${CUBIN_TMP}/wmma_gemm_smem_512.cu" -o "${CUBIN_TMP}/wmma_gemm_smem_512.cubin"
     "$NVCC_BIN" "${NVCC_EXTRA[@]}" -arch=sm_72 -cubin "${CUBIN_TMP}/wmma_gemm_smem_1024.cu" -o "${CUBIN_TMP}/wmma_gemm_smem_1024.cubin"
     "$NVCC_BIN" "${NVCC_EXTRA[@]}" -arch=sm_72 -cubin "${CUBIN_TMP}/wmma_gemm_opt_1024.cu" -o "${CUBIN_TMP}/wmma_gemm_opt_1024.cubin"
+    "$NVCC_BIN" "${NVCC_EXTRA[@]}" -O3 -use_fast_math -arch=sm_72 -cubin "${CUBIN_TMP}/wmma_gemm_128x128_2048.cu" -o "${CUBIN_TMP}/wmma_gemm_128x128_2048.cubin"
     "$NVCC_BIN" "${NVCC_EXTRA[@]}" -arch=sm_72 -cubin "${CUBIN_TMP}/swiglu_f32.cu" -o "${CUBIN_TMP}/swiglu_f32.cubin"
     "$NVCC_BIN" "${NVCC_EXTRA[@]}" -arch=sm_72 -cubin "${CUBIN_TMP}/attn_qk_scores.cu" -o "${CUBIN_TMP}/attn_qk_scores.cubin"
     "$NVCC_BIN" "${NVCC_EXTRA[@]}" -arch=sm_72 -cubin "${CUBIN_TMP}/attn_causal_softmax.cu" -o "${CUBIN_TMP}/attn_causal_softmax.cubin"
@@ -512,8 +595,11 @@ EOF
     echo "[gate5] Executing Kernel E (Bank-free SMEM 1024x1024x1024 FP16 WMMA GEMM) directly via ${RUNNER}..."
     "$RUNNER" --cubin "${CUBIN_TMP}/wmma_gemm_smem_1024.cubin" --kernel wmma_gemm_smem_1024
 
-    echo "[gate5] Executing Kernel F (Double-buffered 64x64 CTA 4-WMMA/warp 1024x1024x1024) directly via ${RUNNER}..."
+    echo "[gate5] Executing Kernel F (Double-buffered 64x64 CTA 4-WMMA/warp 1024x1024x1024, batched) directly via ${RUNNER}..."
     "$RUNNER" --cubin "${CUBIN_TMP}/wmma_gemm_opt_1024.cubin" --kernel wmma_gemm_opt_1024
+
+    echo "[gate5] Executing Kernel G (Double-buffered 128x128 CTA 8-warp 2048x2048x2048, batched) directly via ${RUNNER}..."
+    "$RUNNER" --cubin "${CUBIN_TMP}/wmma_gemm_128x128_2048.cubin" --kernel wmma_gemm_128x128_2048
 
     echo "[gate5] Executing Pipeline F (4-kernel chained Transformer SwiGLU MLP) directly via ${RUNNER}..."
     "$RUNNER" --swiglu-pipeline "${CUBIN_TMP}/wmma_gemm_256.cubin" "${CUBIN_TMP}/swiglu_f32.cubin"

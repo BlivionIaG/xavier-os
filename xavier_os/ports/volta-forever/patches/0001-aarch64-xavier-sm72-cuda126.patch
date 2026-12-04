@@ -1,5 +1,34 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index b9cf954..c8a1a1b 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -1,5 +1,12 @@
+ # Changes
+ 
++## Unreleased
++
++### Added
++
++- `vf-sass`, `vf-adapt`, and `reference/translate.py`: parameterize the target Volta SM (`Options::target_sm`, `VF_DEVICE_SM`) so `sm_70` remains the default for V100 while `sm_72` can be targeted for Jetson AGX Xavier (GV11B).
++- `vf-fwdgen`, `bf16tc`, and `tests/forward`: support AArch64 (`AAPCS64`) forwarding trampolines, ABI/stack classification (`x0..x7` / `d0..d7`, >16 B composites passed by pointer, guarded-stack test harness), CUDA 12.6 self-forwarding, `sm_72` `bf16tc` kernels/stubs/runtime, and `libcudart.so.13` `cudaDeviceProp` / `cudaMemPrefetchAsync` / `cudaMemAdvise` ABI adaptation.
++
+ ## 0.1.7 (2026-12-01)
+ 
+ ### Fixed
+diff --git a/INSTALL.md b/INSTALL.md
+index 63ee977..1038886 100644
+--- a/INSTALL.md
++++ b/INSTALL.md
+@@ -564,6 +564,7 @@ in section 1). The ones of the test scripts are in `tests/README.md`; `docs/arch
+ | `VF_FAULT_REPORT` | on | `0` (exactly): no report of faults. Nothing is kept of the launches and of the synchronisations, nothing is said after a fault, `VF_FAULT_TRACE` has no effect, and the functions that the layer routes only for the report (the synchronisations and queries of contexts, streams and events, the beginnings and ends of captures, the instantiation, launch and destruction of CUDA graphs, the destruction of streams) are forwarded as they are, as without the report: a lookup of one (the CUDA runtime's way) gives NVIDIA's function, and a call by its exported name passes through the layer's entry, which calls NVIDIA's and returns its answer (and counts the call for `VF_STATS`); the calls that reach the driver are then those of volta-forever 0.1.5. To rule the report out of a problem. `VF_SAFE=1` leaves it as it is (the report changes no result). Any other value leaves it on |
+ | `VF_TRANSLATE_DUMP` | off | `DIR` (which must exist): write every cubin given to the translator there as it was received, as `PID-NUMBER.sm_SM.cubin`, to translate and validate it apart (`reference/validate.py`) |
+ | `VF_BORROW_SAY` | off | Set: the translator says on standard error, for each function, what registers it borrowed (as `reference/translate.py` does) |
++| `VF_DEVICE_SM` | `70` | Target Volta SM written to translated cubin `e_flags` (`70` for V100, `72` for Jetson AGX Xavier GV11B). Other values are ignored and leave `70` |
+ 
+ The reports at exit (`VF_STATS`, `VF_PROFILE`, the summaries of emulated instructions and of
+ second translations, and `VF_SUMMARY`'s file) are printed by the process that loaded the layer,
 diff --git a/crates/vf-adapt/src/lib.rs b/crates/vf-adapt/src/lib.rs
-index 3cb9495..eed3947 100644
+index 3cb9495..7450562 100644
 --- a/crates/vf-adapt/src/lib.rs
 +++ b/crates/vf-adapt/src/lib.rs
 @@ -457,6 +457,17 @@ impl Policy {
@@ -81,6 +110,28 @@ index 3cb9495..eed3947 100644
                      && self.translate == Translate::WithoutPtx
                      && let Some((text, _)) = embedded_ptx(cubin, 80) =>
              {
+@@ -3646,4 +3669,21 @@ mod tests {
+         force.make_safe();
+         assert_eq!(force.adapt_fatbin(&native).unwrap().outcome, Outcome::Native);
+     }
++
++    #[test]
++    fn device_sm_72_tags_cubins_and_requires_exact_sm() {
++        let xavier = Policy {
++            device_sm: 72,
++            ..Policy::default()
++        };
++        assert!(!xavier.runs(70));
++        assert!(xavier.runs(72));
++        assert!(Policy::default().runs(70));
++
++        let fat = fatbin::parse(ELF70_ELF75_PTX70).unwrap();
++        let default_adapted = Policy::default().adapt_cubin(fat.entries[1].stored);
++        assert_eq!(fatbin::cubin_sm(default_adapted.image.as_deref().unwrap()), Some(70));
++        let xavier_adapted = xavier.adapt_cubin(fat.entries[1].stored);
++        assert_eq!(fatbin::cubin_sm(xavier_adapted.image.as_deref().unwrap()), Some(72));
++    }
+ }
 diff --git a/crates/vf-audit/src/lib.rs b/crates/vf-audit/src/lib.rs
 index 532c125..bbacd4d 100644
 --- a/crates/vf-audit/src/lib.rs
@@ -299,10 +350,10 @@ index 190466e..e3d83a3 100644
          goto fail;
      }
 diff --git a/crates/vf-fwdgen/src/bf16.rs b/crates/vf-fwdgen/src/bf16.rs
-index 4ad6668..45b521a 100644
+index 4ad6668..27563df 100644
 --- a/crates/vf-fwdgen/src/bf16.rs
 +++ b/crates/vf-fwdgen/src/bf16.rs
-@@ -129,26 +129,64 @@ pub fn write_variant_sources(
+@@ -129,26 +129,68 @@ pub fn write_variant_sources(
              continue;
          };
          let n = &e.name;
@@ -332,7 +383,11 @@ index 4ad6668..45b521a 100644
 +                    } else {
 +                        writeln!(asm, "    mov x17, #{off}\n    ldr x17, [x16, x17]").unwrap();
 +                    }
-+                    writeln!(asm, "    cbz x17, 1f\n    br x17\n1:  mov x16, #{j}\n    b vf_icpt_slow").unwrap();
++                    writeln!(
++                        asm,
++                        "    cbz x17, 1f\n    br x17\n1:  mov x16, #{j}\n    b vf_icpt_slow"
++                    )
++                    .unwrap();
 +                }
 +                (Action::Forward { .. }, None) => {
 +                    let off = 8 * i;
@@ -385,7 +440,7 @@ index 4ad6668..45b521a 100644
          }
          writeln!(asm, "    .size {n},.-{n}").unwrap();
      }
-@@ -396,8 +434,25 @@ pub fn check_declarations(args: &Args, work: &Path) -> Result<Vec<String>, Strin
+@@ -396,8 +438,25 @@ pub fn check_declarations(args: &Args, work: &Path) -> Result<Vec<String>, Strin
      std::fs::write(ours_dir.join("decls.h"), RT_DECLS).map_err(|e| e.to_string())?;
      let ours = protos::read_group(&ours_dir, &["decls.h"], &[], &work, "ours")?;
      let mut problems = Vec::new();
@@ -413,7 +468,7 @@ index 4ad6668..45b521a 100644
          let theirs = protos::read_group(
              &include,
              &["cuda.h", "cublas_v2.h", "cublasLt.h"],
-@@ -427,16 +482,28 @@ pub fn check_declarations(args: &Args, work: &Path) -> Result<Vec<String>, Strin
+@@ -427,16 +486,29 @@ pub fn check_declarations(args: &Args, work: &Path) -> Result<Vec<String>, Strin
              let theirs = protos::enum_values(&include, &[header], ty, &work, &tag("theirs"))?;
              let map: BTreeMap<&str, i64> = theirs.iter().map(|(n, v)| (n.as_str(), *v)).collect();
              for (n, v) in &mine {
@@ -434,8 +489,9 @@ index 4ad6668..45b521a 100644
 -                    // its attributes. Of 13.5's, only that a shared name has the same value matters.
 -                    None if *complete && version != "12.9" => {}
 +                    // The complete lists are 12.9's: a descriptor is made by the old toolkit and holds only
-+                    // its attributes. In 12.6, the 12.8/12.9 trailing attributes/modes are absent.
-+                    None if (*complete && !all) || (old_cuda_ver < 12090 && all && cuda129_only) => {}
++                    // its attributes. In 12.6 and early 13.0 headers, trailing 12.9/13.2 attributes/modes are absent.
++                    None if (*complete && !all)
++                        || (cuda129_only && ((old_cuda_ver < 12090 && all) || version == "13.0")) => {}
                      None => problems.push(format!("{ty}::{n}: not in the CUDA {version} headers")),
                      Some(w) if w != v => problems.push(format!("{ty}::{n} = {v} in decls.h, {w} in CUDA {version}")),
                      _ => {}
@@ -446,26 +502,29 @@ index 4ad6668..45b521a 100644
                  let mine: BTreeSet<&str> = mine.iter().map(|(n, _)| n.as_str()).collect();
                  for (n, _) in &theirs {
                      if !mine.contains(n.as_str()) {
-@@ -578,9 +645,16 @@ pub fn check_kernels() -> Vec<String> {
+@@ -578,9 +650,19 @@ pub fn check_kernels() -> Vec<String> {
                  .iter()
                  .map(|e| (e.kind(), e.sm(), e.is_compressed()))
                  .collect();
 -            if kinds != [(vf_fatbin::KIND_ELF, 70, false)] {
 +            let valid = if cfg!(target_arch = "aarch64") {
-+                kinds == [(vf_fatbin::KIND_ELF, 70, false)]
-+                    || kinds == [(vf_fatbin::KIND_ELF, 72, false)]
++                kinds == [(vf_fatbin::KIND_ELF, 70, false)] || kinds == [(vf_fatbin::KIND_ELF, 72, false)]
 +            } else {
 +                kinds == [(vf_fatbin::KIND_ELF, 70, false)]
 +            };
 +            if !valid {
-+                let want_sm = if cfg!(target_arch = "aarch64") { "sm_70 or sm_72" } else { "sm_70" };
++                let want_sm = if cfg!(target_arch = "aarch64") {
++                    "sm_70 or sm_72"
++                } else {
++                    "sm_70"
++                };
                  problems.push(format!(
 -                    "kernels.fatbin holds {kinds:?} (kind, sm, compressed), not one uncompressed sm_70 image"
 +                    "kernels.fatbin holds {kinds:?} (kind, sm, compressed), not one uncompressed {want_sm} image"
                  ));
              }
          }
-@@ -647,7 +721,12 @@ pub fn check_variant(spec: &LibSpec, gen_dir: &Path) -> Vec<String> {
+@@ -647,7 +729,12 @@ pub fn check_variant(spec: &LibSpec, gen_dir: &Path) -> Vec<String> {
          Err(e) => return vec![e.to_string()],
      };
      let mut problems = Vec::new();
@@ -479,7 +538,7 @@ index 4ad6668..45b521a 100644
      if jumps != variant.intercepts.len() {
          problems.push(format!(
              "{} functions jump to the runtime's slots, not {}",
-@@ -789,7 +868,17 @@ mod tests {
+@@ -789,7 +876,21 @@ mod tests {
              .map(|f| hash(f))
              .collect();
          let _ = std::fs::remove_dir_all(&dir);
@@ -487,7 +546,11 @@ index 4ad6668..45b521a 100644
          assert_eq!(got, PINNED_DEFAULT, "the default forwarders' sources changed");
 +        #[cfg(target_arch = "aarch64")]
 +        {
-+            assert_eq!(got[1..], PINNED_DEFAULT[1..], "the default forwarders' C/version sources changed");
++            assert_eq!(
++                got[1..],
++                PINNED_DEFAULT[1..],
++                "the default forwarders' C/version sources changed"
++            );
 +            let d = temp("default-asm");
 +            crate::emit::write_sources(spec, &entries(), "libcublas.so.12", &vec![(13, 14)], &d).unwrap();
 +            let asm = std::fs::read_to_string(d.join("fwd.S")).unwrap();
@@ -497,7 +560,7 @@ index 4ad6668..45b521a 100644
      }
  
      /// The entries above and the other functions the cuBLAS variant intercepts.
-@@ -819,8 +908,13 @@ mod tests {
+@@ -819,8 +920,13 @@ mod tests {
          let c = std::fs::read_to_string(dir.join("fwd.c")).unwrap();
          let _ = std::fs::remove_dir_all(&dir);
          // The others jump as in the default library.
@@ -708,7 +771,7 @@ index a9078c3..775d99a 100644
          let malloc = lib.exports.iter().find(|s| s.name == "malloc").unwrap();
          assert_eq!(malloc.kind, STT_FUNC);
 diff --git a/crates/vf-fwdgen/src/emit.rs b/crates/vf-fwdgen/src/emit.rs
-index 6ca726a..7a52a17 100644
+index 6ca726a..b73f38f 100644
 --- a/crates/vf-fwdgen/src/emit.rs
 +++ b/crates/vf-fwdgen/src/emit.rs
 @@ -90,6 +90,10 @@ pub fn version_script(spec: &LibSpec, entries: &[Entry]) -> String {
@@ -858,8 +921,57 @@ index 6ca726a..7a52a17 100644
      c.push_str("\n// Functions the 12.9 library does not serve.\n");
      for e in entries {
          let Action::Stub { ret, reason } = &e.action else {
+@@ -324,4 +411,48 @@ mod tests {
+     fn c_strings_are_escaped() {
+         assert_eq!(c_string("a\"b\\c"), "\"a\\\"b\\\\c\"");
+     }
++
++    #[test]
++    fn write_sources_emits_arch_trampolines_and_cudart_prop_adapter() {
++        let spec = LIBS.iter().find(|l| l.key == "cudart").unwrap();
++        let entries = [
++            entry("cudaGetDeviceCount", Some("libcudart.so.13")),
++            entry("cudaGetDeviceProperties", Some("libcudart.so.13")),
++            entry("cudaGetDeviceProperties_v2", Some("libcudart.so.13")),
++            Entry {
++                name: "cudaDeviceSynchronize".into(),
++                version: Some("libcudart.so.13".into()),
++                action: Action::ForwardStatus {
++                    target: "cudaDeviceSynchronize".into(),
++                    words: 2,
++                },
++                adapted: None,
++                note: None,
++            },
++        ];
++        let dir = std::env::temp_dir().join(format!("vf-fwdgen-emit-test-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        let slots = write_sources(spec, &entries, "libcudart.so.12", &vec![(1, 2)], &dir).unwrap();
++        assert_eq!(slots, 2);
++
++        let asm = std::fs::read_to_string(dir.join("fwd.S")).unwrap();
++        let c = std::fs::read_to_string(dir.join("fwd.c")).unwrap();
++        let _ = std::fs::remove_dir_all(&dir);
++
++        if cfg!(target_arch = "aarch64") {
++            assert!(asm.contains("bti c"));
++            assert!(asm.contains("b vf_fwd_slow"));
++            assert!(asm.contains("mov x17, #2\n    b vf_fwd_status_entry"));
++        } else {
++            assert!(asm.contains("endbr64"));
++            assert!(asm.contains("jmp vf_fwd_slow"));
++            assert!(asm.contains("mov $2,%r10d\n    jmp vf_fwd_status_entry"));
++        }
++        assert!(!asm.contains("\ncudaGetDeviceProperties:"));
++        assert!(!asm.contains("\ncudaGetDeviceProperties_v2:"));
++        assert!(c.contains("vf_cudart13_get_device_properties"));
++        assert!(c.contains("EXPORT int cudaGetDeviceProperties(void *prop13, int device)"));
++        assert!(c.contains("EXPORT int cudaGetDeviceProperties_v2(void *prop13, int device)"));
++        assert!(c.contains("case 1: return 2;"));
++    }
+ }
 diff --git a/crates/vf-fwdgen/src/libs.rs b/crates/vf-fwdgen/src/libs.rs
-index 73238e1..1d4b3c7 100644
+index 73238e1..8a4435a 100644
 --- a/crates/vf-fwdgen/src/libs.rs
 +++ b/crates/vf-fwdgen/src/libs.rs
 @@ -27,6 +27,8 @@ pub struct LibSpec {
@@ -875,7 +987,7 @@ index 73238e1..1d4b3c7 100644
              rename_prefix: None,
              status_prefixes: &["nppi", "npps"],
              for_stream: false,
-+        cuda12_self_only: false,
++            cuda12_self_only: false,
          }
      };
  }
@@ -1002,7 +1114,7 @@ index 73238e1..1d4b3c7 100644
      },
  ];
 diff --git a/crates/vf-fwdgen/src/main.rs b/crates/vf-fwdgen/src/main.rs
-index fbd4d22..3a4bd82 100644
+index fbd4d22..972465d 100644
 --- a/crates/vf-fwdgen/src/main.rs
 +++ b/crates/vf-fwdgen/src/main.rs
 @@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
@@ -1023,20 +1135,17 @@ index fbd4d22..3a4bd82 100644
          out: out.ok_or("--out is required")?,
          only,
      })
-@@ -59,7 +59,11 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
+@@ -59,7 +59,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
  
  pub fn selected<'a>(args: &Args) -> Result<Vec<&'a LibSpec>, String> {
      match &args.only {
 -        None => Ok(LIBS.iter().collect()),
 +        None if args.new.is_some() => Ok(LIBS.iter().filter(|l| !l.cuda12_self_only).collect()),
-+        None => Ok(LIBS
-+            .iter()
-+            .filter(|l| args.old.join(l.old_name).exists())
-+            .collect()),
++        None => Ok(LIBS.iter().filter(|l| args.old.join(l.old_name).exists()).collect()),
          Some(keys) => keys
              .iter()
              .map(|k| LIBS.iter().find(|l| l.key == k).ok_or(format!("no library `{k}`")))
-@@ -67,6 +71,38 @@ pub fn selected<'a>(args: &Args) -> Result<Vec<&'a LibSpec>, String> {
+@@ -67,6 +68,38 @@ pub fn selected<'a>(args: &Args) -> Result<Vec<&'a LibSpec>, String> {
      }
  }
  
@@ -1075,7 +1184,7 @@ index fbd4d22..3a4bd82 100644
  pub fn include_dir(lib_dir: &Path) -> PathBuf {
      lib_dir.join("..").join("include")
  }
-@@ -110,12 +146,12 @@ pub struct StatusDiff {
+@@ -110,12 +143,12 @@ pub struct StatusDiff {
      pub only_new: Vec<String>,
  }
  
@@ -1090,25 +1199,33 @@ index fbd4d22..3a4bd82 100644
      let old_map: BTreeMap<&str, i64> = old.iter().map(|(n, v)| (n.as_str(), *v)).collect();
      let new_map: BTreeMap<&str, i64> = new.iter().map(|(n, v)| (n.as_str(), *v)).collect();
      let mut diff = StatusDiff {
-@@ -138,7 +174,7 @@ fn status_diff(spec: &LibSpec, args: &Args, work: &Path) -> Result<Option<Status
+@@ -138,7 +171,12 @@ fn status_diff(spec: &LibSpec, args: &Args, work: &Path) -> Result<Option<Status
      Ok(Some(diff))
  }
  
 -fn type_sizes(spec: &LibSpec, args: &Args, protos: &ProtoMap, work: &Path) -> Result<BTreeMap<String, usize>, String> {
-+fn type_sizes(spec: &LibSpec, new_include: &Path, protos: &ProtoMap, work: &Path) -> Result<BTreeMap<String, usize>, String> {
++fn type_sizes(
++    spec: &LibSpec,
++    new_include: &Path,
++    protos: &ProtoMap,
++    work: &Path,
++) -> Result<BTreeMap<String, usize>, String> {
      let mut types = std::collections::BTreeSet::new();
      for p in protos.values() {
          for param in protos::split_params(&p.params) {
-@@ -150,7 +186,7 @@ fn type_sizes(spec: &LibSpec, args: &Args, protos: &ProtoMap, work: &Path) -> Re
+@@ -149,30 +187,18 @@ fn type_sizes(spec: &LibSpec, args: &Args, protos: &ProtoMap, work: &Path) -> Re
+     }
      let types: Vec<String> = types.into_iter().collect();
      let headers: Vec<&str> = spec.headers.iter().flat_map(|g| g.iter().copied()).collect();
-     protos::type_sizes(
+-    protos::type_sizes(
 -        &include_dir(&args.new),
-+        new_include,
-         &headers,
-         &types,
-         work,
-@@ -160,14 +196,14 @@ fn type_sizes(spec: &LibSpec, args: &Args, protos: &ProtoMap, work: &Path) -> Re
+-        &headers,
+-        &types,
+-        work,
+-        &format!("types-{}", spec.key),
+-    )
++    protos::type_sizes(new_include, &headers, &types, work, &format!("types-{}", spec.key))
+ }
  
  fn type_abi_classes(
      spec: &LibSpec,
@@ -1119,13 +1236,18 @@ index fbd4d22..3a4bd82 100644
  ) -> Result<BTreeMap<String, protos::AbiClass>, String> {
      let types: Vec<(String, usize)> = sizes.iter().map(|(t, s)| (t.clone(), *s)).collect();
      let headers: Vec<&str> = spec.headers.iter().flat_map(|g| g.iter().copied()).collect();
-     protos::type_abi_classes(
+-    protos::type_abi_classes(
 -        &include_dir(&args.new),
-+        new_include,
-         &headers,
-         &types,
-         work,
-@@ -183,41 +219,80 @@ fn generate(args: &Args) -> Result<(), String> {
+-        &headers,
+-        &types,
+-        work,
+-        &format!("types-{}", spec.key),
+-    )
++    protos::type_abi_classes(new_include, &headers, &types, work, &format!("types-{}", spec.key))
+ }
+ 
+ fn generate(args: &Args) -> Result<(), String> {
+@@ -183,41 +209,75 @@ fn generate(args: &Args) -> Result<(), String> {
      let mut results = Vec::new();
      let mut variants = 0;
      for spec in selected(args)? {
@@ -1181,19 +1303,8 @@ index fbd4d22..3a4bd82 100644
 +            (new, new_inc, diff, entries)
          } else {
 -            (BTreeMap::new(), BTreeMap::new())
--        };
--        let inputs = plan::Inputs {
--            spec,
--            new: &new,
--            old: &old,
--            new_protos: &new_protos,
--            old_protos: &old_protos,
--            renumber,
--            sizes: &sizes,
--            abi_classes: &abi_classes,
 +            let new = synthesize_new_library(spec, &old);
-+            let old_names: std::collections::BTreeSet<&str> =
-+                old.exports.iter().map(|s| s.name.as_str()).collect();
++            let old_names: std::collections::BTreeSet<&str> = old.exports.iter().map(|s| s.name.as_str()).collect();
 +            let entries: Vec<plan::Entry> = new
 +                .exports
 +                .iter()
@@ -1203,14 +1314,10 @@ index fbd4d22..3a4bd82 100644
 +                            "cudaMemPrefetchAsync" if old_names.contains("cudaMemPrefetchAsync_v2") => {
 +                                "cudaMemPrefetchAsync_v2".to_string()
 +                            }
-+                            "cudaMemPrefetchAsync_ptsz"
-+                                if old_names.contains("cudaMemPrefetchAsync_v2_ptsz") =>
-+                            {
++                            "cudaMemPrefetchAsync_ptsz" if old_names.contains("cudaMemPrefetchAsync_v2_ptsz") => {
 +                                "cudaMemPrefetchAsync_v2_ptsz".to_string()
 +                            }
-+                            "cudaMemAdvise" if old_names.contains("cudaMemAdvise_v2") => {
-+                                "cudaMemAdvise_v2".to_string()
-+                            }
++                            "cudaMemAdvise" if old_names.contains("cudaMemAdvise_v2") => "cudaMemAdvise_v2".to_string(),
 +                            _ => sym.name.clone(),
 +                        }
 +                    } else {
@@ -1227,6 +1334,16 @@ index fbd4d22..3a4bd82 100644
 +                .collect();
 +            (new, include_dir(&args.old), None, entries)
          };
+-        let inputs = plan::Inputs {
+-            spec,
+-            new: &new,
+-            old: &old,
+-            new_protos: &new_protos,
+-            old_protos: &old_protos,
+-            renumber,
+-            sizes: &sizes,
+-            abi_classes: &abi_classes,
+-        };
 -        let entries = plan::plan(&inputs)?;
 -        let status_args = plan::status_arguments(&inputs, &entries);
 -        if !status_args.is_empty() {
@@ -1238,7 +1355,7 @@ index fbd4d22..3a4bd82 100644
          let renumbering: emit::Renumbering = diff
              .as_ref()
              .map(|d| d.renumbered.iter().map(|(_, o, n)| (*o, *n)).collect())
-@@ -227,7 +302,7 @@ fn generate(args: &Args) -> Result<(), String> {
+@@ -227,7 +287,7 @@ fn generate(args: &Args) -> Result<(), String> {
          let slots = emit::write_sources(spec, &entries, &target, &renumbering, &dir)?;
          emit::write_status_source(spec, &dir)?;
          report::write_manifest(&dir, &entries)?;
@@ -1247,16 +1364,22 @@ index fbd4d22..3a4bd82 100644
          eprintln!("built {} ({} exports, {slots} jumps)", spec.new_name, entries.len());
          if let Some(variant) = bf16::variant_of(spec.key) {
              if variants == 0 {
-@@ -248,7 +323,7 @@ fn generate(args: &Args) -> Result<(), String> {
-                 spec,
-                 &entries,
-                 &vdir,
+@@ -244,13 +304,7 @@ fn generate(args: &Args) -> Result<(), String> {
+             let n = bf16::write_variant_sources(spec, variant, &entries, &target, &renumbering, &vdir)?;
+             emit::write_status_source(spec, &vdir)?;
+             report::write_manifest(&vdir, &entries)?;
+-            emit::build(
+-                spec,
+-                &entries,
+-                &vdir,
 -                &include_dir(&args.new),
-+                &new_include,
-                 &args.out.join(bf16::DIR),
-             )?;
+-                &args.out.join(bf16::DIR),
+-            )?;
++            emit::build(spec, &entries, &vdir, &new_include, &args.out.join(bf16::DIR))?;
              eprintln!(
-@@ -283,7 +358,7 @@ fn main() {
+                 "built {}/{} ({n} functions for the bf16 runtime)",
+                 bf16::DIR,
+@@ -283,7 +337,7 @@ fn main() {
          Some("generate") => parse_args(&args[1..]).and_then(|a| generate(&a)),
          Some("verify") => parse_args(&args[1..]).and_then(|a| verify::run(&a)),
          Some("list") if args.len() == 1 => {
@@ -1265,7 +1388,7 @@ index fbd4d22..3a4bd82 100644
                  println!("{}", spec.new_name);
              }
              Ok(())
-@@ -302,7 +377,7 @@ fn main() {
+@@ -302,7 +356,7 @@ fn main() {
              }
          }
          _ => Err(
@@ -1274,6 +1397,434 @@ index fbd4d22..3a4bd82 100644
                  .to_string(),
          ),
      };
+diff --git a/crates/vf-fwdgen/src/plan.rs b/crates/vf-fwdgen/src/plan.rs
+index 0983408..2c22ecf 100644
+--- a/crates/vf-fwdgen/src/plan.rs
++++ b/crates/vf-fwdgen/src/plan.rs
+@@ -110,26 +110,32 @@ pub struct Inputs<'a> {
+     pub abi_classes: &'a BTreeMap<String, AbiClass>,
+ }
+ 
+-/// Exact number of 8-byte stack words that the System V x86-64 calling convention places on the
+-/// stack for this function's parameters.  Integers and pointers go in the first 6 integer registers
+-/// (rdi, rsi, rdx, rcx, r8, r9); floats and doubles go in the first 8 SSE registers (xmm0-7);
+-/// structures by value go in registers when they fit (classification from `abi_classes`) or on the
+-/// stack otherwise (MEMORY class, or not enough registers remain); the result is rounded up to an
+-/// even number for 16-byte stack alignment.
++/// Exact number of 8-byte stack words that the calling convention places on the stack for this
++/// function's parameters, rounded up to an even number for 16-byte stack alignment.
+ pub fn stack_words(
+     proto: &Proto,
+     sizes: &BTreeMap<String, usize>,
+     abi_classes: &BTreeMap<String, AbiClass>,
+ ) -> Result<usize, String> {
+-    let mut int_left: usize = 6; // rdi, rsi, rdx, rcx, r8, r9
+-    let mut sse_left: usize = 8; // xmm0 through xmm7
++    stack_words_for_arch(proto, sizes, abi_classes, cfg!(target_arch = "aarch64"))
++}
++
++/// Architecture-parameterized `stack_words` (`aarch64 = false` -> x86-64 System V, `true` -> AAPCS64).
++pub fn stack_words_for_arch(
++    proto: &Proto,
++    sizes: &BTreeMap<String, usize>,
++    abi_classes: &BTreeMap<String, AbiClass>,
++    aarch64: bool,
++) -> Result<usize, String> {
++    let mut int_left: usize = if aarch64 { 8 } else { 6 }; // x0..x7 / rdi..r9
++    let mut sse_left: usize = 8; // v0..v7 / xmm0..xmm7
+     let mut words: usize = 0;
+ 
+     for param in crate::protos::split_params(&proto.params) {
+         let param = param.trim().to_string();
+ 
+         // Classify the parameter.
+-        match classify_param(&param, sizes, abi_classes)? {
++        match classify_param(&param, sizes, abi_classes, aarch64)? {
+             ParamClass::Integer => {
+                 if int_left > 0 {
+                     int_left -= 1;
+@@ -167,23 +173,24 @@ pub fn stack_words(
+ enum ParamClass {
+     /// A scalar integer or pointer: occupies 1 integer register.
+     Integer,
+-    /// A float or double: occupies 1 SSE register.
++    /// A float or double: occupies 1 SSE / FP register.
+     Sse,
+-    /// A by-value struct that fits in registers (≤ 16 bytes, classified by the ABI probe).
++    /// A by-value struct that fits in registers (classified by the ABI probe).
+     Struct {
+         int_regs: u8,
+         sse_regs: u8,
+         stack_size: usize,
+     },
+-    /// A by-value type that always goes on the stack (> 16 bytes, or classified as MEMORY).
++    /// A by-value type that always goes on the stack.
+     Memory(usize),
+ }
+ 
+-/// Classify a parameter type for the System V x86-64 calling convention.
++/// Classify a parameter type for System V x86-64 or AAPCS64.
+ fn classify_param(
+     param: &str,
+     sizes: &BTreeMap<String, usize>,
+     abi_classes: &BTreeMap<String, AbiClass>,
++    aarch64: bool,
+ ) -> Result<ParamClass, String> {
+     let param = param.trim();
+ 
+@@ -204,16 +211,14 @@ fn classify_param(
+         )
+     });
+     if all_builtin && !words.is_empty() {
+-        // float and double are SSE; long double is refused.
++        // float and double are SSE / FP; long double is refused.
+         if words.contains(&"float") && !words.contains(&"double") {
+             return Ok(ParamClass::Sse);
+         }
+         if words.contains(&"double") {
+             let longs = words.iter().filter(|w| **w == "long").count();
+             if longs > 0 {
+-                // long double: on the stack, at a multiple of 16 bytes. The count here does not
+-                // follow alignments (a word of padding may come before it), so it is refused
+-                // and not miscounted; no function of the CUDA libraries takes one.
++                // long double: on the stack on x86-64 at 16-byte alignment (q0..q7 on AAPCS64).
+                 return Err(format!(
+                     "`{param}`: a long double on the stack is aligned to 16 bytes, which is not counted"
+                 ));
+@@ -231,10 +236,26 @@ fn classify_param(
+         .copied()
+         .ok_or_else(|| format!("size of `{param}` is not known"))?;
+ 
+-    if size > 16 {
++    if !aarch64 && size > 16 {
+         return Ok(ParamClass::Memory(size.div_ceil(8)));
+     }
+ 
++    if aarch64 && size > 16 {
++        // Under AAPCS64, composites > 16 bytes are passed by pointer (1 integer register) unless
++        // they are an HFA/HVA up to 4 FP/SIMD registers (<= 32 bytes).
++        if let Some(class) = abi_classes.get(&key)
++            && class.sse_regs > 0
++            && class.int_regs == 0
++        {
++            return Ok(ParamClass::Struct {
++                int_regs: 0,
++                sse_regs: class.sse_regs,
++                stack_size: size.div_ceil(8),
++            });
++        }
++        return Ok(ParamClass::Integer);
++    }
++
+     let class = abi_classes
+         .get(&key)
+         .ok_or_else(|| format!("ABI classification of `{param}` is not known"))?;
+@@ -619,7 +640,7 @@ mod tests {
+ 
+     #[test]
+     fn stack_words_with_integer_spill() {
+-        // 8 integer params: first 6 in registers, last 2 on the stack → 2 words.
++        // 8 integer params: first 6 in registers on x86-64, last 2 on the stack -> 2 words.
+         let sizes = BTreeMap::new();
+         let abi = BTreeMap::new();
+         let p = Proto {
+@@ -627,12 +648,12 @@ mod tests {
+             params: "int, int, int, int, int, int, int, int".into(),
+             inline: false,
+         };
+-        assert_eq!(stack_words(&p, &sizes, &abi).unwrap(), 2);
++        assert_eq!(stack_words_for_arch(&p, &sizes, &abi, false).unwrap(), 2);
+     }
+ 
+     #[test]
+     fn stack_words_with_struct_on_stack() {
+-        // A large struct (> 16 bytes) always goes on the stack.
++        // A large struct (> 16 bytes) always goes on the stack on x86-64.
+         let mut sizes = BTreeMap::new();
+         sizes.insert("NppStreamContext".into(), 48usize);
+         let mut abi = BTreeMap::new();
+@@ -649,7 +670,7 @@ mod tests {
+             inline: false,
+         };
+         // 3 int/ptr params in registers (rdi, rsi, rdx), NppStreamContext on stack: 48/8 = 6 words.
+-        assert_eq!(stack_words(&p, &sizes, &abi).unwrap(), 6);
++        assert_eq!(stack_words_for_arch(&p, &sizes, &abi, false).unwrap(), 6);
+     }
+ 
+     #[test]
+@@ -671,12 +692,12 @@ mod tests {
+             inline: false,
+         };
+         // 5 params: all fit in 5 int registers, 0 on stack.
+-        assert_eq!(stack_words(&p, &sizes, &abi).unwrap(), 0);
++        assert_eq!(stack_words_for_arch(&p, &sizes, &abi, false).unwrap(), 0);
+     }
+ 
+     #[test]
+     fn stack_words_floats_past_eighth() {
+-        // 10 doubles: 8 in SSE registers, 2 on the stack → 2 words.
++        // 10 doubles: 8 in SSE/FP registers, 2 on the stack -> 2 words on both x86-64 and AArch64.
+         let sizes = BTreeMap::new();
+         let abi = BTreeMap::new();
+         let p = Proto {
+@@ -684,7 +705,8 @@ mod tests {
+             params: "double, double, double, double, double, double, double, double, double, double".into(),
+             inline: false,
+         };
+-        assert_eq!(stack_words(&p, &sizes, &abi).unwrap(), 2);
++        assert_eq!(stack_words_for_arch(&p, &sizes, &abi, false).unwrap(), 2);
++        assert_eq!(stack_words_for_arch(&p, &sizes, &abi, true).unwrap(), 2);
+     }
+ 
+     #[test]
+@@ -708,7 +730,7 @@ mod tests {
+         };
+         // Five in registers, the rectangle in two words, the next integer in the sixth register,
+         // the last one in a word: three words, four with the stack kept at a multiple of 16 bytes.
+-        assert_eq!(stack_words(&p, &sizes, &abi).unwrap(), 4);
++        assert_eq!(stack_words_for_arch(&p, &sizes, &abi, false).unwrap(), 4);
+     }
+ 
+     #[test]
+@@ -723,4 +745,80 @@ mod tests {
+         };
+         assert!(stack_words(&p, &sizes, &abi).is_err());
+     }
++
++    #[test]
++    fn aarch64_stack_words_follow_aapcs64_regs_and_large_struct_pointers() {
++        let mut sizes = BTreeMap::new();
++        sizes.insert("NppiSize".into(), 8usize);
++        sizes.insert("NppiPoint".into(), 8usize);
++        sizes.insert("NppStreamContext".into(), 48usize);
++        sizes.insert("Hfa3".into(), 24usize);
++        let mut abi = BTreeMap::new();
++        abi.insert(
++            "NppiSize".into(),
++            AbiClass {
++                int_regs: 1,
++                sse_regs: 0,
++            },
++        );
++        abi.insert(
++            "NppiPoint".into(),
++            AbiClass {
++                int_regs: 1,
++                sse_regs: 0,
++            },
++        );
++        abi.insert(
++            "NppStreamContext".into(),
++            AbiClass {
++                int_regs: 1,
++                sse_regs: 0,
++            },
++        );
++        abi.insert(
++            "Hfa3".into(),
++            AbiClass {
++                int_regs: 0,
++                sse_regs: 3,
++            },
++        );
++
++        // 8 integers fit in x0..x7; 9 integers spill 1 word -> 2 rounded to 16 B.
++        let p8 = Proto {
++            ret: "NppStatus".into(),
++            params: "int, int, int, int, int, int, int, int".into(),
++            inline: false,
++        };
++        assert_eq!(stack_words_for_arch(&p8, &sizes, &abi, true).unwrap(), 0);
++        let p9 = Proto {
++            ret: "NppStatus".into(),
++            params: "int, int, int, int, int, int, int, int, int".into(),
++            inline: false,
++        };
++        assert_eq!(stack_words_for_arch(&p9, &sizes, &abi, true).unwrap(), 2);
++
++        // 8 args ending with NppStreamContext (48 B): pointer fits in x7 -> 0 stack words.
++        let pmix = Proto {
++            ret: "NppStatus".into(),
++            params: "int *, int, int *, int, NppiSize, NppiSize, NppiPoint, NppStreamContext".into(),
++            inline: false,
++        };
++        assert_eq!(stack_words_for_arch(&pmix, &sizes, &abi, true).unwrap(), 0);
++
++        // 9 args ending with NppStreamContext: 8 fit in x0..x7, pointer spills to stack -> 2 words.
++        let plarge = Proto {
++            ret: "NppStatus".into(),
++            params: "int *, int, int *, int, int *, int, NppiSize, int, NppStreamContext".into(),
++            inline: false,
++        };
++        assert_eq!(stack_words_for_arch(&plarge, &sizes, &abi, true).unwrap(), 2);
++
++        // 3-double HFA (24 B) uses 3 FP regs (d0..d2): 0 stack words when V0..V7 have room.
++        let phfa = Proto {
++            ret: "NppStatus".into(),
++            params: "Hfa3, int".into(),
++            inline: false,
++        };
++        assert_eq!(stack_words_for_arch(&phfa, &sizes, &abi, true).unwrap(), 0);
++    }
+ }
+diff --git a/crates/vf-fwdgen/src/protos.rs b/crates/vf-fwdgen/src/protos.rs
+index 152a134..e409c74 100644
+--- a/crates/vf-fwdgen/src/protos.rs
++++ b/crates/vf-fwdgen/src/protos.rs
+@@ -183,8 +183,10 @@ pub fn type_abi_classes(
+     };
+ 
+     for (ty, size) in types {
+-        // Types larger than 16 bytes are always MEMORY (ABI rule): no probe needed.
+-        if *size > 16 {
++        // On x86-64 System V, types larger than 16 bytes are always MEMORY (ABI rule).
++        // On AAPCS64, composites > 16 bytes are either passed by pointer in one integer
++        // register or, if an HFA/HVA up to 32 bytes, in FP/SIMD registers.
++        if !cfg!(target_arch = "aarch64") && *size > 16 {
+             classes.insert(
+                 ty.clone(),
+                 AbiClass {
+@@ -197,13 +199,14 @@ pub fn type_abi_classes(
+         let m = mangle(ty);
+         // Probe A: how many integer registers does T consume?
+         // After T, the next long argument `m` lands in the first free integer register.
+-        // The function just returns m, so the assembly is `movq %REG, %rax; ret`.
+-        //   %rdi → T consumed 0 int regs     %rsi → 1     %rdx → 2
++        //   x86-64: %rdi -> 0, %rsi -> 1, %rdx -> 2
++        //   AArch64: x0 (no mov needed) -> 0, x1 -> 1, ...
+         code.push_str(&format!(
+             "__attribute__((noipa)) long vf_abi_a_{m}({ty} x, long m) {{ (void)x; return m; }}\n"
+         ));
+-        // Probe B: how many SSE registers does T consume?
+-        //   %xmm0 → 0     %xmm1 → 1     %xmm2 → 2
++        // Probe B: how many SSE / FP registers does T consume?
++        //   x86-64: %xmm0 -> 0, %xmm1 -> 1, %xmm2 -> 2
++        //   AArch64: d0 -> 0, d1 -> 1, d2 -> 2, ...
+         code.push_str(&format!(
+             "__attribute__((noipa)) long vf_abi_b_{m}({ty} x, double d) {{ (void)x; long r; __builtin_memcpy(&r, &d, 8); return r; }}\n"
+         ));
+@@ -224,14 +227,22 @@ pub fn type_abi_classes(
+     let asm = std::fs::read_to_string(&asm_path).map_err(|e| e.to_string())?;
+ 
+     for (ty, size) in types {
+-        if *size > 16 {
++        if !cfg!(target_arch = "aarch64") && *size > 16 {
+             continue; // already classified
+         }
+         let m = mangle(ty);
+-        let int_regs = abi_probe_int_regs(&asm, &format!("vf_abi_a_{m}"))
+-            .map_err(|e| format!("ABI classification of `{ty}` (int regs): {e}"))?;
+-        let sse_regs = abi_probe_sse_regs(&asm, &format!("vf_abi_b_{m}"))
+-            .map_err(|e| format!("ABI classification of `{ty}` (SSE regs): {e}"))?;
++        let int_regs = if cfg!(target_arch = "aarch64") {
++            abi_probe_int_regs_aarch64(&asm, &format!("vf_abi_a_{m}"))
++        } else {
++            abi_probe_int_regs(&asm, &format!("vf_abi_a_{m}"))
++        }
++        .map_err(|e| format!("ABI classification of `{ty}` (int regs): {e}"))?;
++        let sse_regs = if cfg!(target_arch = "aarch64") {
++            abi_probe_sse_regs_aarch64(&asm, &format!("vf_abi_b_{m}"))
++        } else {
++            abi_probe_sse_regs(&asm, &format!("vf_abi_b_{m}"))
++        }
++        .map_err(|e| format!("ABI classification of `{ty}` (SSE regs): {e}"))?;
+         if int_regs == 0 && sse_regs == 0 {
+             // Size ≤ 16 but classified as MEMORY (e.g. contains long double or x87 member).
+             // Fine: it goes on the stack.
+@@ -296,6 +307,53 @@ fn abi_probe_sse_regs(asm: &str, name: &str) -> Result<u8, String> {
+     Err(format!("cannot determine SSE register usage from assembly of {name}"))
+ }
+ 
++/// Parse AArch64 assembly of a probe-A function (`return m` where `m` follows `T`) to find how many
++/// general-purpose registers `T` consumed under AAPCS64 (`0..=4`).
++pub(crate) fn abi_probe_int_regs_aarch64(asm: &str, name: &str) -> Result<u8, String> {
++    let body = extract_function_body(asm, name)?;
++    for line in body.lines() {
++        let t = line.trim();
++        let Some(rest) = t.strip_prefix("mov").map(str::trim_start) else {
++            continue;
++        };
++        if let Some((dst, src)) = rest.split_once(',') {
++            let (dst, src) = (dst.trim(), src.trim());
++            if dst == "x0"
++                && let Some(reg) = src.strip_prefix('x').and_then(|n| n.parse::<u8>().ok())
++                && reg <= 4
++            {
++                return Ok(reg);
++            }
++        }
++    }
++    // If T consumed 0 integer registers (e.g. an HFA), `m` is already in `x0` and GCC emits no `mov`.
++    Ok(0)
++}
++
++/// Parse AArch64 assembly of a probe-B function (`return *(long *)&d` where `d` follows `T`) to find
++/// how many FP/SIMD registers `T` consumed under AAPCS64 (`fmov x0, dN` -> `N`).
++pub(crate) fn abi_probe_sse_regs_aarch64(asm: &str, name: &str) -> Result<u8, String> {
++    let body = extract_function_body(asm, name)?;
++    for line in body.lines() {
++        let t = line.trim();
++        let Some(rest) = t.strip_prefix("fmov").map(str::trim_start) else {
++            continue;
++        };
++        if let Some((dst, src)) = rest.split_once(',') {
++            let (dst, src) = (dst.trim(), src.trim());
++            if dst == "x0"
++                && let Some(reg) = src.strip_prefix('d').and_then(|n| n.parse::<u8>().ok())
++                && reg <= 7
++            {
++                return Ok(reg);
++            }
++        }
++    }
++    Err(format!(
++        "cannot determine AArch64 FP register usage from assembly of {name}"
++    ))
++}
++
+ /// Extract the instructions of a function from GCC's assembly output (between the label and ret).
+ fn extract_function_body(asm: &str, name: &str) -> Result<String, String> {
+     let label = format!("{name}:");
+@@ -483,4 +541,39 @@ mod tests {
+         let tagged = "enum st { P = 1, Q }; typedef enum st st_t;";
+         assert_eq!(enumerator_names(tagged, "st_t").unwrap(), ["P", "Q"]);
+     }
++
++    #[test]
++    fn aarch64_abi_probe_parses_int_and_fp_regs() {
++        let asm = "\
++vf_abi_a_hfa:\n\
++.LFB0:\n\
++\t.cfi_startproc\n\
++\tsub\tsp, sp, #32\n\
++\tadd\tsp, sp, 32\n\
++\tret\n\
++vf_abi_a_small:\n\
++.LFB1:\n\
++\tmov\tx0, x1\n\
++\tret\n\
++vf_abi_a_two:\n\
++.LFB2:\n\
++\tbti\tc\n\
++\tmov\tx0, x2\n\
++\tret\n\
++vf_abi_b_small:\n\
++.LFB3:\n\
++\tfmov\tx0, d0\n\
++\tret\n\
++vf_abi_b_hfa3:\n\
++.LFB4:\n\
++\tsub\tsp, sp, #32\n\
++\tfmov\tx0, d3\n\
++\tadd\tsp, sp, 32\n\
++\tret\n";
++        assert_eq!(abi_probe_int_regs_aarch64(asm, "vf_abi_a_hfa").unwrap(), 0);
++        assert_eq!(abi_probe_int_regs_aarch64(asm, "vf_abi_a_small").unwrap(), 1);
++        assert_eq!(abi_probe_int_regs_aarch64(asm, "vf_abi_a_two").unwrap(), 2);
++        assert_eq!(abi_probe_sse_regs_aarch64(asm, "vf_abi_b_small").unwrap(), 0);
++        assert_eq!(abi_probe_sse_regs_aarch64(asm, "vf_abi_b_hfa3").unwrap(), 3);
++    }
+ }
 diff --git a/crates/vf-fwdgen/src/verify.rs b/crates/vf-fwdgen/src/verify.rs
 index 0928ffd..e1bcc6b 100644
 --- a/crates/vf-fwdgen/src/verify.rs
@@ -1531,10 +2082,10 @@ index 24e46af..85bd47c 100644
  pub fn allows_run_on(handle: *mut c_void, call: &str, device: c_int) -> bool {
      allows_where(handle, call, Some(device), true)
 diff --git a/crates/vf-proxy/src/hooks.rs b/crates/vf-proxy/src/hooks.rs
-index 0927c28..1c65884 100644
+index 447fd9a..1066b88 100644
 --- a/crates/vf-proxy/src/hooks.rs
 +++ b/crates/vf-proxy/src/hooks.rs
-@@ -77,8 +77,19 @@ pub unsafe extern "C" fn cuGetProcAddress(
+@@ -79,8 +79,19 @@ pub unsafe extern "C" fn cuGetProcAddress(
      flags: u64,
  ) -> CUresult {
      let real = real!(cuGetProcAddress: unsafe extern "C" fn(*const c_char, *mut *mut c_void, c_int, u64) -> CUresult);
@@ -1556,7 +2107,7 @@ index 0927c28..1c65884 100644
      result
  }
  
-@@ -92,11 +103,56 @@ pub unsafe extern "C" fn cuGetProcAddress_v2(
+@@ -94,11 +105,56 @@ pub unsafe extern "C" fn cuGetProcAddress_v2(
  ) -> CUresult {
      let real = real!(cuGetProcAddress_v2:
          unsafe extern "C" fn(*const c_char, *mut *mut c_void, c_int, u64, *mut c_void) -> CUresult);
@@ -1615,7 +2166,7 @@ index 0927c28..1c65884 100644
  // ---- device capability -----------------------------------------------------------------------------
  //
  // The answer depends on the caller (`callers`): the exported functions jump to their body with the
-@@ -105,13 +161,33 @@ pub unsafe extern "C" fn cuGetProcAddress_v2(
+@@ -111,23 +167,45 @@ pub unsafe extern "C" fn cuGetProcAddress_v2(
  #[unsafe(naked)]
  #[unsafe(no_mangle)]
  pub unsafe extern "C" fn cuDeviceGetAttribute(value: *mut c_int, attribute: c_int, device: c_int) -> CUresult {
@@ -1650,23 +2201,21 @@ index 0927c28..1c65884 100644
          return result;
      }
      if !matches!(attribute, ATTRIBUTE_CAPABILITY_MAJOR | ATTRIBUTE_CAPABILITY_MINOR) {
-@@ -120,11 +196,13 @@ unsafe extern "C" fn device_attribute(value: *mut c_int, attribute: c_int, devic
-     let Some((major, minor)) = callers::device_capability(caller) else {
          return result;
-     };
+     }
 +    let phys_sm = crate::config().policy.device_sm as c_int;
 +    let (phys_maj, phys_min) = (phys_sm / 10, phys_sm % 10);
      // A single attribute cannot identify Volta: Turing shares its major, Ampere can share its minor.
-     let (physical, reported, other_attr, other_physical) = if attribute == ATTRIBUTE_CAPABILITY_MAJOR {
--        (7, major, ATTRIBUTE_CAPABILITY_MINOR, 0)
-+        (phys_maj, major, ATTRIBUTE_CAPABILITY_MINOR, phys_min)
+     let (physical, other_attr, other_physical) = if attribute == ATTRIBUTE_CAPABILITY_MAJOR {
+-        (7, ATTRIBUTE_CAPABILITY_MINOR, 0)
++        (phys_maj, ATTRIBUTE_CAPABILITY_MINOR, phys_min)
      } else {
--        (0, minor, ATTRIBUTE_CAPABILITY_MAJOR, 7)
-+        (phys_min, minor, ATTRIBUTE_CAPABILITY_MAJOR, phys_maj)
+-        (0, ATTRIBUTE_CAPABILITY_MAJOR, 7)
++        (phys_min, ATTRIBUTE_CAPABILITY_MAJOR, phys_maj)
      };
-     if reported != physical && unsafe { *value } == physical {
-         let mut other = -1;
-@@ -138,16 +216,20 @@ unsafe extern "C" fn device_attribute(value: *mut c_int, attribute: c_int, devic
+     if unsafe { *value } != physical {
+         return result;
+@@ -150,16 +228,20 @@ unsafe extern "C" fn device_attribute(value: *mut c_int, attribute: c_int, devic
  #[unsafe(naked)]
  #[unsafe(no_mangle)]
  pub unsafe extern "C" fn cuDeviceComputeCapability(major: *mut c_int, minor: *mut c_int, device: c_int) -> CUresult {
@@ -1689,7 +2238,7 @@ index 0927c28..1c65884 100644
          && let Some((reported_major, reported_minor)) = callers::device_capability(caller)
      {
          unsafe {
-@@ -244,7 +326,10 @@ unsafe fn versions(
+@@ -256,7 +338,10 @@ unsafe fn versions(
  #[unsafe(naked)]
  #[unsafe(no_mangle)]
  pub unsafe extern "C" fn cuFuncGetAttribute(value: *mut c_int, attribute: c_int, function: *mut c_void) -> CUresult {
@@ -1701,7 +2250,7 @@ index 0927c28..1c65884 100644
  }
  
  unsafe extern "C" fn function_attribute(
-@@ -285,7 +370,10 @@ pub unsafe extern "C" fn cuKernelGetAttribute(
+@@ -297,7 +382,10 @@ pub unsafe extern "C" fn cuKernelGetAttribute(
      kernel: *mut c_void,
      device: c_int,
  ) -> CUresult {
@@ -1713,7 +2262,7 @@ index 0927c28..1c65884 100644
  }
  
  unsafe extern "C" fn kernel_attribute(
-@@ -332,6 +420,7 @@ fn noted_caller() -> usize {
+@@ -344,6 +432,7 @@ fn noted_caller() -> usize {
  /// The body of an exported function whose arguments leave no register for the address it will
  /// return to: that address is noted for the thread (`noted_caller`) by a call that keeps the
  /// arguments where they are, in their registers and on the stack, then `$body` is jumped to.
@@ -1721,7 +2270,7 @@ index 0927c28..1c65884 100644
  macro_rules! noting_caller {
      ($body:path) => {
          core::arch::naked_asm!(
-@@ -359,6 +448,29 @@ macro_rules! noting_caller {
+@@ -371,6 +460,29 @@ macro_rules! noting_caller {
      };
  }
  
@@ -1751,7 +2300,7 @@ index 0927c28..1c65884 100644
  type ModuleLoadEx =
      unsafe extern "C" fn(*mut *mut c_void, *const c_void, c_uint, *mut c_int, *mut *mut c_void) -> CUresult;
  
-@@ -638,7 +750,10 @@ unsafe fn unloaded_told(owner: usize, taken: told::Taken, result: CUresult) {
+@@ -824,7 +936,10 @@ unsafe fn unloaded_told(owner: usize, taken: told::Taken, result: CUresult) {
  #[unsafe(naked)]
  #[unsafe(no_mangle)]
  pub unsafe extern "C" fn cuModuleLoadData(module: *mut *mut c_void, image: *const c_void) -> CUresult {
@@ -1763,7 +2312,7 @@ index 0927c28..1c65884 100644
  }
  
  unsafe extern "C" fn module_load_data(module: *mut *mut c_void, image: *const c_void, caller: usize) -> CUresult {
-@@ -665,7 +780,10 @@ pub unsafe extern "C" fn cuModuleLoadDataEx(
+@@ -851,7 +966,10 @@ pub unsafe extern "C" fn cuModuleLoadDataEx(
      options: *mut c_int,
      values: *mut *mut c_void,
  ) -> CUresult {
@@ -1775,7 +2324,7 @@ index 0927c28..1c65884 100644
  }
  
  unsafe extern "C" fn module_load_data_ex(
-@@ -693,7 +811,10 @@ unsafe extern "C" fn module_load_data_ex(
+@@ -879,7 +997,10 @@ unsafe extern "C" fn module_load_data_ex(
  #[unsafe(naked)]
  #[unsafe(no_mangle)]
  pub unsafe extern "C" fn cuModuleLoadFatBinary(module: *mut *mut c_void, image: *const c_void) -> CUresult {
@@ -1787,7 +2336,7 @@ index 0927c28..1c65884 100644
  }
  
  unsafe extern "C" fn module_load_fat_binary(module: *mut *mut c_void, image: *const c_void, caller: usize) -> CUresult {
-@@ -714,7 +835,10 @@ unsafe extern "C" fn module_load_fat_binary(module: *mut *mut c_void, image: *co
+@@ -900,7 +1021,10 @@ unsafe extern "C" fn module_load_fat_binary(module: *mut *mut c_void, image: *co
  #[unsafe(naked)]
  #[unsafe(no_mangle)]
  pub unsafe extern "C" fn cuModuleLoad(module: *mut *mut c_void, path: *const c_char) -> CUresult {
@@ -1799,7 +2348,7 @@ index 0927c28..1c65884 100644
  }
  
  unsafe extern "C" fn module_load(module: *mut *mut c_void, path: *const c_char, caller: usize) -> CUresult {
-@@ -1721,7 +1845,10 @@ unsafe fn no_whole_module(module: *mut *mut c_void, library: usize, caller: usiz
+@@ -1929,7 +2053,10 @@ unsafe fn no_whole_module(module: *mut *mut c_void, library: usize, caller: usiz
  #[unsafe(naked)]
  #[unsafe(no_mangle)]
  pub unsafe extern "C" fn cuLibraryGetModule(module: *mut *mut c_void, library: *mut c_void) -> CUresult {
@@ -1811,7 +2360,7 @@ index 0927c28..1c65884 100644
  }
  
  unsafe extern "C" fn library_get_module(module: *mut *mut c_void, library: *mut c_void, caller: usize) -> CUresult {
-@@ -3048,10 +3175,13 @@ unsafe fn node_allowed_v2(params: *const KernelNodeParamsV2, call: &str) -> bool
+@@ -3264,10 +3391,13 @@ unsafe fn node_allowed_v2(params: *const KernelNodeParamsV2, call: &str) -> bool
          return guard::allows_run(params.first.function, call);
      }
      // A library's kernel runs in the context that the node names, when it names one: on its device.
@@ -1829,7 +2378,7 @@ index 0927c28..1c65884 100644
      }
      guard::allows_run(params.kernel, call)
  }
-@@ -3426,6 +3556,7 @@ pub unsafe extern "C" fn cuCtxSynchronize() -> CUresult {
+@@ -3642,6 +3772,7 @@ pub unsafe extern "C" fn cuCtxSynchronize() -> CUresult {
      result
  }
  
@@ -2647,10 +3196,10 @@ index 0000000..19dcc30
 +cudbgReportDriverApiError
 +cudbgReportDriverInternalError
 diff --git a/crates/vf-sass/src/translate/cubin.rs b/crates/vf-sass/src/translate/cubin.rs
-index ed90561..4533a23 100644
+index 2ed410f..fb8946e 100644
 --- a/crates/vf-sass/src/translate/cubin.rs
 +++ b/crates/vf-sass/src/translate/cubin.rs
-@@ -1114,7 +1114,8 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
+@@ -1239,12 +1239,17 @@ pub(super) fn translate_with_threads(
          }
      }
  
@@ -2660,16 +3209,17 @@ index ed90561..4533a23 100644
      if e.header[7] == 0x41 {
          e.header[7] = 0x33;
          e.header[8] = 7;
-@@ -1123,7 +1124,7 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
-         // `cudaFuncGetAttributes` gives as `ptxVersion`): a program chooses by it among what it
-         // was built with (the algorithms of Thrust and CUB answer "invalid device function" to an
-         // architecture below the lowest of theirs), and it was built for nothing below.
+         e.header[0x14..0x18].copy_from_slice(&0x80u32.to_le_bytes());
 -        let elf_flags = (u32::from(arch) << 16) | 0x0500 | 70;
++        // Machine code for target Volta SM (70 or 72) that still says it was compiled for the architecture 7.5
++        // (what `cudaFuncGetAttributes` gives as `ptxVersion`): a program chooses by it among what it
++        // was built with (the algorithms of Thrust and CUB answer "invalid device function" to an
++        // architecture below the lowest of theirs), and it was built for nothing below.
 +        let elf_flags = (u32::from(arch) << 16) | 0x0500 | target_sm;
          e.header[0x30..0x34].copy_from_slice(&elf_flags.to_le_bytes());
          for s in &mut e.sections {
              if s.name == ".note.nv.tkinfo" || s.name == ".note.nv.cuinfo" {
-@@ -1135,7 +1136,7 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
+@@ -1256,7 +1261,7 @@ pub(super) fn translate_with_threads(
              }
          }
      } else {
@@ -2679,10 +3229,10 @@ index ed90561..4533a23 100644
  
      let ordered_report: Vec<FunctionReport> = texts
 diff --git a/crates/vf-sass/src/translate/mod.rs b/crates/vf-sass/src/translate/mod.rs
-index c972ee2..209119d 100644
+index c5bd4d1..c1ae6f3 100644
 --- a/crates/vf-sass/src/translate/mod.rs
 +++ b/crates/vf-sass/src/translate/mod.rs
-@@ -315,6 +315,8 @@ pub struct Options {
+@@ -326,6 +326,8 @@ pub struct Options {
      /// its registers taken at the instruction). 8: level 3 first for every kernel, for tests.
      /// 9: try to preserve the source kernel’s register-limited maximum CTA size on GV100.
      pub borrow: u32,
@@ -2691,7 +3241,7 @@ index c972ee2..209119d 100644
  }
  
  /// The value of `Options::borrow` when nothing says otherwise (`VF_BORROW` unset or empty).
-@@ -331,12 +333,13 @@ impl Default for Options {
+@@ -342,12 +344,13 @@ impl Default for Options {
              pairs: true,
              aligned_rows: true,
              borrow: BORROW_DEFAULT,
@@ -2706,7 +3256,7 @@ index c972ee2..209119d 100644
      pub fn from_environment() -> Self {
          let mut opts = Self::default();
          if let Ok(v) = std::env::var("VF_PAIRS") {
-@@ -346,6 +349,12 @@ impl Options {
+@@ -357,6 +360,12 @@ impl Options {
              opts.aligned_rows = v != "0";
          }
          opts.borrow = borrow_from(std::env::var("VF_BORROW").ok().as_deref());
@@ -2719,6 +3269,79 @@ index c972ee2..209119d 100644
          opts
      }
  }
+diff --git a/crates/vf-sass/src/translate/tests.rs b/crates/vf-sass/src/translate/tests.rs
+index b824f6f..daab9e6 100644
+--- a/crates/vf-sass/src/translate/tests.rs
++++ b/crates/vf-sass/src/translate/tests.rs
+@@ -2674,3 +2674,16 @@ fn the_immediate_form_of_uflo_is_translated_in_a_whole_kernel() {
+         }
+     }
+ }
++
++#[test]
++fn target_sm_tags_cubin_for_70_and_72() {
++    let input = include_bytes!("../../../../tests/kernels/translate/k_fence.sm75.cubin");
++    for target_sm in [70u32, 72u32] {
++        let opts = Options {
++            target_sm,
++            ..Options::default()
++        };
++        let out = translate_with_options(input, false, &opts).unwrap();
++        assert_eq!(out.bytes[0x30] as u32, target_sm);
++    }
++}
+diff --git a/reference/translate.py b/reference/translate.py
+index 3ba4fd2..2738d4e 100644
+--- a/reference/translate.py
++++ b/reference/translate.py
+@@ -225,6 +225,8 @@ def tables_of(data):
+ # 8: level 3 first for EVERY kernel, products included, for tests (as 3 is today without products).
+ BORROW_DEFAULT = 7
+ BORROW = int(os.environ.get('VF_BORROW') or BORROW_DEFAULT)   # (unset or empty: the default; 0: off)
++_raw_device_sm = os.environ.get('VF_DEVICE_SM', '').strip()
++TARGET_SM = int(_raw_device_sm) if _raw_device_sm in ('70', '72') else 70
+ 
+ 
+ def stack_top(d):
+@@ -2860,8 +2862,8 @@ def assembler_helper(e, symbols, index):
+             base <= start and start + size <= base + length)
+ 
+ 
+-def translate(data, mc=None, listing=None, lives=None):
+-    """The sm_70 cubin for the sm_75 cubin `data`, and a report: {function: None or why it was refused}.
++def translate(data, mc=None, listing=None, lives=None, target_sm=None):
++    """The Volta (sm_70 default, or sm_72) cubin for the sm_75/sm_80 cubin `data`, and a report: {function: None or why it was refused}.
+     `listing`, a list, gets one row for each instruction of the result (function, new offset, old
+     offset, what was done); `lives`, a list, one for each life of a uniform predicate (function,
+     uniform predicate, the ordinary one that stands for it, whether that one is saved around the
+@@ -3414,22 +3416,24 @@ def translate(data, mc=None, listing=None, lives=None):
+     for symbol in frames:
+         if not {(symbol, 0x11), (symbol, 0x12)} <= raised:
+             raise ValueError('a frame was added to a function that has no frame attributes to raise')
+-    # The file is machine code for sm_70, in the format the driver's CUDA 12 side knows. It still
++    # The file is machine code for the target Volta SM (70 for V100, 72 for Xavier), in the format
++    # the driver's CUDA 12 side knows. It still
+     # says that it was compiled for the architecture 7.5 (what `cudaFuncGetAttributes` gives as
+     # `ptxVersion`): a program chooses by it among what it was built with (the algorithms of
+     # Thrust and CUB answer "invalid device function" to an architecture below the lowest of
+     # theirs), and it was built for nothing below.
++    target_sm = max(70, min(79, int(TARGET_SM if target_sm is None else target_sm)))
+     if e.header[7] == 0x41:
+         e.header[7], e.header[8] = 0x33, 7
+         e.header[0x14:0x18] = struct.pack('<I', 0x80)
+-        e.header[0x30:0x34] = struct.pack('<I', (arch << 16) | 0x0500 | 70)
++        e.header[0x30:0x34] = struct.pack('<I', (arch << 16) | 0x0500 | target_sm)
+         for s in e.sections:
+             if s.name in ('.note.nv.tkinfo', '.note.nv.cuinfo'):
+                 s.type, s.data, s.size = 0, b'', 0
+             elif s.name.startswith('.nv.info'):
+                 s.data = without(s.data, (0x5f, 0x66))
+     else:
+-        e.header[0x30] = 70
++        e.header[0x30] = target_sm
+     return e.write(), report
+ 
+ 
 diff --git a/scripts/build-bf16-kernels.sh b/scripts/build-bf16-kernels.sh
 index e323c8c..44b3414 100755
 --- a/scripts/build-bf16-kernels.sh
@@ -2891,3 +3514,272 @@ index c61cd6e..984c050 100755
                  *"TITAN V"*|*"Titan V"*) echo "NOTICE a Volta card other than the Tesla V100: not tried" ;;
                  *) echo "NOTICE no Volta GPU found" ;;
              esac
+diff --git a/tests/forward/call_guarded.S b/tests/forward/call_guarded.S
+index ebf5cec..f6524a7 100644
+--- a/tests/forward/call_guarded.S
++++ b/tests/forward/call_guarded.S
+@@ -1,3 +1,61 @@
++#if defined(__aarch64__)
++
++/* struct call_desc (AArch64):
++ *   void *guard;          0  first byte of the unreadable page
++ *   void *fn;             8  the function to call
++ *   long  n_stack;       16  number of 8-byte stack words (even)
++ *   long *stack_data;    24  array of n_stack longs to place on the stack
++ *   long  ireg[8];       32  x0..x7
++ *   double sreg[8];      96  d0..d7
++ */
++    .text
++    .globl call_at_guard
++    .type  call_at_guard,@function
++call_at_guard:
++    stp x29, x30, [sp, #-48]!
++    mov x29, sp
++    stp x19, x20, [sp, #16]
++    stp x21, x22, [sp, #32]
++
++    mov x19, x0                 // desc
++    ldr x20, [x19, #0]          // guard
++    ldr x21, [x19, #16]         // n_stack
++    ldr x22, [x19, #24]         // stack_data
++
++    sub x9, x20, x21, lsl #3    // new sp = guard - 8 * n_stack
++    mov sp, x9
++
++    mov x10, #0
++1:  cmp x10, x21
++    b.hs 2f
++    ldr x11, [x22, x10, lsl #3]
++    str x11, [sp, x10, lsl #3]
++    add x10, x10, #1
++    b 1b
++2:
++    ldp d0, d1, [x19, #96]
++    ldp d2, d3, [x19, #112]
++    ldp d4, d5, [x19, #128]
++    ldp d6, d7, [x19, #144]
++
++    ldr x9, [x19, #8]           // fn
++    ldp x0, x1, [x19, #32]
++    ldp x2, x3, [x19, #48]
++    ldp x4, x5, [x19, #64]
++    ldp x6, x7, [x19, #80]
++    blr x9
++
++    mov sp, x29
++    ldp x21, x22, [sp, #32]
++    ldp x19, x20, [sp, #16]
++    ldp x29, x30, [sp], #48
++    ret
++    .size call_at_guard,.-call_at_guard
++
++.section .note.GNU-stack,"",@progbits
++
++#else
++
+ # Generic trampoline for the guarded-stack test.  Places exactly the right number of stack
+ # words on a stack whose upper end is an unreadable page, sets up integer and SSE registers
+ # from a descriptor struct, and calls the function.  Any read past the declared stack words
+@@ -80,3 +138,5 @@ call_at_guard:
+     .size  call_at_guard,.-call_at_guard
+ 
+ .section .note.GNU-stack,"",@progbits
++
++#endif
+diff --git a/tests/forward/test_stack.c b/tests/forward/test_stack.c
+index 1cadf7a..828964f 100644
+--- a/tests/forward/test_stack.c
++++ b/tests/forward/test_stack.c
+@@ -36,8 +36,13 @@ struct call_desc {
+     void   *fn;          /*  8 */
+     long    n_stack;     /* 16 */
+     long   *stack_data;  /* 24 */
++#if defined(__aarch64__)
++    long    ireg[8];     /* 32: x0..x7 */
++    double  sreg[8];     /* 96: d0..d7 */
++#else
+     long    ireg[6];     /* 32: rdi rsi rdx rcx r8 r9 */
+     double  sreg[8];     /* 80: xmm0..xmm7 */
++#endif
+ };
+ 
+ extern int call_at_guard(struct call_desc *desc);
+@@ -105,17 +110,25 @@ static void test_regs_only(void *guard) {
+ }
+ 
+ static void test_seven_ints(void *guard) {
+-    long stack_args[2] = {777, 0};
+     struct call_desc d = {0};
+     d.guard = guard;
+     d.fn = sym("nppiLabelMarkersUF_32u_C1R");
+-    d.n_stack = 2;
+-    d.stack_data = stack_args;
+     d.ireg[0] = 100; d.ireg[1] = 200; d.ireg[2] = 300;
+     d.ireg[3] = 400; d.ireg[4] = 500; d.ireg[5] = 600;
++#if defined(__aarch64__)
++    d.n_stack = 0;
++    d.ireg[6] = 777;
++    int r = call_in_child(&d);
++    CHECK(r >= 0, "killed by signal %d", -r);
++    printf("  PASS  seven_ints (0 stack words on AArch64)\n");
++#else
++    long stack_args[2] = {777, 0};
++    d.n_stack = 2;
++    d.stack_data = stack_args;
+     int r = call_in_child(&d);
+     CHECK(r >= 0, "killed by signal %d", -r);
+     printf("  PASS  seven_ints (2 stack words)\n");
++#endif
+ }
+ 
+ static void test_nine_doubles(void *guard) {
+@@ -154,51 +167,48 @@ static void test_large_struct(void *guard) {
+     NppStreamContext ctx;
+     memset(&ctx, 0, sizeof(ctx));
+     ctx.nCudaDeviceId = 999;
+-    long stack_args[8];
+-    memcpy(&stack_args[0], &roi, 8);
+-    stack_args[1] = 3;
+-    memcpy(&stack_args[2], &ctx, 48);
+     struct call_desc d = {0};
+     d.guard = guard;
+     d.fn = sym("nppiAdd_8u_C1RSfs_Ctx");
+-    d.n_stack = 8;
+-    d.stack_data = stack_args;
+     d.ireg[0] = (long)(uintptr_t)0x1000;
+     d.ireg[1] = 100;
+     d.ireg[2] = (long)(uintptr_t)0x2000;
+     d.ireg[3] = 200;
+     d.ireg[4] = (long)(uintptr_t)0x3000;
+     d.ireg[5] = 300;
++#if defined(__aarch64__)
++    long stack_args[2] = {(long)(uintptr_t)&ctx, 0};
++    memcpy(&d.ireg[6], &roi, 8);
++    d.ireg[7] = 3;
++    d.n_stack = 2;
++    d.stack_data = stack_args;
++    int r = call_in_child(&d);
++    CHECK(r >= 0, "killed by signal %d", -r);
++    printf("  PASS  large_struct (NppStreamContext pointer on stack, 2 stack words)\n");
++#else
++    long stack_args[8];
++    memcpy(&stack_args[0], &roi, 8);
++    stack_args[1] = 3;
++    memcpy(&stack_args[2], &ctx, 48);
++    d.n_stack = 8;
++    d.stack_data = stack_args;
+     int r = call_in_child(&d);
+     CHECK(r >= 0, "killed by signal %d", -r);
+     printf("  PASS  large_struct (NppStreamContext on stack, 8 stack words)\n");
++#endif
+ }
+ 
+ static void test_mix(void *guard) {
+-    /* nppiFilterBox_8u_C1R_Ctx(ptr, int, ptr, int, NppiSize, NppiSize, NppiPoint, NppStreamContext):
+-       First 4 args: 4 int regs (rdi, rsi, rdx, rcx).
+-       NppiSize roi: 1 int reg (r8).  NppiSize mask: 1 int reg (r9).  All 6 regs used.
+-       NppiPoint anchor: 1 int reg needed but none left → stack (1 word).
+-       NppStreamContext ctx: MEMORY → stack (6 words).
+-       Total: 1 + 6 = 7 → 8 (rounded to even). */
++    /* nppiFilterBox_8u_C1R_Ctx(ptr, int, ptr, int, NppiSize, NppiSize, NppiPoint, NppStreamContext) */
+     void *fn = sym("nppiFilterBox_8u_C1R_Ctx");
+     NppiPoint anchor = {1, 1};
+     NppStreamContext ctx;
+     memset(&ctx, 0, sizeof(ctx));
+     ctx.nCudaDeviceId = 42;
+ 
+-    long stack_args[8];
+-    memcpy(&stack_args[0], &anchor, 8);       /* NppiPoint: 1 word */
+-    /* anchor(1 word) + ctx(6 words) = 7, rounded to 8. */
+-    memset(stack_args, 0, sizeof(stack_args));
+-    memcpy(&stack_args[0], &anchor, 8);
+-    memcpy(&stack_args[1], &ctx, 48);
+-
+     struct call_desc d = {0};
+     d.guard = guard;
+     d.fn = fn;
+-    d.n_stack = 8;
+-    d.stack_data = stack_args;
+     NppiSize roi = {40, 24}, mask = {3, 3};
+     memcpy(&d.ireg[4], &roi, 8);
+     memcpy(&d.ireg[5], &mask, 8);
+@@ -206,20 +216,60 @@ static void test_mix(void *guard) {
+     d.ireg[1] = 100;
+     d.ireg[2] = (long)(uintptr_t)0x2000;
+     d.ireg[3] = 200;
++#if defined(__aarch64__)
++    memcpy(&d.ireg[6], &anchor, 8);
++    d.ireg[7] = (long)(uintptr_t)&ctx;
++    d.n_stack = 0;
++    int r = call_in_child(&d);
++    CHECK(r >= 0, "killed by signal %d", -r);
++    printf("  PASS  mix (all 8 args in x0..x7 on AArch64, 0 stack words)\n");
++#else
++    long stack_args[8];
++    memset(stack_args, 0, sizeof(stack_args));
++    memcpy(&stack_args[0], &anchor, 8);
++    memcpy(&stack_args[1], &ctx, 48);
++    d.n_stack = 8;
++    d.stack_data = stack_args;
+     int r = call_in_child(&d);
+     CHECK(r >= 0, "killed by signal %d", -r);
+     printf("  PASS  mix (NppiPoint + NppStreamContext on stack, 8 stack words)\n");
++#endif
+ }
+ 
+ /* ---- inverse test: show that an argument on the stack that is NOT copied makes the call fail ---- */
+ static void test_inverse(void *guard) {
++#if defined(__aarch64__)
++    /* Call nppiAdd_8u_C1RSfs_Ctx (9 args; &ctx on stack) with n_stack = 0 so the 9th arg is not copied. */
++    NppiSize roi = {40, 24};
++    struct call_desc d = {0};
++    d.guard = guard;
++    d.fn = sym("nppiAdd_8u_C1RSfs_Ctx");
++    d.n_stack = 0;
++    d.stack_data = NULL;
++    d.ireg[0] = (long)(uintptr_t)0x1000;
++    d.ireg[1] = 100;
++    d.ireg[2] = (long)(uintptr_t)0x2000;
++    d.ireg[3] = 200;
++    d.ireg[4] = (long)(uintptr_t)0x3000;
++    d.ireg[5] = 300;
++    memcpy(&d.ireg[6], &roi, 8);
++    d.ireg[7] = 3;
++    int r = call_in_child(&d);
++    if (r < 0) {
++        printf("  PASS  inverse: child signal %d (expected: stack arg not copied)\n", -r);
++    } else {
++        CHECK(mock_last.values[8] != 999,
++              "ctx.nCudaDeviceId is 999 even though the trampoline did not copy stack arg");
++        printf("  PASS  inverse: ctx.nCudaDeviceId is %ld, not 999 (stack arg not copied as expected)\n",
++               mock_last.values[8]);
++    }
++#else
+     /* Call test_seven_ints's function with n_stack=0 (pretending no stack args).
+        The 7th argument is on the stack.  With 0 stack words, the trampoline reads
+        nothing from the stack, so the mock will not see the 7th arg.  On the guarded
+        stack, this also crashes (the forwarder loop runs 0 iterations, so no SIGSEGV).
+        The inverse proof is that mock_last.values[6] != 777. */
+     void *fn = sym("nppiLabelMarkersUF_32u_C1R");
+-    long stack_args[2] = {777, 0};  /* the right data, but we won't pass it */
+     struct call_desc d = {0};
+     d.guard = guard;
+     d.fn = fn;
+@@ -227,9 +277,6 @@ static void test_inverse(void *guard) {
+     d.stack_data = NULL;
+     d.ireg[0] = 100; d.ireg[1] = 200; d.ireg[2] = 300;
+     d.ireg[3] = 400; d.ireg[4] = 500; d.ireg[5] = 600;
+-    /* With 0 stack words, the trampoline won't copy arg6.  The function might
+-       crash (reading uninitialized stack on the new frame) or see garbage.
+-       We call in a child and check that arg6 is NOT 777 or the child died. */
+     int r = call_in_child(&d);
+     if (r < 0) {
+         /* Killed by a signal (SIGSEGV likely): the trampoline or callee read garbage. */
+@@ -241,6 +288,7 @@ static void test_inverse(void *guard) {
+         printf("  PASS  inverse: arg6 is %ld, not 777 (stack arg not copied as expected)\n",
+                mock_last.values[6]);
+     }
++#endif
+ }
+ 
+ int main(int argc, char **argv) {

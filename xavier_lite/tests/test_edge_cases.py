@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Edge case tests for the scheduler and KV cache.
 
 Covers error paths, boundary conditions, and concurrent access

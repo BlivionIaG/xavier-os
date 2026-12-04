@@ -31,6 +31,8 @@ pub const NVC3B5_OFFSET_IN_UPPER: u32 = 0x0400;
 pub const NVC3B5_OFFSET_IN_LOWER: u32 = 0x0404;
 pub const NVC3B5_OFFSET_OUT_UPPER: u32 = 0x0408;
 pub const NVC3B5_OFFSET_OUT_LOWER: u32 = 0x040c;
+pub const NVC3B5_PITCH_IN: u32 = 0x0410;
+pub const NVC3B5_PITCH_OUT: u32 = 0x0414;
 pub const NVC3B5_LINE_LENGTH_IN: u32 = 0x0418;
 pub const NVC3B5_LINE_COUNT: u32 = 0x041c;
 
@@ -43,9 +45,14 @@ pub const NVC3B5_LAUNCH_DMA_DST_MEMORY_LAYOUT_PITCH: u32 = 1 << 8;
 
 // Volta Compute A (NVC3C0) pushbuffer methods (clc3c0.h)
 pub const NVC3C0_SET_OBJECT: u32 = 0x0000;
+pub const NVC3C0_WAIT_FOR_IDLE: u32 = 0x0110;
+pub const NVC3C0_SET_SKEDCHECK: u32 = 0x023c;
 pub const NVC3C0_SET_SHADER_SHARED_MEMORY_WINDOW_A: u32 = 0x02a0;
 pub const NVC3C0_SEND_PCAS_A: u32 = 0x02b4;
 pub const NVC3C0_SEND_SIGNALING_PCAS_B: u32 = 0x02bc;
+pub const NVC3C0_SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A: u32 = 0x02e4;
+pub const NVC3C0_SET_SPA_VERSION: u32 = 0x0310;
+pub const NVC3C0_SET_SHADER_LOCAL_MEMORY_A: u32 = 0x0790;
 pub const NVC3C0_SET_SHADER_LOCAL_MEMORY_WINDOW_A: u32 = 0x07b0;
 
 // nvgpu_gpu_characteristics::flags
@@ -93,6 +100,7 @@ pub const NVGPU_SUBMIT_GPFIFO_FLAGS_HW_FORMAT: u32 = 1 << 2;
 pub const NVMAP_HEAP_IOVMM: u32 = 1 << 30;
 pub const NVMAP_HANDLE_WRITE_COMBINE: u32 = 0x1;
 pub const NVMAP_HANDLE_INNER_CACHEABLE: u32 = 0x2;
+pub const NVMAP_HANDLE_CACHEABLE: u32 = 0x3;
 pub const NVMAP_HANDLE_ZEROED_PAGES: u32 = 1 << 5;
 
 const IOC_NONE: u32 = 0;
@@ -670,9 +678,13 @@ pub const O_RDWR: c_int = 2;
 pub const O_CLOEXEC: c_int = 0o2000000;
 pub const O_SYNC: c_int = 0o4010000;
 
+pub const PROT_NONE: c_int = 0;
 pub const PROT_READ: c_int = 1;
 pub const PROT_WRITE: c_int = 2;
 pub const MAP_SHARED: c_int = 1;
+pub const MAP_PRIVATE: c_int = 2;
+pub const MAP_FIXED: c_int = 0x10;
+pub const MAP_ANONYMOUS: c_int = 0x20;
 pub const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
 
 pub const EINTR: c_int = 4;
@@ -680,7 +692,7 @@ pub const EAGAIN: c_int = 11;
 pub const ENOTTY: c_int = 25;
 
 extern "C" {
-    pub fn open(pathname: *const u8, flags: c_int, ...) -> c_int;
+    pub fn open(pathname: *const core::ffi::c_char, flags: c_int, ...) -> c_int;
     pub fn close(fd: c_int) -> c_int;
     pub fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
     pub fn mmap(

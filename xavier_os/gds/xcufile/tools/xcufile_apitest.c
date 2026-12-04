@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
  * xcufile_apitest.c - M2 gate: the public xcufile API reads a file through nvidia-fs and the bytes match.
  *

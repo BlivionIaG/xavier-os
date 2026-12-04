@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs inside the xavier-mainline-build container (build.sh mounts /work/{src,tree,out}, /kernel-mainline ro).
-#   container-build.sh prep|config|kernel|package|oot|ootpackage|all
+#   container-build.sh prep|config|dtb|dla-dtb|kernel|package|oot|ootpackage|all
 # Env: KVER (required) PROFILE=boot|gpu (default boot) VARIANT(e.g. e2: extra series.<profile>-<variant>, own tree/out) PATCHES=series|none JOBS FRAGMENTS(optional list) TEGRA_ONLY=1|0 TRIM_DGPU=1|0 CONFIG_ONLY USB_BUILTIN_FW=1|0 OOT_DISPLAY=1 (ootpackage: also the display set)
 #   boot: mainline host1x/tegra-drm, no OOT (E1/E2 boot + display bring-up). gpu: OOT owns host1x/tegra-drm (E3+ CUDA).
 set -euo pipefail
@@ -105,6 +105,32 @@ dtb() { # DTB only (fast: validates the DT patches without building the kernel)
   "${MK[@]}" nvidia/tegra194-p2972-0000.dtb
 }
 
+dla_dtb() ( # Separate experimental DTB; never change the existing source/build tree or default boot artifacts.
+  [ "$PROFILE" = gpu ] || { echo "dla-dtb requires PROFILE=gpu" >&2; exit 1; }
+  local baseline="$B/arch/arm64/boot/dts/nvidia/tegra194-p2972-0000.dtb"
+  local variant="$K/variants/tegra194-p2972-0000-dla.dts"
+  [ -f "$baseline" ] && [ -f "$S/arch/arm64/boot/dts/nvidia/tegra194-p2972-0000.dts" ] || {
+    echo "dla-dtb requires the existing kernel source and built baseline DTB" >&2; exit 1;
+  }
+  local tmp
+  tmp=$(mktemp -d "$OUT/.dla-dtb.XXXXXXXX")
+  trap 'rm -rf "$tmp"' EXIT
+  gcc -E -nostdinc -undef -D__DTS__ -x assembler-with-cpp \
+    -I"$S/include" -I"$S/arch/arm64/boot/dts/nvidia" "$variant" > "$tmp/variant.pp"
+  dtc -@ -q -p 65536 -I dts -O dtb -i "$S/arch/arm64/boot/dts/nvidia" \
+    -o "$tmp/variant.dtb" "$tmp/variant.pp"
+  cp "$tmp/variant.dtb" "$tmp/without-dla.dtb"
+  fdtput -r "$tmp/without-dla.dtb" /bus@0/host1x@13e00000/nvdla0@15880000 /bus@0/host1x@13e00000/nvdla1@158c0000
+  dtc -q -s -I dtb -O dts -o "$tmp/without-dla.dts" "$tmp/without-dla.dtb"
+  dtc -q -s -I dtb -O dts -o "$tmp/baseline.dts" "$baseline"
+  cmp "$tmp/baseline.dts" "$tmp/without-dla.dts" || {
+    echo "dla-dtb differs from the baseline beyond the DLA nodes; refusing output" >&2; exit 1;
+  }
+  mv "$tmp/variant.dtb" "$OUT/tegra194-p2972-0000-dla.dtb"
+  sha256sum "$OUT/tegra194-p2972-0000-dla.dtb"
+  echo "Experimental DTB only: not installed, booted, or hardware-validated."
+)
+
 objects() { # compile only the listed objects (OBJS="drivers/net/.../x.o ..."): checks a patch compiles without the 28 min kernel build
   [ -n "${OBJS:-}" ] || { echo "objects needs OBJS=\"path/to/file.o ...\"" >&2; exit 2; }
   # shellcheck disable=SC2086
@@ -155,7 +181,7 @@ oot_make() {
   # shellcheck disable=SC2086
   make -C "$O" "$@" ${OOT_MAKE_EXTRA:-} ARCH=arm64 CROSS_COMPILE=$CROSS_COMPILE \
     KERNEL_PATH="$B" KERNEL_HEADERS="$B" KERNEL_OUTPUT="$B" KERNEL_SRC="$S" KBUILD_OUTPUT="$B" \
-    CONFIG_TEGRA_HOST1X=y CONFIG_TEGRA_OOT_MODULE=m NV_OOT_BPMP_SKIP_BUILD=y NV_OOT_HEADLESS=y CONFIG_MEDIA_SUPPORT= "${compute_args[@]}" "${display_args[@]}" \
+    CONFIG_TEGRA_HOST1X=y CONFIG_TEGRA_OOT_MODULE=y NV_OOT_BPMP_SKIP_BUILD=y NV_OOT_HEADLESS=y CONFIG_MEDIA_SUPPORT= "${compute_args[@]}" "${display_args[@]}" \
     IGNORE_PREEMPT_RT_PRESENCE=1 IGNORE_CC_MISMATCH=1 \
     CC="${CROSS_COMPILE}gcc -std=gnu17" CXX="${CROSS_COMPILE}g++" HOSTCC=gcc LD="${CROSS_COMPILE}ld.bfd"
 }
@@ -231,9 +257,9 @@ ootpackage() {
 }
 
 case ${1:-all} in
-  prep) prep ;; config) prep; config ;; prepare) prep; config; prepare ;; dtb) prep; config; dtb ;; kernel) kernel ;; package) package ;;
+  prep) prep ;; config) prep; config ;; prepare) prep; config; prepare ;; dtb) prep; config; dtb ;; dla-dtb) dla_dtb ;; kernel) kernel ;; package) package ;;
   objects) prep; config; prepare; objects ;;
   oot) oot ;; ootpackage) ootpackage ;;
   all) prep; config; [ -n "${CONFIG_ONLY:-}" ] && exit 0; kernel; package ;;
-  *) echo "usage: $0 prep|config|prepare|dtb|objects|kernel|package|oot|ootpackage|all" >&2; exit 2 ;;
+  *) echo "usage: $0 prep|config|prepare|dtb|dla-dtb|objects|kernel|package|oot|ootpackage|all" >&2; exit 2 ;;
 esac

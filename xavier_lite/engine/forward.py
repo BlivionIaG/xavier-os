@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Batched forward pass for continuous batching.
 
 Runs a single forward pass over all active slots, using the AWQ GEMM kernel
@@ -25,7 +26,7 @@ shared across multiple Q heads (repeat_interleave).
 
 Quantization: linear projections are AWQ W4A16. The forward pass uses
 xavier_lite.kernels.awq_linear() which dispatches to:
-    - 1Cat-vLLM AWQ GEMM kernel (when HAS_KERNELS is True, post Phase 2.1)
+    - native sm_72 AWQ GEMM kernel (`libxavier_lite_kernels.so`, when HAS_KERNELS is True)
     - PyTorch dequantize + matmul fallback (always available)
 
 RoPE, RMSNorm, attention, FFN, and LM head are pure PyTorch on host.
@@ -332,15 +333,9 @@ def batched_forward(
     return logits.float()
 
 
-# TODO: After 1Cat-vLLM kernel build (Phase 2.1), wire awq_linear() to the
-# 1Cat-vLLM sm_72 AWQ GEMM kernel (currently it falls back to dequantize +
-# PyTorch matmul). The dequantize path is correct but ~10x slower than the
-# fused kernel for linear projections.
-#
-# TODO: After FlashAttention-2 build (Phase 2.1), replace the per-slot
-# scaled_dot_product_attention loop with a single paged flash_attn_v100
-# call that handles the page table directly. For now we gather K, V from
-# the paged cache and run the standard attention.
+# TODO: Ensure awq_linear() and flash_attn_paged() execute on the native sm_72
+# kernels when HAS_KERNELS is True cleanly across all model shapes (the CPU/PyTorch
+# fallback path remains available for host tests).
 #
 # TODO: Add chunked prefill: process all prompt tokens in a single forward
 # pass (instead of one token per step) with an attention mask. The current

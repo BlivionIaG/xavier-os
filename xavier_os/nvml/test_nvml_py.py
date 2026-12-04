@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Verify libnvidia-ml.so.1 via ctypes on Jetson AGX Xavier."""
 import ctypes
 import subprocess

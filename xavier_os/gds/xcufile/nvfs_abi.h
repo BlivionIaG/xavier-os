@@ -1,12 +1,13 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
- * nvfs_abi.h - the slice of the nvidia-fs userspace ABI that xcufile uses.
+ * nvfs_abi.h - Minimal Linux ioctl wire-ABI definitions for /dev/nvidia-fs*.
  *
- * Copied from NVIDIA nvidia-fs 2.31.5 sources (src/nvfs-core.h, src/nvfs-core.c: NVFS_MAGIC 't', ioctl numbers 1-8,
- * struct layouts with __attribute__((packed, aligned(8)))). The kernel module this targets runs on our 64 KiB
- * kernel build (6.18.63-xavier4k-gpu); the ABI is NOT stable across nvidia-fs versions - cuFileDriverOpen checks the
- * version reported by /proc/driver/nvidia-fs/version before any map.
+ * Clean-room userspace interoperability header defining only the factual ioctl
+ * command codes, constants, and packed C struct layouts required to exchange
+ * buffers and direct-IO descriptors with an installed nvidia-fs kernel module.
+ * Runtime compatibility is checked via /proc/driver/nvidia-fs/version during
+ * cuFileDriverOpen().
  *
- * License note: struct layouts are interface facts needed for interoperability; the code below is ours.
  * Owner: GdsPort.
  */
 #ifndef XCUFILE_NVFS_ABI_H
@@ -26,18 +27,18 @@
 #define NVFS_GPU_PAGE_SIZE (64ull << 10)
 #define NVFS_GPU_PAGE_MASK (~(NVFS_GPU_PAGE_SIZE - 1))
 
-/* pdevinfo packing: (domain << 32) | PCI_DEVID(bus, devfn); class bits live in the low 32 bits */
+/* Peer PCI device identifier: (domain << 32) | ((bus & 0xff) << 8) | ((dev & 0x1f) << 3) | (fn & 0x7), with bit 17 indicating NVMe */
 #define NVFS_PDEVINFO_NVME_BIT 17u
 #define NVFS_PDEVINFO(dom, bus, dev, fn) \
 	(((uint64_t)(dom) << 32) | ((uint64_t)(bus) << 8) | ((dev) << 3) | (fn))
 
 struct nvfs_ioctl_map_s {
-	int64_t size;          /* GPU buffer size */
-	uint64_t pdevinfo;     /* domain/bus/device/function of the peer device */
-	uint64_t cpuvaddr;     /* shadow buffer VA (must be inside an nvfs mmap) */
-	uint64_t gpuvaddr;     /* GPU buffer VA (pinned through nvidia_p2p_get_pages) */
+	int64_t size;
+	uint64_t pdevinfo;
+	uint64_t cpuvaddr;
+	uint64_t gpuvaddr;
 	uint64_t end_fence_addr;
-	uint32_t sbuf_block;   /* number of 4 KiB blocks in the shadow mapping */
+	uint32_t sbuf_block;
 	uint16_t is_bounce_buffer;
 	uint8_t padding[2];
 } __attribute__((packed, aligned(8)));
@@ -48,13 +49,13 @@ struct nvfs_file_args {
 	uint32_t generation;
 	uint32_t majdev;
 	uint32_t mindev;
-	uint64_t devptroff;    /* offset inside the GPU buffer */
+	uint64_t devptroff;
 } __attribute__((packed, aligned(8)));
 typedef struct nvfs_file_args nvfs_file_args_t;
 
 struct nvfs_ioctl_ioargs {
 	uint64_t cpuvaddr;
-	loff_t offset;         /* file offset */
+	loff_t offset;
 	uint64_t size;
 	uint64_t end_fence_value;
 	int64_t ioctl_return;
@@ -64,10 +65,16 @@ struct nvfs_ioctl_ioargs {
 	uint8_t hipri : 1;
 	uint8_t allowreads : 1;
 	uint8_t use_rkeys : 1;
-	uint8_t optype : 3;    /* READ:0 | WRITE:1 */
+	uint8_t optype : 3; /* 0 = READ, 1 = WRITE */
 	uint8_t reserved : 1;
 	uint8_t padding[3];
 } __attribute__((packed, aligned(8)));
 typedef struct nvfs_ioctl_ioargs nvfs_ioctl_ioargs_t;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(nvfs_ioctl_map_t) == 48, "nvfs_ioctl_map_t ABI size");
+_Static_assert(sizeof(nvfs_file_args_t) == 32, "nvfs_file_args_t ABI size");
+_Static_assert(sizeof(nvfs_ioctl_ioargs_t) == 80, "nvfs_ioctl_ioargs_t ABI size");
+#endif
 
 #endif

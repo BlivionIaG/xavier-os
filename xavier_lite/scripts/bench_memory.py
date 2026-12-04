@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Memory profiling for xavier_lite capacity planning.
 
 Measures the memory footprint of the 3 major components:
